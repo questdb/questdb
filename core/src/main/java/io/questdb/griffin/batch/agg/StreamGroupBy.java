@@ -64,6 +64,8 @@ final class StreamGroupBy implements BatchOperator {
     private long description;
     // the driver of the kernel, which belongs to the groups
     private long handle;
+    // whether a query, resource-group, or process memory limit is active
+    private boolean hasMemoryLimit;
     private boolean isEnded;
     // whether the kernel wants the same input again, as it has more output or rows to read
     private boolean isInputPending;
@@ -104,6 +106,7 @@ final class StreamGroupBy implements BatchOperator {
             groups.open(context);
         }
         isInputPending = isEnded = isLimited = false;
+        hasMemoryLimit = context.getMemoryTracker().hasLimit();
         groupOutput.open(input);
         // a group goes out in a batch of its own
         rows.open(context.getMemoryTracker(), false);
@@ -185,7 +188,7 @@ final class StreamGroupBy implements BatchOperator {
             description = rows.describe(input);
         }
         final NativeOutputs batch = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
-        final boolean isFullBatch = !isSerial && !isLimited && !groups.isAlone();
+        final boolean isFullBatch = !isSerial && !isLimited && !hasMemoryLimit && !groups.isAlone();
         isInputPending = publish(NativeStreamGroups.push(handle, groups.getAddress(), description, batch.getAddress(), isFullBatch), batch, output);
         return isInputPending ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
     }

@@ -1360,3 +1360,140 @@ fn wave4a_presorted_ordered_join_skips_spread_and_matches_unsorted() {
         );
     }
 }
+
+/// Verifies F4 count-packed `Ordered` `walk` / `deepen` / `mark_keys` across:
+/// - BOTH `Numbers::Places` (dense keys with gaps & trailing key) and `Numbers::Ranks`
+///   (sparse multi-partition keys with empty partitions & repeated keys),
+/// - ALL join kinds (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`),
+/// - 1..=10 matches per key, single-match keys, NULL keys, non-matching probes, empty builds,
+/// - and `> 65_535` heavy key saturation fallback (`head_count == 0` -> `following`).
+#[test]
+fn ordered_packed_counts_cover_all_join_kinds_partitions_and_heavy_saturation() {
+    let mut rng = rng();
+
+    // 1. Dense (`Numbers::Places`) with 1..=10 matches per key, gaps, NULLs, and non-matching probes.
+    let mut dense_keys = Vec::new();
+    for k in 0..40i64 {
+        if k % 5 == 2 {
+            continue; // gap
+        }
+        let mult = (k % 10) + 1;
+        for _ in 0..mult {
+            dense_keys.push(k);
+        }
+    }
+    dense_keys.extend_from_slice(&[i32::MIN as i64; 5]); // NULL keys
+    let dense_build = numbered(SqlType::INT, dense_keys.into_iter());
+    let dense_probe = numbered(
+        SqlType::INT,
+        (-5..45i64).chain([i32::MIN as i64, 39, 0, 2, 7, 100]),
+    );
+    let left = JoinKind::Pairs { keeps_probe: true, keeps_build: false };
+    let right = JoinKind::Pairs { keeps_probe: false, keeps_build: true };
+    let full = JoinKind::Pairs { keeps_probe: true, keeps_build: true };
+    let all_kinds = [
+        JoinKind::INNER,
+        left,
+        right,
+        full,
+        JoinKind::Semi,
+        JoinKind::Anti,
+        JoinKind::BuildSemi,
+        JoinKind::BuildAnti,
+    ];
+    for kind in all_kinds {
+        for is_null_equal in [false, true] {
+            let mut case = join_of(kind, SqlType::INT, dense_probe.clone(), dense_build.clone());
+            case.keys[0].is_null_equal = is_null_equal;
+            if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                case.output.clear();
+            }
+            case.check(
+                Way { drivers: 2, has_threads: true, ..Way::SERIAL },
+                &mut rng,
+            );
+        }
+    }
+
+    // 2. Sparse multi-partition (`Numbers::Ranks`, `places.keys > rows`) with empty partitions,
+    //    unique-only partitions, repeated partitions, and trailing key.
+    let mut sparse_keys = Vec::new();
+    for part in [0i64, 1, 3, 7] {
+        let base = part * 100_000;
+        for off in 0..12i64 {
+            let mult = if part == 1 { 1 } else { (off % 6) + 1 };
+            for _ in 0..mult {
+                sparse_keys.push(base + off * 17);
+            }
+        }
+    }
+    let sparse_build = numbered(SqlType::INT, sparse_keys.into_iter());
+    let sparse_probe = numbered(
+        SqlType::INT,
+        [
+            0, 17, 100_000, 100_017, 200_000, 300_000, 300_187, 700_000, 700_187, 700_999, -1,
+        ]
+        .into_iter(),
+    );
+    for kind in [
+        JoinKind::INNER,
+        left,
+        full,
+        JoinKind::Semi,
+        JoinKind::Anti,
+        JoinKind::BuildSemi,
+        JoinKind::BuildAnti,
+    ] {
+        let mut case = join_of(
+            kind,
+            SqlType::INT,
+            sparse_probe.clone(),
+            sparse_build.clone(),
+        );
+        if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+            case.output.clear();
+        }
+        case.check(
+            Way { drivers: 2, has_threads: true, ..Way::SERIAL },
+            &mut rng,
+        );
+    }
+
+    // 3. Empty build table across INNER, LEFT, RIGHT, FULL, SEMI, ANTI.
+    let empty_build = numbered(SqlType::INT, std::iter::empty());
+    let small_probe = numbered(SqlType::INT, [1, 2, 3, i32::MIN as i64].into_iter());
+    for kind in all_kinds {
+        let mut case = join_of(kind, SqlType::INT, small_probe.clone(), empty_build.clone());
+        if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+            case.output.clear();
+        }
+        case.check(Way::SERIAL, &mut rng);
+    }
+
+    // 4. Heavy key > 65_535 rows (`MAX_PACKED_COUNT` saturation -> count=0 fallback to `following`).
+    let heavy_count = 66_000usize;
+    let mut heavy_keys = Vec::with_capacity(heavy_count + 10);
+    heavy_keys.extend(std::iter::repeat_n(42i64, heavy_count));
+    heavy_keys.extend_from_slice(&[1, 1, 1, 41, 43, 43, 100]);
+    let heavy_build = numbered(SqlType::INT, heavy_keys.into_iter());
+    let heavy_probe = numbered(SqlType::INT, [0, 1, 41, 42, 43, 99, 100].into_iter());
+    // 4a. Materialized output verifying every matched row pair for > 65_535 rows.
+    let heavy_case = join_of(
+        JoinKind::INNER,
+        SqlType::INT,
+        heavy_probe.clone(),
+        heavy_build.clone(),
+    );
+    heavy_case.check(
+        Way { drivers: 2, has_threads: true, ..Way::SERIAL },
+        &mut rng,
+    );
+    // 4b. Counting join verifying count-only path with saturation fallback.
+    let mut heavy_count_case = join_of(JoinKind::INNER, SqlType::INT, heavy_probe, heavy_build);
+    heavy_count_case.is_counting = true;
+    heavy_count_case.output.clear();
+    heavy_count_case.check(
+        Way { drivers: 2, has_threads: true, ..Way::SERIAL },
+        &mut rng,
+    );
+}

@@ -314,13 +314,14 @@ impl Tested {
 
     /// Checks the rows of the keys, in the order of their numbers.
     fn check_keys(&self) {
-        let fields = self.map.layout().fields();
+        let layout = self.map.layout();
+        let fields = layout.fields();
         for (number, key) in self.model.keys.iter().enumerate() {
             let row = self.map.keys().row(number);
             for (at, (field, cell)) in fields.iter().zip(key).enumerate() {
                 let interner = self.interners[at].as_ref();
                 // SAFETY: the row is a key of the map.
-                let stored = unsafe { cell_at(row, field, interner) };
+                let stored = unsafe { cell_at(row, layout, field, interner) };
                 assert_eq!(&stored, cell, "key {number} column {at}");
             }
         }
@@ -331,13 +332,26 @@ impl Tested {
 ///
 /// # Safety
 /// The row is one of a map, and `interner` has its symbols.
-unsafe fn cell_at(row: u64, field: &Field, interner: Option<&Interner>) -> Cell {
+unsafe fn cell_at(
+    row: u64,
+    layout: &RowLayout,
+    field: &Field,
+    interner: Option<&Interner>,
+) -> Cell {
+    use crate::kernel::row_store::{inline_text_bytes, MAX_INLINE_TEXT_BYTES};
     // SAFETY: forwarded to the caller, in the whole block.
     unsafe {
         let at = (row as usize + field.offset) as *const u8;
         if field.ty.is_variable() {
             let view = (at as *const View).read_unaligned();
-            return (!view.is_null()).then(|| view.bytes(field.ty).to_vec());
+            if view.is_null() {
+                return None;
+            }
+            if layout.uses_inline_text(field.ty) {
+                let mut scratch = [0u8; MAX_INLINE_TEXT_BYTES];
+                return Some(inline_text_bytes(view, field.ty, &mut scratch).to_vec());
+            }
+            return Some(view.bytes(field.ty).to_vec());
         }
         if let Some(interner) = interner {
             let key = (at as *const i32).read_unaligned();

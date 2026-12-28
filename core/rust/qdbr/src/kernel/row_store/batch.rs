@@ -29,18 +29,24 @@ use crate::kernel::boundary::assert_layout;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::{
-    enter_active_mask, enter_index_cache, layout, ActiveMask, ColumnDesc,
+    enter_active_mask, enter_index_cache, layout, ActiveMask, ColumnDesc, VARCHAR_ASCII,
+    VARCHAR_INLINED, VARCHAR_NULL,
 };
 use crate::kernel::expr::output::{HeldOutput, OutputBuffer, Values};
 use crate::kernel::expr::rows::MAX_MASK_WORDS;
 use crate::kernel::expr::state::{Options, State};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::OwnedVector;
-use crate::kernel::expr::view::View;
+use crate::kernel::expr::view::{Utf8, View, ASCII_FLAG};
 use crate::kernel::lists::{renew_room, renew_swapped, Excess, Renew};
 use crate::kernel::prefetch::prefetch_read;
-use crate::kernel::row_store::columns::{gather, FailedCells};
-use crate::kernel::row_store::layout::RowLayout;
+use crate::kernel::row_store::columns::{
+    gather, gather_columns_multi, gather_single_plain, l1_chunk_rows_for, prepare_dense_ptr,
+    FailedCells, MAX_STACK_COLUMNS,
+};
+use crate::kernel::row_store::layout::{
+    inline_text_bytes, Field, RowLayout, MAX_INLINE_TEXT_BYTES,
+};
 use crate::kernel::row_store::texts::HeldTexts;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use std::mem::{size_of, MaybeUninit};
@@ -62,10 +68,7 @@ pub struct FilterMask {
     pub words: [u64; MAX_MASK_WORDS],
 }
 
-/// The rows that [`RowBatch::gather`] takes through all columns at once when they lie far
-/// apart: their lines fit in the first-level cache.
-const FAR_ROWS: usize = 256;
-/// The size of a row that never spans two lines when it lies at a multiple of its size.
+/// The size of a row that never spans two cache lines when aligned to its size.
 const SHORT_ROW: usize = 16;
 
 /// What Java reads of a [`RowBatch`], at the address of its handle.
@@ -178,6 +181,9 @@ pub struct ColumnBuffer {
     picked: Option<(usize, u64)>,
     /// The bytes of the values, once they are described.
     written: usize,
+    /// Whether `self.vector` already stores native 16-byte `layout::VARCHAR` aux entries (every
+    /// row is NULL or `<= 9` bytes inlined directly in the aux buffer with `data = 0, data_size = 0`).
+    is_inlined_varchar: bool,
 }
 
 impl ColumnBuffer {
@@ -191,6 +197,7 @@ impl ColumnBuffer {
             column: 0,
             picked: None,
             written: 0,
+            is_inlined_varchar: false,
         };
         buffer.begin(ty, 0, 0)?;
         Ok(buffer)
@@ -205,11 +212,32 @@ impl ColumnBuffer {
         self.errors.clear();
         (self.ty, self.symbols, self.column) = (ty, symbols, column);
         self.picked = None;
+        self.is_inlined_varchar = false;
         Ok(())
     }
 
     /// Describes the values, of which there is one for each of `rows` rows, or one for all.
     pub fn describe(&mut self, rows: usize) -> KernelResult<ColumnDesc> {
+        if self.is_inlined_varchar {
+            let bytes = self.vector.bytes();
+            let aux_size = (rows * size_of::<View>()).min(bytes.len());
+            self.written = aux_size;
+            let errors = self.errors.records();
+            return Ok(ColumnDesc {
+                layout: layout::VARCHAR,
+                ty: self.ty.code(),
+                data: 0,
+                data_size: 0,
+                aux: if rows == 0 { 0 } else { bytes.as_ptr() as u64 },
+                aux_size: aux_size as u64,
+                index: 0,
+                identity_start: 0,
+                identity_step: 1,
+                errors: errors.as_ptr() as u64,
+                error_count: errors.len() as u64,
+                symbols: self.symbols,
+            });
+        }
         let output = self.buffer.describe(&self.vector, self.ty, rows)?;
         let bytes = self.vector.bytes();
         let is_in_place = output.data == bytes.as_ptr() as u64;
@@ -232,8 +260,8 @@ impl ColumnBuffer {
     /// # Safety
     /// The texts are readable.
     unsafe fn keep_texts(&mut self) -> KernelResult<()> {
-        if self.ty != SqlType::VARCHAR {
-            // the description of a STRING or a BINARY copies the values
+        if self.ty != SqlType::VARCHAR || self.is_inlined_varchar {
+            // STRING/BINARY copy on describe; native inlined VARCHAR owns all bytes in `self.vector`.
             return Ok(());
         }
         self.vector.own()?;
@@ -293,6 +321,7 @@ impl Renew for ColumnBuffer {
         self.errors.renew(excess);
         self.buffer.renew(excess);
         self.written = 0;
+        self.is_inlined_varchar = false;
     }
 }
 
@@ -457,7 +486,13 @@ impl RowBatch {
             unsafe { self.failure.push(failure) }?;
         }
         let mut written = self.text_bytes;
-        let mut allocated = self.failure.allocated();
+        let mut allocated = self.failure.allocated()
+            + self.columns.capacity() * size_of::<ColumnDesc>()
+            + self.buffers.capacity() * size_of::<ColumnBuffer>()
+            + self.lists.capacity() * size_of::<RowList>()
+            + self.held.capacity() * size_of::<Arc<RowBatch, QdbAllocator>>()
+            + self.texts.capacity() * size_of::<HeldTexts>()
+            + self.shared.capacity() * size_of::<HeldOutput>();
         for (at, buffer) in self.buffers.iter().enumerate() {
             allocated += buffer.allocated();
             written += if at < self.used_buffers {
@@ -951,8 +986,8 @@ impl RowBatch {
 
     /// Adds the values `fields` of the rows at `rows`. `symbols` has the address of the
     /// dictionary of each value of the layout, 0 for one that is no SYMBOL. With `is_far`
-    /// the rows lie apart in memory larger than the caches: [`FAR_ROWS`] rows at a time go
-    /// through all columns then, after their lines were asked for.
+    /// the rows lie apart in memory larger than the caches: L1-sized chunks go through all
+    /// columns together, after prefetching their lines.
     ///
     /// # Safety
     /// Each address is that of a row of `layout` that no one writes, whose texts are
@@ -973,26 +1008,88 @@ impl RowBatch {
             let ty = layout.field(index as usize)?.ty;
             buffer.begin(ty, symbols, first_column + at)?;
         }
-        // the kernel that found a row read its first bytes, and so all of a short row
+        // The kernel that found or walked a short row already read or prefetched its cache line.
         let is_far = is_far && stride > SHORT_ROW;
-        let size = if is_far { FAR_ROWS } else { rows.len() };
-        let mut first = 0;
-        loop {
-            let chunk = first..rows.len().min(first + size);
-            if is_far {
-                for &row in rows.get(chunk.clone()).unwrap_or_default() {
-                    prefetch_read(row as *const u8);
-                    prefetch_read((row as usize + stride - 8) as *const u8);
+        let tier = Tier::detect();
+        if fields.len() == 1 {
+            let field = *layout.field(fields[0] as usize)?;
+            if layout.uses_inline_text(field.ty) {
+                // SAFETY: forwarded to the caller.
+                unsafe { gather_inline_text(&field, rows, is_far, &mut buffers[0]) }?;
+            } else {
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    gather_single_plain(&field, rows, stride, is_far, &mut buffers[0].vector)?;
                 }
             }
+        } else if tier.has_wide_gather_4x8() && fields.len() <= MAX_STACK_COLUMNS {
+            let mut field_defs = [std::mem::MaybeUninit::<Field>::uninit(); MAX_STACK_COLUMNS];
+            let mut base_ptrs = [std::mem::MaybeUninit::<*mut u8>::uninit(); MAX_STACK_COLUMNS];
+            let mut n_plain = 0usize;
+            for (buffer, &index) in buffers.iter_mut().zip(fields) {
+                let field = *layout.field(index as usize)?;
+                if layout.uses_inline_text(field.ty) {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { gather_inline_text(&field, rows, is_far, buffer) }?;
+                } else {
+                    field_defs[n_plain].write(field);
+                    base_ptrs[n_plain].write(prepare_dense_ptr(
+                        &mut buffer.vector,
+                        field.width,
+                        rows.len(),
+                    )?);
+                    n_plain += 1;
+                }
+            }
+            if n_plain > 0 {
+                // SAFETY: `0..n_plain` elements of both arrays were initialized above, and every
+                // pointer is disjoint from `rows`.
+                unsafe {
+                    let fields_init =
+                        std::slice::from_raw_parts(field_defs.as_ptr().cast::<Field>(), n_plain);
+                    let ptrs_init =
+                        std::slice::from_raw_parts(base_ptrs.as_ptr().cast::<*mut u8>(), n_plain);
+                    gather_columns_multi(tier, fields_init, rows, ptrs_init, stride, is_far)
+                }?;
+            }
+        } else {
+            let size = l1_chunk_rows_for(rows.len(), stride, is_far).max(1);
+            // Handle inline text fields independently and gather all remaining fields in L1 chunks.
+            let mut has_plain = false;
             for (buffer, &index) in buffers.iter_mut().zip(fields) {
                 let field = layout.field(index as usize)?;
-                // SAFETY: forwarded to the caller.
-                unsafe { gather(field, rows, chunk.clone(), &mut buffer.vector) }?;
+                if layout.uses_inline_text(field.ty) {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { gather_inline_text(field, rows, is_far, buffer) }?;
+                } else {
+                    has_plain = true;
+                }
             }
-            first = chunk.end;
-            if first == rows.len() {
-                break;
+            if has_plain {
+                let mut first = 0;
+                loop {
+                    let chunk = first..rows.len().min(first + size);
+                    if is_far {
+                        for &row in rows.get(chunk.clone()).unwrap_or_default() {
+                            prefetch_read(row as *const u8);
+                            if stride > 64 {
+                                prefetch_read((row as usize + stride - 8) as *const u8);
+                            }
+                        }
+                    }
+                    for (buffer, &index) in buffers.iter_mut().zip(fields) {
+                        let field = layout.field(index as usize)?;
+                        if layout.uses_inline_text(field.ty) {
+                            continue;
+                        }
+                        // SAFETY: forwarded to the caller.
+                        unsafe { gather(field, rows, chunk.clone(), &mut buffer.vector) }?;
+                    }
+                    first = chunk.end;
+                    if first == rows.len() {
+                        break;
+                    }
+                }
             }
         }
         if failed.is_empty() {
@@ -1022,10 +1119,11 @@ impl RowBatch {
         Ok(())
     }
 
-    /// Returns whether every non-empty VARCHAR view in `self.buffers` points inside its own arena.
+    /// Returns whether every non-empty VARCHAR view in `self.buffers` points inside its own arena
+    /// (or is stored inline inside its own `layout::VARCHAR` aux buffer).
     pub fn owns_all_varchar_texts(&self) -> bool {
         for buffer in self.buffers.iter().take(self.used_buffers) {
-            if buffer.ty != SqlType::VARCHAR {
+            if buffer.ty != SqlType::VARCHAR || buffer.is_inlined_varchar {
                 continue;
             }
             let Ok(views) = buffer.vector.values::<View>() else {
@@ -1092,6 +1190,131 @@ impl RowBatch {
         }
         Ok(None)
     }
+}
+
+/// Maximum UTF-8 payload bytes QuestDB's native `layout::VARCHAR` aux entry stores inline.
+const MAX_NATIVE_INLINE_VARCHAR: usize = 9;
+
+/// Materializes an inline-packed key-row text slot (`<= 12` bytes) into a standard [`View`] whose
+/// payload lives in `arena` (never pointing back into the key-row memory!). Texts `> 12` bytes
+/// already carry a lasting/arena pointer and pass through unchanged.
+///
+/// # Safety
+/// `stored` is a valid inline-packed key-row text slot of type `ty`.
+#[inline(always)]
+unsafe fn materialize_inline_view(
+    stored: View,
+    ty: SqlType,
+    arena: &mut crate::kernel::expr::arena::Arena,
+) -> KernelResult<View> {
+    if stored.is_null() {
+        return Ok(View::NULL);
+    }
+    let size = stored.size(ty);
+    if size == 0 {
+        return Ok(View::from_parts(0, true, 0, 0));
+    }
+    if size <= MAX_INLINE_TEXT_BYTES {
+        let mut scratch = [0u8; MAX_INLINE_TEXT_BYTES];
+        // SAFETY: `size <= 12`, so `inline_text_bytes` unpacks from `stored` into `scratch`.
+        let bytes = unsafe { inline_text_bytes(stored, ty, &mut scratch) };
+        let tmp = View::of_head(stored.head(), bytes.as_ptr() as u64);
+        // SAFETY: `bytes` resides in `scratch` on the stack for the duration of `copy_to`.
+        return unsafe { tmp.copy_to(ty, arena) };
+    }
+    Ok(stored)
+}
+
+/// Gathers an inline-text key column (`VARCHAR` or `STRING`) from `rows` into `buffer` with
+/// complete lifetime safety (never leaving pointers into key-row memory).
+///
+/// For `VARCHAR`, optimistically packs native 16-byte `layout::VARCHAR` entries (`<= 9` bytes
+/// inlined directly into `buffer.vector` with zero arena allocation). If any row has `>= 10` bytes,
+/// retroactively converts `0..i` into `View`s backed by `buffer.vector`'s own arena and continues
+/// in standard `View` mode (`1..=12`B copied into `buffer`'s arena, `> 12`B passed through).
+///
+/// # Safety
+/// Every address in `rows` holds an inline-packed key-row text slot of type `field.ty` at
+/// `field.offset`.
+unsafe fn gather_inline_text(
+    field: &Field,
+    rows: &[u64],
+    is_far: bool,
+    buffer: &mut ColumnBuffer,
+) -> KernelResult<()> {
+    let count = rows.len();
+    let (views, arena) = buffer.vector.views(count)?;
+    if count == 0 {
+        buffer.is_inlined_varchar = false;
+        return Ok(());
+    }
+    if field.ty == SqlType::VARCHAR {
+        let mut is_inlined = true;
+        for (i, &row) in rows.iter().enumerate() {
+            if is_far && i + 16 < count {
+                prefetch_read((rows[i + 16] as usize + field.offset) as *const u8);
+            }
+            // SAFETY: forwarded to the caller.
+            let stored = unsafe { ((row as usize + field.offset) as *const View).read_unaligned() };
+            if is_inlined {
+                if stored.is_null() {
+                    views[i] = View::of_head(VARCHAR_NULL, 0);
+                    continue;
+                }
+                let len = stored.len();
+                if len <= MAX_NATIVE_INLINE_VARCHAR {
+                    let head = stored.head();
+                    let tail = stored.address();
+                    let is_ascii = ((head & ASCII_FLAG) != 0) || len == 0;
+                    let header = ((len as u64) << 4)
+                        | if is_ascii { VARCHAR_ASCII } else { 0 }
+                        | VARCHAR_INLINED;
+                    let low = header | ((head >> 32) << 8) | (tail << 40);
+                    let high = tail >> 24;
+                    views[i] = View::of_head(low, high);
+                    continue;
+                }
+                // Encountered a >= 10B VARCHAR: convert 0..i to arena-owned Views and switch modes.
+                is_inlined = false;
+                for prev in &mut views[..i] {
+                    let low = prev.head();
+                    if (low & VARCHAR_NULL) != 0 {
+                        *prev = View::NULL;
+                        continue;
+                    }
+                    let prev_len = ((low >> 4) & 0xF) as usize;
+                    let is_ascii = (low & VARCHAR_ASCII) != 0;
+                    if prev_len == 0 {
+                        *prev = View::from_parts(0, true, 0, 0);
+                        continue;
+                    }
+                    let mut entry = [0u8; 16];
+                    entry[..8].copy_from_slice(&low.to_le_bytes());
+                    entry[8..].copy_from_slice(&prev.address().to_le_bytes());
+                    let text_bytes = &entry[1..1 + prev_len];
+                    let tmp = View::of_encoded::<Utf8>(text_bytes, is_ascii)?;
+                    // SAFETY: `text_bytes` resides in `entry` on the stack during `copy_to`.
+                    *prev = unsafe { tmp.copy_to(SqlType::VARCHAR, arena) }?;
+                }
+            }
+            // SAFETY: forwarded to the caller.
+            views[i] = unsafe { materialize_inline_view(stored, SqlType::VARCHAR, arena) }?;
+        }
+        buffer.is_inlined_varchar = is_inlined;
+        return Ok(());
+    }
+    // `STRING` (UTF-16): materialize `1..=12`B (`1..=6` chars) into `buffer`'s own arena.
+    buffer.is_inlined_varchar = false;
+    for (i, &row) in rows.iter().enumerate() {
+        if is_far && i + 16 < count {
+            prefetch_read((rows[i + 16] as usize + field.offset) as *const u8);
+        }
+        // SAFETY: forwarded to the caller.
+        let stored = unsafe { ((row as usize + field.offset) as *const View).read_unaligned() };
+        // SAFETY: forwarded to the caller.
+        views[i] = unsafe { materialize_inline_view(stored, field.ty, arena) }?;
+    }
+    Ok(())
 }
 
 /// The BOOLEAN column that is true in every row.
@@ -1866,6 +2089,342 @@ mod tests {
             assert_eq!(limited.rss_mem_used(), 0);
         }
         drop((batch, caller_rows));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn gather_inline_texts_is_lifetime_safe_after_key_row_poisoning() {
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::expr::view::{Utf16, Utf8};
+        use crate::kernel::key_columns::{KeyPart, KeyShape};
+        use crate::kernel::row_store::{pack_inline_text, MAX_INLINE_TEXT_BYTES};
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+
+        // Test 1: Pure <= 9B VARCHAR batch (including NULL, empty "", ASCII, multi-byte UTF-8)
+        // emits native `layout::VARCHAR` with zero arena allocation and survives row poisoning.
+        {
+            let shape = KeyShape::new(
+                &[KeyPart { ty: SqlType::VARCHAR, is_null_equal: true }],
+                &alloc,
+            )
+            .unwrap();
+            let layout = shape.layout(&alloc).unwrap();
+            assert!(layout.has_inline_texts());
+            let samples: &[Option<&[u8]>] = &[
+                None,
+                Some(b""),
+                Some(b"a"),
+                Some(b"abcd"),
+                Some(b"abcde"),
+                Some(b"12345678"),
+                Some(b"123456789"),
+                Some("caf\u{00e9}".as_bytes()), // 5 bytes multi-byte UTF-8
+                Some("\u{1f680}ok!".as_bytes()), // 7 bytes with 4-byte emoji
+            ];
+            let mut key_rows = vec![0u8; samples.len() * layout.stride()];
+            let field = layout.field(0).unwrap();
+            let mut row_addrs = Vec::with_capacity(samples.len());
+            for (i, sample) in samples.iter().enumerate() {
+                let ptr = key_rows.as_mut_ptr().wrapping_add(i * layout.stride());
+                row_addrs.push(ptr as u64);
+                let view = match sample {
+                    None => View::NULL,
+                    Some(b) => {
+                        let raw = View::text::<Utf8>(b, b.is_ascii()).unwrap();
+                        // SAFETY: `b` is live.
+                        unsafe { pack_inline_text(raw, SqlType::VARCHAR) }
+                    }
+                };
+                // SAFETY: `ptr + field.offset` lies in `key_rows`.
+                unsafe { (ptr.add(field.offset) as *mut View).write_unaligned(view) };
+            }
+            let failed = FailedCells::new(&alloc);
+            let mut batch = RowBatch::new(&alloc);
+            // SAFETY: `row_addrs` point into `key_rows`.
+            unsafe { batch.gather(&layout, &[0], &row_addrs, &[], &failed, false) }.unwrap();
+            assert!(batch.owns_all_varchar_texts());
+            assert_eq!(batch.buffer_arena_bytes(), 0);
+            // Poison and drop key rows BEFORE `keep_texts`, `end`, and reading!
+            key_rows.fill(0xFE);
+            drop(key_rows);
+            // SAFETY: native inlined VARCHAR owns all its bytes.
+            unsafe { batch.keep_texts() }.unwrap();
+            batch.end(samples.len(), None).unwrap();
+            let col = batch.columns()[0];
+            assert_eq!(col.layout, layout::VARCHAR);
+            assert_eq!(col.data, 0);
+            assert_eq!(col.data_size, 0);
+            let got = read(&[col], samples.len());
+            for (i, sample) in samples.iter().enumerate() {
+                let want: Cell = sample.map(|b| b.to_vec());
+                assert_eq!(got[i][0], want, "pure <=9B row {i}");
+            }
+            batch.renew(&mut Excess::new(usize::MAX));
+            drop((batch, failed, layout, shape));
+        }
+
+        // Test 2: Mixed batch covering lengths 0, 1, 4, 8, 9, 10, 11, 12, 13, 16, 64, 1000 +
+        // NULL + multi-byte UTF-8 (triggers retroactive 0..i conversion on hitting 10B!).
+        {
+            let shape = KeyShape::new(
+                &[
+                    KeyPart { ty: SqlType::VARCHAR, is_null_equal: true },
+                    KeyPart { ty: SqlType::STRING, is_null_equal: true },
+                    KeyPart { ty: SqlType::BINARY, is_null_equal: true },
+                ],
+                &alloc,
+            )
+            .unwrap();
+            let layout = shape.layout(&alloc).unwrap();
+            let lens = [0usize, 1, 4, 8, 9, 10, 11, 12, 13, 16, 64, 1000];
+            let mut vc_backing: Vec<Option<Vec<u8>>> = vec![None];
+            for &l in &lens {
+                vc_backing.push(Some((0..l).map(|k| b'a' + (k % 26) as u8).collect()));
+            }
+            vc_backing.push(Some(
+                "\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}!"
+                    .as_bytes()
+                    .to_vec(),
+            )); // 11B UTF-8
+            let n = vc_backing.len();
+            let str_backing: Vec<Option<Vec<[u8; 2]>>> = (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        None
+                    } else {
+                        let units = [0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 100, 6][i % 14];
+                        Some(
+                            (0..units)
+                                .map(|k| [b'A' + (k % 26) as u8, (k / 26) as u8])
+                                .collect(),
+                        )
+                    }
+                })
+                .collect();
+            let bin_backing: Vec<Option<Vec<u8>>> = (0..n)
+                .map(|i| (i != 0).then(|| (0..(i * 3)).map(|k| k as u8).collect()))
+                .collect();
+
+            let mut key_rows = vec![0u8; n * layout.stride()];
+            let mut row_addrs = Vec::with_capacity(n);
+            for i in 0..n {
+                let ptr = key_rows.as_mut_ptr().wrapping_add(i * layout.stride());
+                row_addrs.push(ptr as u64);
+                // Field 0: VARCHAR (inline when <= 12B)
+                let f0 = layout.field(0).unwrap();
+                let v0 = match &vc_backing[i] {
+                    None => View::NULL,
+                    Some(b) => {
+                        let raw = View::text::<Utf8>(b, b.is_ascii()).unwrap();
+                        if b.len() <= MAX_INLINE_TEXT_BYTES {
+                            unsafe { pack_inline_text(raw, SqlType::VARCHAR) }
+                        } else {
+                            raw
+                        }
+                    }
+                };
+                // Field 1: STRING (inline when <= 12B = <= 6 UTF-16 units)
+                let f1 = layout.field(1).unwrap();
+                let v1 = match &str_backing[i] {
+                    None => View::NULL,
+                    Some(u) => {
+                        let is_ascii = u.iter().all(|c| c[1] == 0 && c[0] < 0x80);
+                        let raw = View::text::<Utf16>(u, is_ascii).unwrap();
+                        if u.len() * 2 <= MAX_INLINE_TEXT_BYTES {
+                            unsafe { pack_inline_text(raw, SqlType::STRING) }
+                        } else {
+                            raw
+                        }
+                    }
+                };
+                // Field 2: BINARY (never inlined)
+                let f2 = layout.field(2).unwrap();
+                let v2 = match &bin_backing[i] {
+                    None => View::NULL,
+                    Some(b) => View::binary(b),
+                };
+                // SAFETY: fields lie within `key_rows`.
+                unsafe {
+                    (ptr.add(f0.offset) as *mut View).write_unaligned(v0);
+                    (ptr.add(f1.offset) as *mut View).write_unaligned(v1);
+                    (ptr.add(f2.offset) as *mut View).write_unaligned(v2);
+                }
+            }
+            let failed = FailedCells::new(&alloc);
+            let mut batch = RowBatch::new(&alloc);
+            // SAFETY: `row_addrs` and backing vectors are live.
+            unsafe { batch.gather(&layout, &[0, 1, 2], &row_addrs, &[], &failed, true) }.unwrap();
+            // Poison and drop key_rows BEFORE keep_texts & end!
+            key_rows.fill(0xDE);
+            drop(key_rows);
+            // Now copy >12B VARCHAR texts into batch and drop ALL original backing buffers!
+            unsafe { batch.keep_texts() }.unwrap();
+            assert!(batch.owns_all_varchar_texts());
+            batch.end(n, None).unwrap();
+            let want_vc = vc_backing.clone();
+            let want_str = str_backing.clone();
+            let want_bin = bin_backing.clone();
+            drop((vc_backing, str_backing, bin_backing));
+
+            let got = read(batch.columns(), n);
+            for i in 0..n {
+                let w0: Cell = want_vc[i].clone();
+                let w1: Cell = want_str[i].as_ref().map(|u| u.as_flattened().to_vec());
+                let w2: Cell = want_bin[i].clone();
+                assert_eq!(got[i][0], w0, "mixed VARCHAR row {i}");
+                assert_eq!(got[i][1], w1, "mixed STRING row {i}");
+                assert_eq!(got[i][2], w2, "mixed BINARY row {i}");
+            }
+            batch.renew(&mut Excess::new(usize::MAX));
+            drop((batch, failed, layout, shape));
+        }
+
+        // Test 3: Tight-MemoryTracker OOM during retroactive VARCHAR conversion (<=9B followed by
+        // 10..=12B) and during STRING inline materialization leaves batch reusable with zero leak.
+        {
+            // 3a: Retroactive VARCHAR conversion OOM.
+            let shape = KeyShape::new(
+                &[KeyPart { ty: SqlType::VARCHAR, is_null_equal: true }],
+                &alloc,
+            )
+            .unwrap();
+            let layout = shape.layout(&alloc).unwrap();
+            let field = layout.field(0).unwrap();
+            let short_samples: [&[u8]; 12] = [
+                b"alpha", b"beta12", b"gamma7", b"delta8", b"epsil9", b"zeta01", b"eta002",
+                b"theta3", b"iota04", b"kappa5", b"lambd6", b"mu0007",
+            ];
+            let mut warm_rows = vec![0u8; short_samples.len() * layout.stride()];
+            let mut warm_addrs = Vec::with_capacity(short_samples.len());
+            for (i, &b) in short_samples.iter().enumerate() {
+                let ptr = warm_rows.as_mut_ptr().wrapping_add(i * layout.stride());
+                warm_addrs.push(ptr as u64);
+                let raw = View::text::<Utf8>(b, true).unwrap();
+                // SAFETY: `b` is live and `ptr + field.offset` lies in `warm_rows`.
+                unsafe {
+                    (ptr.add(field.offset) as *mut View)
+                        .write_unaligned(pack_inline_text(raw, SqlType::VARCHAR));
+                }
+            }
+            // Replace the last row with a 12-byte inline VARCHAR to trigger retroactive conversion.
+            let mut mixed_rows = warm_rows.clone();
+            let mut mixed_addrs = Vec::with_capacity(short_samples.len());
+            for i in 0..short_samples.len() {
+                mixed_addrs.push(mixed_rows.as_mut_ptr().wrapping_add(i * layout.stride()) as u64);
+            }
+            let last_bytes = b"0123456789ab";
+            let last_raw = View::text::<Utf8>(last_bytes, true).unwrap();
+            // SAFETY: `last_bytes` is live and points into `mixed_rows`.
+            unsafe {
+                let last_ptr = mixed_rows
+                    .as_mut_ptr()
+                    .wrapping_add((short_samples.len() - 1) * layout.stride());
+                (last_ptr.add(field.offset) as *mut View)
+                    .write_unaligned(pack_inline_text(last_raw, SqlType::VARCHAR));
+            }
+            let failed = FailedCells::new(&alloc);
+            let mut batch = RowBatch::new(&alloc);
+            // Warm up `views` allocation with pure <=9B rows (zero arena allocation).
+            // SAFETY: `warm_addrs` point into `warm_rows`.
+            unsafe { batch.gather(&layout, &[0], &warm_addrs, &[], &failed, false) }.unwrap();
+            assert_eq!(batch.buffer_arena_bytes(), 0);
+            batch.clear();
+            // Cap memory tightly so `views` succeeds while retroactive arena copy fails with OOM.
+            tas.set_tracker_limit(tas.tracker_used() + 32);
+            // SAFETY: `mixed_addrs` point into `mixed_rows`.
+            let oom = unsafe { batch.gather(&layout, &[0], &mixed_addrs, &[], &failed, false) };
+            assert!(
+                oom.is_err(),
+                "expected OOM during retroactive VARCHAR conversion"
+            );
+            // Lift limit, clear, reuse batch cleanly, and verify exact contents.
+            tas.set_tracker_limit(usize::MAX);
+            batch.clear();
+            // SAFETY: `mixed_addrs` point into `mixed_rows`.
+            unsafe { batch.gather(&layout, &[0], &mixed_addrs, &[], &failed, false) }.unwrap();
+            mixed_rows.fill(0xFE);
+            drop(mixed_rows);
+            // SAFETY: all rows are <=12B and materialized into batch arena.
+            unsafe { batch.keep_texts() }.unwrap();
+            batch.end(short_samples.len(), None).unwrap();
+            let got = read(batch.columns(), short_samples.len());
+            for (i, &b) in short_samples.iter().enumerate() {
+                let want = if i == short_samples.len() - 1 {
+                    Some(last_bytes.to_vec())
+                } else {
+                    Some(b.to_vec())
+                };
+                assert_eq!(got[i][0], want, "reused VARCHAR row {i}");
+            }
+            batch.renew(&mut Excess::new(usize::MAX));
+            drop((batch, failed, layout, shape));
+
+            // 3b: Inline STRING (UTF-16) materialization OOM.
+            let shape = KeyShape::new(
+                &[KeyPart { ty: SqlType::STRING, is_null_equal: true }],
+                &alloc,
+            )
+            .unwrap();
+            let layout = shape.layout(&alloc).unwrap();
+            let field = layout.field(0).unwrap();
+            let n = 12usize;
+            let mut null_rows = vec![0u8; n * layout.stride()];
+            let mut null_addrs = Vec::with_capacity(n);
+            for i in 0..n {
+                let ptr = null_rows.as_mut_ptr().wrapping_add(i * layout.stride());
+                null_addrs.push(ptr as u64);
+                // SAFETY: `ptr + field.offset` lies in `null_rows`.
+                unsafe { (ptr.add(field.offset) as *mut View).write_unaligned(View::NULL) };
+            }
+            let sample_utf16: [[u8; 2]; 5] =
+                [[b'q', 0], [b'd', 0], [b'b', 0], [b'5', 0], [b'b', 0]];
+            let mut str_rows = vec![0u8; n * layout.stride()];
+            let mut str_addrs = Vec::with_capacity(n);
+            for i in 0..n {
+                let ptr = str_rows.as_mut_ptr().wrapping_add(i * layout.stride());
+                str_addrs.push(ptr as u64);
+                let raw = View::text::<Utf16>(&sample_utf16, true).unwrap();
+                // SAFETY: `sample_utf16` is live and `ptr + field.offset` lies in `str_rows`.
+                unsafe {
+                    (ptr.add(field.offset) as *mut View)
+                        .write_unaligned(pack_inline_text(raw, SqlType::STRING));
+                }
+            }
+            let failed = FailedCells::new(&alloc);
+            let mut batch = RowBatch::new(&alloc);
+            // Warm up `views` with NULL STRING rows (zero arena allocation).
+            // SAFETY: `null_addrs` point into `null_rows`.
+            unsafe { batch.gather(&layout, &[0], &null_addrs, &[], &failed, false) }.unwrap();
+            assert_eq!(batch.buffer_arena_bytes(), 0);
+            batch.clear();
+            tas.set_tracker_limit(tas.tracker_used() + 32);
+            // SAFETY: `str_addrs` point into `str_rows`.
+            let oom = unsafe { batch.gather(&layout, &[0], &str_addrs, &[], &failed, false) };
+            assert!(
+                oom.is_err(),
+                "expected OOM during inline STRING materialization"
+            );
+            tas.set_tracker_limit(usize::MAX);
+            batch.clear();
+            // SAFETY: `str_addrs` point into `str_rows`.
+            unsafe { batch.gather(&layout, &[0], &str_addrs, &[], &failed, false) }.unwrap();
+            str_rows.fill(0xEE);
+            drop(str_rows);
+            // SAFETY: all rows are <=12B and materialized into batch arena.
+            unsafe { batch.keep_texts() }.unwrap();
+            batch.end(n, None).unwrap();
+            let got = read(batch.columns(), n);
+            let want_bytes: Cell = Some(sample_utf16.as_flattened().to_vec());
+            for (i, row) in got.iter().enumerate() {
+                assert_eq!(row[0], want_bytes, "reused STRING row {i}");
+            }
+            batch.renew(&mut Excess::new(usize::MAX));
+            drop((batch, failed, layout, shape));
+        }
+
+        drop(alloc);
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

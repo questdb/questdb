@@ -63,15 +63,17 @@
 use crate::allocator::QdbAllocator;
 use crate::kernel::error::KernelResult;
 use crate::kernel::join::found::Found;
-use crate::kernel::join::index::prefetch_row;
+use crate::kernel::join::index::{head_address, pack_head, prefetch_row};
 use crate::kernel::key_columns::StoredWord;
 use crate::kernel::partition::Partitioning;
-use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::prefetch::{l2_cache_bytes, prefetch_read};
 use crate::kernel::row_store::{Block, RowRun};
-use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier, CHUNK};
+use crate::kernel::simd::{dispatch, first_rows, KeyRange, Simd, SimdTask, Tier, CHUNK, WORD};
 use std::cell::UnsafeCell;
 use std::hint::select_unpredictable;
 use std::ops::Range;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::{u64x8, Select};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -86,8 +88,12 @@ const SMALL_BYTES: [u64; 2] = [1 << 13, 1 << 16];
 const SPREAD_ROWS: usize = 1 << 18;
 /// The rows that a search takes through its steps at once.
 const SEARCHED: usize = 128;
-/// The bits of a [`KeySet`] from which a build asks for them ahead.
-const FAR_BYTES: usize = 1 << 19;
+/// The bits of a [`KeySet`] from which a build asks for them ahead, derived from the detected
+/// per-core L2 cache size (clamped to `[128 KiB, 1 MiB]`).
+#[inline]
+fn far_bytes() -> usize {
+    (l2_cache_bytes() / 2).clamp(128 * 1024, 1 << 20)
+}
 
 /// The memory that an index by place for `rows` rows may take whatever the hashed one would, as it
 /// spares each row of a probe its hash and the test of a tag.
@@ -269,7 +275,7 @@ impl KeySet {
         needs_unique: bool,
         has_repeats: &AtomicBool,
     ) {
-        let is_far = self.size() > FAR_BYTES;
+        let is_far = self.size() > far_bytes();
         let mut places = [0; CHUNK];
         for first in (0..run.rows).step_by(CHUNK) {
             if needs_unique && has_repeats.load(Ordering::Relaxed) {
@@ -334,6 +340,19 @@ impl KeySet {
 
     /// Tells `found` of each of `words` whether the set has it, and returns it.
     pub fn search<F: Found>(&self, tier: Tier, words: &[u64], is_large: bool, found: F) -> F {
+        if self.places.keys < MAX_REG_BITSET_BITS as u64 {
+            return dispatch(
+                tier,
+                SearchRegSet {
+                    places: self.places,
+                    bits: self.word(0),
+                    size_bytes: self.size(),
+                    words,
+                    is_large,
+                    found,
+                },
+            );
+        }
         let lookup = InSet { bits: self.word(0) };
         search(tier, self.places, words, lookup, is_large, found)
     }
@@ -366,7 +385,14 @@ pub struct Ordered {
     rows: usize,
     kept: usize,
     stride: usize,
+    /// Whether `entries` carries exact per-key row counts (with sentinel entries behind every
+    /// partition / key) so [`Ordered::search`] can pack counts into build head addresses.
+    has_exact_counts: bool,
 }
+
+/// High bit set on absent [`Numbers::Places`] entries once [`Ordered::end`] fills in next-key
+/// row offsets for O(1) exact row counts.
+const ABSENT_BIT: u32 = 1 << 31;
 
 // SAFETY: `UnsafeCell` fields are mutated exclusively during teardown after all probes finish.
 unsafe impl Send for Ordered {}
@@ -400,7 +426,12 @@ impl Ordered {
         stride: usize,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
-        let index = Block::zeroed(Self::bytes(places, rows) as usize, allocator)?;
+        let is_by_place = Self::is_by_place(places, rows);
+        // Reserve one trailing sentinel u32 for `Numbers::Places` so a single u64 load at
+        // `entries[place]` always reads both `entries[place]` and `entries[place + 1]` in bounds.
+        let alloc_bytes =
+            Self::bytes(places, rows) as usize + if is_by_place { size_of::<u32>() } else { 0 };
+        let index = Block::zeroed(alloc_bytes, allocator)?;
         let bits_of = |count: u64| u64::BITS - (count - 1).leading_zeros();
         let place_bits = bits_of(places.count());
         let shift = match partitioning.bits {
@@ -413,7 +444,7 @@ impl Ordered {
             }
         };
         let entries = OnceLock::new();
-        let (numbers, shift) = if Self::is_by_place(places, rows) {
+        let (numbers, shift) = if is_by_place {
             let _ = entries.set(index);
             (Numbers::Places, shift)
         } else {
@@ -423,15 +454,25 @@ impl Ordered {
                 shift.max(u64::BITS.trailing_zeros()),
             )
         };
+        let block_bytes = (rows + 1) * stride;
+        let block = Block::new(block_bytes, allocator)?;
+        let start = block.ptr() as u64;
+        let end = start.wrapping_add(block_bytes as u64);
+        if start >> 48 != 0 || end >> 48 != 0 {
+            return Err(crate::kernel::error::KernelError::invalid(
+                "an address of more than 48 bits",
+            ));
+        }
         Ok(Self {
             places,
             partitions: PlacePartitions { places, shift },
             numbers,
             entries: UnsafeCell::new(entries),
-            block: UnsafeCell::new(Block::new((rows + 1) * stride, allocator)?),
+            block: UnsafeCell::new(block),
             rows,
             kept: 0,
             stride,
+            has_exact_counts: false,
         })
     }
 
@@ -483,10 +524,82 @@ impl Ordered {
 
     /// Ends the build, which kept `rows` rows. `needs_entries` tells whether some key has
     /// several, or a number that is not that of its row.
+    ///
+    /// When all rows were kept (`rows == self.rows`) and entries exist, prepares O(1) exact
+    /// per-key row counts by writing sentinel entries behind keys and partitions.
     pub fn end(&mut self, rows: usize, needs_entries: bool) {
         self.kept = rows;
+        self.has_exact_counts = false;
         if !needs_entries {
             self.entries.get_mut().take();
+            self.has_exact_counts = true;
+            return;
+        }
+        if self.kept != self.rows || self.rows == 0 {
+            return;
+        }
+        let Some(entries_block) = self.entries.get_mut().get_mut() else {
+            return;
+        };
+        let entries = entries_block.ptr() as *mut u32;
+        match &mut self.numbers {
+            Numbers::Places => {
+                // Reserve top bit (`ABSENT_BIT`) to mark absent places while carrying the next
+                // present key's 1-based row start so a single u64 load yields exact counts across
+                // gaps and after the last key.
+                if self.rows >= (ABSENT_BIT as usize - 1) {
+                    return;
+                }
+                let total_places = self.places.count() as usize;
+                let mut next_start = self.rows as u32 + 1;
+                // SAFETY: `Ordered::new` allocated `total_places + 1` u32 entries.
+                unsafe {
+                    *entries.add(total_places) = next_start | ABSENT_BIT;
+                    for p in (0..total_places).rev() {
+                        let e = *entries.add(p);
+                        if e != 0 {
+                            next_start = e;
+                        } else {
+                            *entries.add(p) = next_start | ABSENT_BIT;
+                        }
+                    }
+                }
+                self.has_exact_counts = true;
+            }
+            Numbers::Ranks(words_of) => {
+                // Multi-partition `lay_ordered` starts each partition's ranks at its starting row
+                // offset `first`, leaving unused entries `[to..next_first]` zeroed when a partition
+                // had repeated keys. Write sentinel `entries[to] = next_first - to` behind every
+                // non-empty partition that has repeats so `entries[k+1] - entries[k] + 1` gives
+                // the exact row count of every key `k`, including the last key of each partition.
+                let ranks = Ranks { words: words_of.get_mut().ptr() as *mut Word };
+                let mut next_row_start = self.rows as u64;
+                for p in (0..self.partitions.count()).rev() {
+                    let mut distinct = 0u64;
+                    let mut first_word_start = 0u64;
+                    let mut is_first = true;
+                    for place in self.partitions.places(p).step_by(64) {
+                        // SAFETY: every place of every partition lies inside `ranks`.
+                        let [bits, before] = unsafe { *ranks.word(place) };
+                        if is_first {
+                            first_word_start = before;
+                            is_first = false;
+                        }
+                        distinct += bits.count_ones() as u64;
+                    }
+                    if distinct > 0 {
+                        let to = first_word_start + distinct;
+                        if to < next_row_start {
+                            // SAFETY: `to < next_row_start <= self.rows < self.rows + 2`.
+                            unsafe {
+                                *entries.add(to as usize) = (next_row_start - to) as u32;
+                            }
+                        }
+                        next_row_start = first_word_start;
+                    }
+                }
+                self.has_exact_counts = true;
+            }
         }
     }
 
@@ -504,28 +617,54 @@ impl Ordered {
         let entries = self.entries() as *const u32;
         match (&self.numbers, entries.is_null()) {
             (Numbers::Places, true) => {
-                let lookup = AtPlace { start, stride, rows: self.kept as u64 };
-                search(tier, places, words, lookup, is_large, found)
+                if F::PACKS_COUNT {
+                    let lookup = AtPlace::<true> { start, stride, rows: self.kept as u64 };
+                    search(tier, places, words, lookup, is_large, found)
+                } else {
+                    let lookup = AtPlace::<false> { start, stride, rows: self.kept as u64 };
+                    search(tier, places, words, lookup, is_large, found)
+                }
             }
-            (Numbers::Places, false) => {
-                let lookup = ByEntry { entries, before, stride };
-                search(tier, places, words, lookup, is_large, found)
-            }
+            (Numbers::Places, false) => match (self.has_exact_counts, F::PACKS_COUNT) {
+                (true, true) => {
+                    let lookup = ByEntry::<true, true> { entries, before, stride };
+                    search(tier, places, words, lookup, is_large, found)
+                }
+                (true, false) => {
+                    let lookup = ByEntry::<true, false> { entries, before, stride };
+                    search(tier, places, words, lookup, is_large, found)
+                }
+                (false, _) => {
+                    let lookup = ByEntry::<false, false> { entries, before, stride };
+                    search(tier, places, words, lookup, is_large, found)
+                }
+            },
             (Numbers::Ranks(words_of), is_direct) => {
                 // SAFETY: `words_of` is immutable during search.
                 let ranks = Ranks {
                     words: unsafe { (*words_of.get()).ptr() } as *mut Word,
                 };
                 if is_direct {
-                    let lookup = AtRank { ranks, before, stride };
-                    search(tier, places, words, lookup, is_large, found)
+                    if F::PACKS_COUNT {
+                        let lookup = AtRank::<true> { ranks, before, stride };
+                        search(tier, places, words, lookup, is_large, found)
+                    } else {
+                        let lookup = AtRank::<false> { ranks, before, stride };
+                        search(tier, places, words, lookup, is_large, found)
+                    }
                 } else {
                     let entries = entries.wrapping_sub(1);
                     // no key has it, as there are no more keys than rows before the build left
                     // some out
                     let none = self.rows as u64 + 1;
-                    let lookup = ByRankedEntry { ranks, entries, before, stride, none };
-                    search(tier, places, words, lookup, is_large, found)
+                    if self.has_exact_counts && F::PACKS_COUNT {
+                        let lookup = ByRankedEntry::<true> { ranks, entries, before, stride, none };
+                        search(tier, places, words, lookup, is_large, found)
+                    } else {
+                        let lookup =
+                            ByRankedEntry::<false> { ranks, entries, before, stride, none };
+                        search(tier, places, words, lookup, is_large, found)
+                    }
                 }
             }
         }
@@ -713,8 +852,10 @@ impl Ordered {
         // SAFETY: `OnceLock` handles concurrent initialization during build; teardown has not started.
         let entries = unsafe { &*self.entries.get() };
         if entries.get().is_none() {
-            // one more than the rows is that of a word without a key
-            let size = (self.rows + 1) * size_of::<u32>();
+            // Two sentinel u32s behind `0..self.rows`: `entries[self.rows]` serves misses (`none`)
+            // and the last key's next-entry load, and `entries[self.rows + 1]` keeps the u64 pair
+            // load at `count == self.none` strictly in bounds.
+            let size = (self.rows + 2) * size_of::<u32>();
             // another thread may have been faster
             let _ = entries.set(Block::zeroed(size, allocator)?);
         }
@@ -790,13 +931,13 @@ impl Lookup for InSet {
 
 /// A table with one row for each of its `rows` first places, and none for the others.
 #[derive(Copy, Clone)]
-struct AtPlace {
+struct AtPlace<const PACKS: bool> {
     start: u64,
     stride: u64,
     rows: u64,
 }
 
-impl Lookup for AtPlace {
+impl<const PACKS: bool> Lookup for AtPlace<PACKS> {
     const LEADS_ON: bool = false;
 
     #[inline(always)]
@@ -809,23 +950,28 @@ impl Lookup for AtPlace {
 
     #[inline(always)]
     unsafe fn find(self, place: u64) -> (u64, bool) {
+        let addr = self.start.wrapping_add(place * self.stride);
         (
-            self.start.wrapping_add(place * self.stride),
+            if PACKS { pack_head(addr, 1) } else { addr },
             place < self.rows,
         )
     }
 }
 
 /// A table with an entry per place, one more than the number of the row.
+///
+/// With `EXACT`, absent entries carry [`ABSENT_BIT`] plus the next present key's 1-based row
+/// start, and a trailing sentinel sits at `entries[places.count()]`, so a single unaligned `u64`
+/// load returns both `entries[place]` and `entries[place + 1]` and yields the exact row count.
 #[derive(Copy, Clone)]
-struct ByEntry {
+struct ByEntry<const EXACT: bool, const PACKS: bool> {
     entries: *const u32,
     /// The address of the row before the first one.
     before: u64,
     stride: u64,
 }
 
-impl Lookup for ByEntry {
+impl<const EXACT: bool, const PACKS: bool> Lookup for ByEntry<EXACT, PACKS> {
     #[inline(always)]
     fn ask(self, place: u64) {
         prefetch_read(self.entries.wrapping_add(place as usize));
@@ -833,30 +979,48 @@ impl Lookup for ByEntry {
 
     #[inline(always)]
     unsafe fn find(self, place: u64) -> (u64, bool) {
-        // SAFETY: forwarded to the caller.
-        let entry = unsafe { *self.entries.add(place as usize) };
-        (
-            self.before.wrapping_add(entry as u64 * self.stride),
-            entry != 0,
-        )
+        if EXACT {
+            // SAFETY: `Ordered::new` allocated `places.count() + 1` u32 entries, so reading 8 bytes
+            // at `place < places.count()` is always in bounds.
+            let pair = unsafe { (self.entries.add(place as usize) as *const u64).read_unaligned() };
+            let cur = pair as u32;
+            let is_found = (cur as i32) > 0;
+            let start_idx = (cur & !ABSENT_BIT) as u64;
+            let addr = self.before.wrapping_add(start_idx * self.stride);
+            let row = if PACKS {
+                let next = ((pair >> 32) as u32) & !ABSENT_BIT;
+                let count = next.wrapping_sub(cur & !ABSENT_BIT) as u64;
+                pack_head(addr, count)
+            } else {
+                addr
+            };
+            (row, is_found)
+        } else {
+            // SAFETY: forwarded to the caller.
+            let entry = unsafe { *self.entries.add(place as usize) };
+            (
+                self.before.wrapping_add(entry as u64 * self.stride),
+                entry != 0,
+            )
+        }
     }
 
     #[inline(always)]
     fn ask_row(self, row: u64) {
-        prefetch_row(row, self.stride as usize);
+        prefetch_row(head_address(row), self.stride as usize);
     }
 }
 
 /// A table with one row per key.
 #[derive(Copy, Clone)]
-struct AtRank {
+struct AtRank<const PACKS: bool> {
     ranks: Ranks,
     /// The address of the row before the first one.
     before: u64,
     stride: u64,
 }
 
-impl Lookup for AtRank {
+impl<const PACKS: bool> Lookup for AtRank<PACKS> {
     const TESTS_FIRST: bool = true;
 
     #[inline(always)]
@@ -874,18 +1038,19 @@ impl Lookup for AtRank {
     unsafe fn find(self, place: u64) -> (u64, bool) {
         // SAFETY: forwarded to the caller.
         let (count, is_there) = unsafe { self.ranks.count_to(place) };
-        (self.before.wrapping_add(count * self.stride), is_there)
+        let addr = self.before.wrapping_add(count * self.stride);
+        (if PACKS { pack_head(addr, 1) } else { addr }, is_there)
     }
 
     #[inline(always)]
     fn ask_row(self, row: u64) {
-        prefetch_row(row, self.stride as usize);
+        prefetch_row(head_address(row), self.stride as usize);
     }
 }
 
 /// A table with an entry per key.
 #[derive(Copy, Clone)]
-struct ByRankedEntry {
+struct ByRankedEntry<const PACKS: bool> {
     ranks: Ranks,
     /// The entry before that of the first key, as the keys count from 1.
     entries: *const u32,
@@ -896,7 +1061,7 @@ struct ByRankedEntry {
     none: u64,
 }
 
-impl Lookup for ByRankedEntry {
+impl<const PACKS: bool> Lookup for ByRankedEntry<PACKS> {
     const HAS_STEP: bool = true;
     const TESTS_FIRST: bool = true;
 
@@ -925,17 +1090,136 @@ impl Lookup for ByRankedEntry {
 
     #[inline(always)]
     unsafe fn find(self, count: u64) -> (u64, bool) {
-        // SAFETY: forwarded to the caller.
-        let more = unsafe { *self.entries.wrapping_add(count as usize) } as u64;
-        (
-            self.before.wrapping_add((count + more) * self.stride),
-            count != self.none,
-        )
+        if PACKS {
+            // SAFETY: `Ordered::rank_entries` allocates `rows + 2` u32s and `self.entries` is
+            // `base - 1`, so reading 8 bytes at `1 <= count <= rows + 1` reads `0..=rows + 1`.
+            let pair = unsafe {
+                (self.entries.wrapping_add(count as usize) as *const u64).read_unaligned()
+            };
+            let more = pair as u32;
+            let next_more = (pair >> 32) as u32;
+            let addr = self
+                .before
+                .wrapping_add((count + more as u64) * self.stride);
+            let rows = next_more.wrapping_sub(more).wrapping_add(1) as u64;
+            (pack_head(addr, rows), count != self.none)
+        } else {
+            // SAFETY: forwarded to the caller.
+            let more = unsafe { *self.entries.wrapping_add(count as usize) } as u64;
+            (
+                self.before.wrapping_add((count + more) * self.stride),
+                count != self.none,
+            )
+        }
     }
 
     #[inline(always)]
     fn ask_row(self, row: u64) {
-        prefetch_row(row, self.stride as usize);
+        prefetch_row(head_address(row), self.stride as usize);
+    }
+}
+
+/// Upper bound on bit positions that any SIMD tier can hold in registers (AVX-512: 1,024).
+const MAX_REG_BITSET_BITS: usize = 1024;
+
+/// Register-resident [`KeySet`] search: holds up to `S::REG_BITSET_MAX_BITS` in SIMD registers
+/// and probes 64 keys per iteration with zero bitset memory loads, falling back cleanly to the
+/// general [`InSet`] search when the active tier cannot hold the set in registers.
+struct SearchRegSet<'a, F> {
+    places: Places,
+    bits: *const u64,
+    size_bytes: usize,
+    words: &'a [u64],
+    is_large: bool,
+    found: F,
+}
+
+impl<F: Found> SimdTask for SearchRegSet<'_, F> {
+    type Output = F;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> F {
+        let Self {
+            places,
+            bits,
+            size_bytes,
+            words,
+            is_large,
+            mut found,
+        } = self;
+        assert!(words.len() <= found.room());
+        if size_bytes == 0 {
+            let mut first = 0u32;
+            for chunk in words.chunks(WORD) {
+                // SAFETY: `first + chunk.len() <= words.len() <= found.room()`.
+                unsafe { found.put_set_mask(simd, first, chunk.len(), 0) };
+                first += chunk.len() as u32;
+            }
+            return found;
+        }
+        if S::REG_BITSET_MAX_BITS == 0 || places.keys >= S::REG_BITSET_MAX_BITS as u64 {
+            let lookup = InSet { bits };
+            return if is_large {
+                Search::<_, _, true> { places, words, lookup, found }.run(simd)
+            } else {
+                Search::<_, _, false> { places, words, lookup, found }.run(simd)
+            };
+        }
+        let word_count = ((places.keys + 1).div_ceil(64) as usize)
+            .min(size_bytes / size_of::<u64>())
+            .min(16);
+        let mut table = [0u64; 16];
+        if word_count > 0 {
+            // SAFETY: `bits` points to `size_bytes >= word_count * 8` readable bytes.
+            let src = unsafe { std::slice::from_raw_parts(bits, word_count) };
+            table[..word_count].copy_from_slice(src);
+        }
+        let reg_words = word_count.max(1);
+        let vmin = u64x8::splat(places.min);
+        let vkeys = u64x8::splat(places.keys);
+        let vsentinel = u64x8::splat(places.sentinel);
+        let mut first = 0u32;
+        let (full_chunks, tail) = words.as_chunks::<WORD>();
+        for block in full_chunks {
+            let mut d = [u64x8::splat(0); 8];
+            let mut valid_mask = 0u64;
+            let (vecs, _) = block.as_chunks::<8>();
+            for (i, ch) in vecs.iter().enumerate() {
+                let v = u64x8::from_array(*ch);
+                let diff = v - vmin;
+                let in_range = diff.simd_lt(vkeys);
+                let is_sentinel = v.simd_eq(vsentinel);
+                let valid = in_range | is_sentinel;
+                d[i] = is_sentinel.select(vkeys, diff);
+                valid_mask |= valid.to_bitmask() << (i * 8);
+            }
+            let hits = simd.reg_bitset_u64_64(&table, reg_words, &d, valid_mask);
+            // SAFETY: `first + WORD <= words.len() <= found.room()`.
+            unsafe { found.put_set_mask(simd, first, WORD, hits) };
+            first += WORD as u32;
+        }
+        if !tail.is_empty() {
+            let len = tail.len();
+            let mut padded = [0u64; WORD];
+            padded[..len].copy_from_slice(tail);
+            let mut d = [u64x8::splat(0); 8];
+            let mut valid_mask = 0u64;
+            let (vecs, _) = padded.as_chunks::<8>();
+            for (i, ch) in vecs.iter().enumerate() {
+                let v = u64x8::from_array(*ch);
+                let diff = v - vmin;
+                let in_range = diff.simd_lt(vkeys);
+                let is_sentinel = v.simd_eq(vsentinel);
+                let valid = in_range | is_sentinel;
+                d[i] = is_sentinel.select(vkeys, diff);
+                valid_mask |= valid.to_bitmask() << (i * 8);
+            }
+            valid_mask &= first_rows(len);
+            let hits = simd.reg_bitset_u64_64(&table, reg_words, &d, valid_mask);
+            // SAFETY: `first + len == words.len() <= found.room()` and `hits` has no bits >= `len`.
+            unsafe { found.put_set_mask(simd, first, len, hits) };
+        }
+        found
     }
 }
 
@@ -1209,5 +1493,179 @@ mod tests {
         let empty = Places::new(&KeyRange::EMPTY, i64::MIN);
         assert_eq!([empty.of(0), empty.of(i64::MIN as u64)], [1, 0]);
         assert_eq!(empty.count(), 2);
+    }
+
+    #[test]
+    fn key_set_register_probe_matches_oracle_across_sizes_and_tiers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::join::found::Firsts;
+        use crate::kernel::simd::Isa;
+        use std::sync::atomic::AtomicBool;
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut rng = StdRng::seed_from_u64(0x5B_F6);
+
+        // Cover 0 (empty), 1, 63, 64, 128, 255, 256, 257, 512, 1023, 1024, 1025 places,
+        // negative ranges, sentinel (NULL) present/absent, and extreme min..max wrap boundaries.
+        let cases: &[(i64, usize, bool, i64)] = &[
+            (0, 0, false, i64::MIN),
+            (0, 0, true, i64::MIN),
+            (0, 1, false, i64::MIN),
+            (-32, 63, true, i64::MIN),
+            (-100, 64, false, i64::MIN),
+            (10_000, 128, true, i64::MIN),
+            (-128, 255, false, i64::MIN),
+            (-500, 256, true, i64::MIN),
+            (-500, 257, false, i64::MIN),
+            (0, 512, true, i64::MIN),
+            (-1_000, 1023, true, i64::MIN),
+            (-1_000, 1024, false, i64::MIN),
+            (-1_000, 1025, true, i64::MIN),
+            (i64::MIN + 1, 64, true, i64::MIN),
+            (i64::MAX - 63, 64, false, i64::MIN),
+            (i32::MIN as i64 + 1, 256, true, i32::MIN as i64),
+        ];
+
+        for &(base, span_count, has_sentinel, sentinel) in cases {
+            let range = if span_count == 0 {
+                KeyRange { min: i64::MAX, max: i64::MIN, has_sentinel }
+            } else {
+                KeyRange {
+                    min: base,
+                    max: base.wrapping_add((span_count - 1) as i64),
+                    has_sentinel,
+                }
+            };
+            let places = Places::new(&range, sentinel);
+            let set = if span_count == 0 && !has_sentinel {
+                KeySet::empty(&alloc)
+            } else {
+                KeySet::new(places, &alloc).unwrap()
+            };
+
+            let mut expected = std::collections::HashSet::<u64>::new();
+            let mut build_rows: Vec<u64> = Vec::new();
+            for off in 0..span_count {
+                if off == 0 || off + 1 == span_count || rng.random_bool(0.35) {
+                    let k = base.wrapping_add(off as i64) as u64;
+                    if k != sentinel as u64 {
+                        build_rows.push(k);
+                        expected.insert(k);
+                    }
+                }
+            }
+            if has_sentinel {
+                build_rows.push(sentinel as u64);
+                expected.insert(sentinel as u64);
+            }
+            if !build_rows.is_empty() {
+                let has_repeats = AtomicBool::new(false);
+                // SAFETY: `build_rows` holds `u64` keys inside `places`.
+                unsafe {
+                    set.add::<u64>(
+                        RowRun {
+                            start: build_rows.as_ptr() as *mut u8,
+                            rows: build_rows.len(),
+                        },
+                        size_of::<u64>(),
+                        true,
+                        false,
+                        &has_repeats,
+                    );
+                }
+            }
+
+            // Test multiple batch lengths including 0, 1, 63, 64, 65, 137 (non-multiple of 64).
+            for probe_len in [0usize, 1, 63, 64, 65, 137] {
+                let mut probe: Vec<u64> = Vec::with_capacity(probe_len);
+                for idx in 0..probe_len {
+                    let v = match idx % 7 {
+                        0 => sentinel as u64,
+                        1 => base.wrapping_sub(1) as u64,
+                        2 => base.wrapping_add(span_count as i64) as u64,
+                        3 => base.wrapping_add((idx as i64) % (span_count.max(1) as i64)) as u64,
+                        4 => 0,
+                        5 => u64::MAX,
+                        _ => {
+                            let off = rng.random_range(0..span_count.max(1) + 4) as i64;
+                            base.wrapping_add(off - 2) as u64
+                        }
+                    };
+                    probe.push(v);
+                }
+                let want_hits: Vec<u32> = (0..probe_len as u32)
+                    .filter(|&i| expected.contains(&probe[i as usize]))
+                    .collect();
+                let want_misses: Vec<u32> = (0..probe_len as u32)
+                    .filter(|&i| !expected.contains(&probe[i as usize]))
+                    .collect();
+
+                for &isa in Isa::ALL {
+                    if !isa.is_supported() {
+                        continue;
+                    }
+                    let tier = Tier::new(isa).unwrap();
+                    for is_large in [false, true] {
+                        let count = set.search(tier, &probe, is_large, Count::default()).0;
+                        assert_eq!(
+                            count,
+                            want_hits.len(),
+                            "Count mismatch isa={} span={span_count} len={probe_len}",
+                            isa.name()
+                        );
+
+                        let mut kept_rows = vec![u32::MAX; probe_len];
+                        let kept_len = set
+                            .search(
+                                tier,
+                                &probe,
+                                is_large,
+                                Kept::<true> { rows: &mut kept_rows, len: 0 },
+                            )
+                            .len;
+                        assert_eq!(&kept_rows[..kept_len], &want_hits[..]);
+
+                        let mut anti_rows = vec![u32::MAX; probe_len];
+                        let anti_len = set
+                            .search(
+                                tier,
+                                &probe,
+                                is_large,
+                                Kept::<false> { rows: &mut anti_rows, len: 0 },
+                            )
+                            .len;
+                        assert_eq!(&anti_rows[..anti_len], &want_misses[..]);
+
+                        let mut firsts = vec![99u64; probe_len];
+                        set.search(tier, &probe, is_large, Firsts(&mut firsts));
+                        for (i, &got) in firsts.iter().enumerate() {
+                            assert_eq!(got, u64::from(expected.contains(&probe[i])));
+                        }
+
+                        let mut mp = vec![0u32; probe_len];
+                        let mut mb = vec![0u64; probe_len];
+                        let m_len = set
+                            .search(
+                                tier,
+                                &probe,
+                                is_large,
+                                Matches::<false> {
+                                    probe: &mut mp,
+                                    build: &mut mb,
+                                    len: 0,
+                                    other: 77,
+                                },
+                            )
+                            .len;
+                        assert_eq!(&mp[..m_len], &want_hits[..]);
+                        assert!(mb[..m_len].iter().all(|&b| b == 1));
+                    }
+                }
+            }
+            drop(set);
+        }
+        drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

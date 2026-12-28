@@ -73,6 +73,7 @@ use crate::kernel::expr::equal_bytes;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::view::{View, KEY_MASK, LEN_MASK};
 use crate::kernel::hash::{fold_mul, fold_word, fold_words, WORD_M0, WORD_M1, WORD_M2};
+use crate::kernel::row_store::{read_inline_tail, MAX_INLINE_TEXT_BYTES};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use std::hint::select_unpredictable;
 use std::simd::cmp::SimdOrd;
@@ -361,6 +362,181 @@ impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask for Compare<'_, 
                 *is_equal = false;
             }
         }
+    }
+}
+
+/// Mask applied to a 16-byte inline key-row text slot when comparing two stored rows: ignores
+/// only the ASCII hint bit in word 0 and compares all 64 bits of word 1 (inline tail or pointer).
+const INLINE_KEY_MASK: u64x2 = u64x2::from_array([KEY_MASK, u64::MAX]);
+
+/// Compares incoming input [`View`]s (`values`) against stored inline-text key-row slots at
+/// `offset` of `rows`. Texts of `<= 12` bytes compare in registers against word 1 of the key row
+/// without chasing any pointer on the table side.
+///
+/// # Safety
+/// `values` point to readable input [`View`]s and `rows` hold inline-packed key-row text slots of
+/// type `ty` at `offset`.
+pub unsafe fn compare_inline(
+    tier: Tier,
+    ty: SqlType,
+    values: impl Iterator<Item = *const View>,
+    rows: &[u64],
+    offset: usize,
+    is_equal: &mut [bool],
+) {
+    if ty == SqlType::STRING {
+        dispatch(
+            tier,
+            CompareInline::<_, 1> { values, rows, offset, is_equal },
+        );
+    } else {
+        dispatch(
+            tier,
+            CompareInline::<_, 0> { values, rows, offset, is_equal },
+        );
+    }
+}
+
+struct CompareInline<'a, V, const UNIT: u32> {
+    values: V,
+    rows: &'a [u64],
+    offset: usize,
+    is_equal: &'a mut [bool],
+}
+
+impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask for CompareInline<'_, V, UNIT> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { values, rows, offset, is_equal } = self;
+        for ((value, &row), is_equal) in values.zip(rows).zip(is_equal) {
+            let other = (row as usize + offset) as *const View;
+            // SAFETY: caller vouches for both views and their payloads.
+            let (value, other) = unsafe { (value.read_unaligned(), other.read_unaligned()) };
+            let has_same_head = (value.head() ^ other.head()) & KEY_MASK == 0;
+            let len = value.len() << UNIT;
+            let is_same = has_same_head && {
+                if len <= PREFIX_BYTES {
+                    true
+                } else if len <= MAX_INLINE_TEXT_BYTES {
+                    // SAFETY: `value` is a live input view of `len` bytes; `other.address()` holds
+                    // bytes `4..len` zero-padded in LE.
+                    unsafe { read_inline_tail(value.address(), len) == other.address() }
+                } else {
+                    let bytes = |view: View| {
+                        // SAFETY: `len > 12`, so both views point to `len` readable bytes.
+                        unsafe { slice::from_raw_parts(view.address() as *const u8, len) }
+                    };
+                    equal_bytes(bytes(value), bytes(other))
+                }
+            };
+            if !is_same {
+                *is_equal = false;
+            }
+        }
+    }
+}
+
+/// Compares two stored inline-text key-row slots (`values` against `rows` at `offset`).
+///
+/// For all `<= 12`-byte texts (and pointer-identical `> 12`-byte texts), equality resolves in a
+/// single 16-byte SIMD vector comparison with zero pointer chases and zero loops.
+///
+/// # Safety
+/// Both `values` and `rows` at `offset` hold valid inline-packed key-row text slots of type `ty`.
+pub unsafe fn compare_stored_inline(
+    tier: Tier,
+    ty: SqlType,
+    values: impl Iterator<Item = *const View>,
+    rows: &[u64],
+    offset: usize,
+    is_equal: &mut [bool],
+) {
+    if ty == SqlType::STRING {
+        dispatch(
+            tier,
+            CompareStoredInline::<_, 1> { values, rows, offset, is_equal },
+        );
+    } else {
+        dispatch(
+            tier,
+            CompareStoredInline::<_, 0> { values, rows, offset, is_equal },
+        );
+    }
+}
+
+struct CompareStoredInline<'a, V, const UNIT: u32> {
+    values: V,
+    rows: &'a [u64],
+    offset: usize,
+    is_equal: &'a mut [bool],
+}
+
+impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask
+    for CompareStoredInline<'_, V, UNIT>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { values, rows, offset, is_equal } = self;
+        for ((value, &row), is_equal) in values.zip(rows).zip(is_equal) {
+            // SAFETY: both slots hold 16-byte inline-packed text key entries (caller).
+            let same = unsafe {
+                is_same_stored_inline_unit::<UNIT>(
+                    value as *const [u64; 2],
+                    (row as usize + offset) as *const [u64; 2],
+                )
+            };
+            if !same {
+                *is_equal = false;
+            }
+        }
+    }
+}
+
+/// Compares two 16-byte inline-packed text slots (`a` and `b`) of type `ty`.
+///
+/// # Safety
+/// Both pointers reference 16-byte inline-packed key-row text slots of type `ty`, whose out-of-line
+/// payloads (when `size > 12`) remain readable.
+#[inline(always)]
+pub unsafe fn is_same_stored_inline(ty: SqlType, a: *const u8, b: *const u8) -> bool {
+    // SAFETY: forwarded to the caller, in both arms.
+    unsafe {
+        if ty == SqlType::STRING {
+            is_same_stored_inline_unit::<1>(a as *const [u64; 2], b as *const [u64; 2])
+        } else {
+            is_same_stored_inline_unit::<0>(a as *const [u64; 2], b as *const [u64; 2])
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn is_same_stored_inline_unit<const UNIT: u32>(
+    a_ptr: *const [u64; 2],
+    b_ptr: *const [u64; 2],
+) -> bool {
+    // SAFETY: forwarded to the caller.
+    let va = u64x2::from_array(unsafe { a_ptr.read_unaligned() });
+    let vb = u64x2::from_array(unsafe { b_ptr.read_unaligned() });
+    let diff = (va ^ vb) & INLINE_KEY_MASK;
+    if diff == u64x2::splat(0) {
+        return true;
+    }
+    let a = va.to_array();
+    let len = ((a[0] & LEN_MASK) as usize) << UNIT;
+    if len <= MAX_INLINE_TEXT_BYTES || diff.to_array()[0] != 0 {
+        return false;
+    }
+    let b = vb.to_array();
+    // SAFETY: `len > 12` and heads match, so word 1 in both slots is a valid pointer to `len` bytes.
+    unsafe {
+        equal_bytes(
+            slice::from_raw_parts(a[1] as *const u8, len),
+            slice::from_raw_parts(b[1] as *const u8, len),
+        )
     }
 }
 
@@ -672,5 +848,111 @@ mod tests {
             }
             assert_eq!(hashes.len(), count, "{unit}");
         }
+    }
+
+    #[test]
+    fn inline_short_text_compare_matches_exact_across_boundaries_and_tiers() {
+        use crate::kernel::row_store::pack_inline_text;
+
+        fn check_inline<E: Encoding>(unit: fn(u8) -> E::Unit, flip: fn(E::Unit, u8) -> E::Unit) {
+            let lens_u = [
+                0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 64, 1000,
+            ];
+            for &len in &lens_u {
+                let text: Vec<E::Unit> = (0..len).map(|i| unit((i % 251) as u8)).collect();
+                let mut variants: Vec<Option<Vec<E::Unit>>> =
+                    vec![Some(text.clone()), None, Some(vec![])];
+                // Flip a bit at first, 4th-byte boundary, 12th-byte boundary, and last unit.
+                for pos in [0, 1, 3, 4, 5, 8, 9, 11, len.saturating_sub(1)] {
+                    if pos < len {
+                        let mut diff = text.clone();
+                        diff[pos] = flip(diff[pos], (pos as u8) & 7);
+                        variants.push(Some(diff));
+                    }
+                }
+                let mut longer = text.clone();
+                longer.push(unit(b'z'));
+                variants.push(Some(longer));
+
+                // Input views (non-packed) and stored rows (inline-packed when <= 12B, with
+                // ASCII flag deliberately flipped on stored side to test KEY_MASK invariance).
+                let in_view = View::text::<E>(&text, true).unwrap();
+                let packed_in = if in_view.size(E::TYPE) <= MAX_INLINE_TEXT_BYTES {
+                    // SAFETY: `in_view` points into live `text`.
+                    unsafe { pack_inline_text(in_view, E::TYPE) }
+                } else {
+                    in_view
+                };
+                let stored: Vec<Row> = variants
+                    .iter()
+                    .map(|v| {
+                        let raw = match v {
+                            None => View::NULL,
+                            Some(u) => View::text::<E>(u, false).unwrap(),
+                        };
+                        let slot = if raw.size(E::TYPE) <= MAX_INLINE_TEXT_BYTES {
+                            // SAFETY: `raw` points into live `v`.
+                            unsafe { pack_inline_text(raw, E::TYPE) }
+                        } else {
+                            raw
+                        };
+                        Row(99, slot)
+                    })
+                    .collect();
+                let rows: Vec<u64> = stored.iter().map(|r| &raw const *r as u64).collect();
+                let expected: Vec<bool> = variants
+                    .iter()
+                    .map(|v| v.as_deref() == Some(text.as_slice()))
+                    .collect();
+
+                for tier in tiers() {
+                    let mut eq_input = vec![true; rows.len()];
+                    let in_iter = std::iter::repeat_n(&raw const in_view, rows.len());
+                    // SAFETY: input views and stored rows are live.
+                    unsafe {
+                        compare_inline(
+                            tier,
+                            E::TYPE,
+                            in_iter,
+                            &rows,
+                            offset_of!(Row, 1),
+                            &mut eq_input,
+                        );
+                    }
+                    assert_eq!(
+                        eq_input,
+                        expected,
+                        "compare_inline {} len={len}",
+                        tier.isa().name()
+                    );
+
+                    let mut eq_stored = vec![true; rows.len()];
+                    let stored_iter = std::iter::repeat_n(&raw const packed_in, rows.len());
+                    // SAFETY: both sides hold inline-packed slots.
+                    unsafe {
+                        compare_stored_inline(
+                            tier,
+                            E::TYPE,
+                            stored_iter,
+                            &rows,
+                            offset_of!(Row, 1),
+                            &mut eq_stored,
+                        );
+                    }
+                    assert_eq!(
+                        eq_stored,
+                        expected,
+                        "compare_stored_inline {} len={len}",
+                        tier.isa().name()
+                    );
+                }
+            }
+        }
+
+        check_inline::<Utf8>(|i| b'a' + (i % 26), |b, bit| b ^ (1 << bit));
+        check_inline::<Utf16>(
+            |i| [b'a' + (i % 26), i / 26],
+            |[lo, hi], bit| [lo ^ (1 << (bit & 7)), hi],
+        );
     }
 }

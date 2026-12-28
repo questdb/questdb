@@ -2974,11 +2974,14 @@ macro_rules! impl_signed_slice_probe {
             }
 
             if data.exact_bitset.is_active() {
+                let reg = data.exact_bitset.reg_bitset::<S>();
                 let mut base = 0;
                 while base < total {
                     let len = WORD.min(total - base);
                     let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
                     let mask = data.exact_bitset.$bitset_fn(
+                        simd,
+                        reg.as_ref(),
                         &vals[base..base + len],
                         null_sentinel,
                         pass_null,
@@ -3046,25 +3049,25 @@ macro_rules! impl_signed_slice_probe {
 impl_signed_slice_probe!(
     probe_i64_slice_simd,
     i64,
-    probe_i64_word,
+    probe_i64_word_simd,
     i64_range_and_null_masks
 );
 impl_signed_slice_probe!(
     probe_i32_slice_simd,
     i32,
-    probe_i32_word,
+    probe_i32_word_simd,
     i32_range_and_null_masks
 );
 impl_signed_slice_probe!(
     probe_i16_slice_simd,
     i16,
-    probe_i16_word,
+    probe_i16_word_simd,
     i16_range_and_null_masks
 );
 impl_signed_slice_probe!(
     probe_i8_slice_simd,
     i8,
-    probe_i8_word,
+    probe_i8_word_simd,
     i8_range_and_null_masks
 );
 
@@ -3158,14 +3161,17 @@ macro_rules! impl_unsigned_slice_probe {
             }
 
             if data.exact_bitset.is_active() {
+                let reg = data.exact_bitset.reg_bitset::<S>();
                 let mut base = 0;
                 while base < total {
                     let len = WORD.min(total - base);
                     let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let mask = data
-                        .exact_bitset
-                        .$bitset_fn(&vals[base..base + len], pass_null)
-                        | err_mask;
+                    let mask = data.exact_bitset.$bitset_fn(
+                        simd,
+                        reg.as_ref(),
+                        &vals[base..base + len],
+                        pass_null,
+                    ) | err_mask;
                     emit_word(simd, out, mask, base, len, input_selection);
                     base += len;
                 }
@@ -3256,13 +3262,13 @@ macro_rules! impl_unsigned_slice_probe {
 impl_unsigned_slice_probe!(
     probe_u32_slice_simd,
     u32,
-    probe_u32_word,
+    probe_u32_word_simd,
     u32_range_and_null_masks
 );
 impl_unsigned_slice_probe!(
     probe_u16_slice_simd,
     u16,
-    probe_u16_word,
+    probe_u16_word_simd,
     u16_range_and_null_masks
 );
 
@@ -3396,6 +3402,11 @@ fn probe_cross_timestamp_slice<S: Simd>(
         _ => None,
     };
     let use_bitset = data.exact_bitset.is_active();
+    let reg_bitset = if use_bitset {
+        data.exact_bitset.reg_bitset::<S>()
+    } else {
+        None
+    };
     let use_bloom = !use_bitset && data.bloom.is_active();
     let mut conv_buf = [0i64; CHUNK];
 
@@ -3448,7 +3459,9 @@ fn probe_cross_timestamp_slice<S: Simd>(
             let mask = if in_range[0] == 0 {
                 null_mask[0] | err_mask
             } else if use_bitset {
-                let bs_mask = data.exact_bitset.probe_i64_word(
+                let bs_mask = data.exact_bitset.probe_i64_word_simd(
+                    simd,
+                    reg_bitset.as_ref(),
                     &conv_buf[..chunk_len],
                     Some(nulls::LONG),
                     false,
@@ -5577,6 +5590,7 @@ impl SimdTask for DictProbeI32<'_> {
                     MinMax::Unsigned32 { min, max } => Some((min, max)),
                     _ => None,
                 };
+                let reg_bitset = data.exact_bitset.reg_bitset::<S>();
                 for (w_idx, chunk) in values.chunks(WORD).enumerate() {
                     let len = chunk.len();
                     let mut u32_buf = [0u32; WORD];
@@ -5591,7 +5605,12 @@ impl SimdTask for DictProbeI32<'_> {
                     let mask = if !data.has_non_null {
                         u32_range_and_null_masks(&u32_buf[..len], None, pass_null).1
                     } else if data.exact_bitset.is_active() {
-                        data.exact_bitset.probe_u32_word(&u32_buf[..len], pass_null)
+                        data.exact_bitset.probe_u32_word_simd(
+                            simd,
+                            reg_bitset.as_ref(),
+                            &u32_buf[..len],
+                            pass_null,
+                        )
                     } else {
                         let (in_range, null_mask) =
                             u32_range_and_null_masks(&u32_buf[..len], range, pass_null);
@@ -5664,13 +5683,19 @@ impl SimdTask for DictProbeI32<'_> {
                     _ => None,
                 };
                 let effective_pass_null = null_sentinel.is_some() && pass_null;
+                let reg_bitset = data.exact_bitset.reg_bitset::<S>();
                 for (w_idx, chunk) in values.chunks(WORD).enumerate() {
                     let len = chunk.len();
                     let mask = if !data.has_non_null || matches!(range, Some(None)) {
                         i32_range_and_null_masks(chunk, None, null_sentinel, effective_pass_null).1
                     } else if data.exact_bitset.is_active() {
-                        data.exact_bitset
-                            .probe_i32_word(chunk, null_sentinel, effective_pass_null)
+                        data.exact_bitset.probe_i32_word_simd(
+                            simd,
+                            reg_bitset.as_ref(),
+                            chunk,
+                            null_sentinel,
+                            effective_pass_null,
+                        )
                     } else {
                         let (in_range, null_mask) = i32_range_and_null_masks(
                             chunk,
@@ -5727,6 +5752,7 @@ impl SimdTask for DictProbeI64<'_> {
             _ => None,
         };
 
+        let reg_bitset = data.exact_bitset.reg_bitset::<S>();
         for (w_idx, chunk) in values.chunks(WORD).enumerate() {
             let len = chunk.len();
             let mask = if probe_ty.tag() == tag::GEOLONG {
@@ -5759,10 +5785,13 @@ impl SimdTask for DictProbeI64<'_> {
                 if cand == 0 {
                     null_mask
                 } else if data.exact_bitset.is_active() {
-                    (data
-                        .exact_bitset
-                        .probe_i64_word(&conv_buf[..len], Some(nulls::LONG), false)
-                        & cand)
+                    (data.exact_bitset.probe_i64_word_simd(
+                        simd,
+                        reg_bitset.as_ref(),
+                        &conv_buf[..len],
+                        Some(nulls::LONG),
+                        false,
+                    ) & cand)
                         | null_mask
                 } else if !data.bloom.is_active() {
                     cand | null_mask
@@ -5777,8 +5806,13 @@ impl SimdTask for DictProbeI64<'_> {
             } else if !data.has_non_null {
                 i64_range_and_null_masks(chunk, None, Some(nulls::LONG), pass_null).1
             } else if data.exact_bitset.is_active() {
-                data.exact_bitset
-                    .probe_i64_word(chunk, Some(nulls::LONG), pass_null)
+                data.exact_bitset.probe_i64_word_simd(
+                    simd,
+                    reg_bitset.as_ref(),
+                    chunk,
+                    Some(nulls::LONG),
+                    pass_null,
+                )
             } else {
                 let (in_range, null_mask) =
                     i64_range_and_null_masks(chunk, range, Some(nulls::LONG), pass_null);

@@ -28,11 +28,13 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{CellError, CellErrors};
-use crate::kernel::expr::input::ColumnDesc;
+use crate::kernel::expr::input::{layout as col_layout, ColumnDesc};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::view::View;
 use crate::kernel::lists::{Excess, Renew};
-use crate::kernel::row_store::columns::{scatter, ColumnReader, FailedCells};
+use crate::kernel::row_store::columns::{
+    scatter, scatter_raw_columns, ColumnReader, FailedCells, MAX_STACK_COLUMNS,
+};
 use crate::kernel::row_store::layout::{Field, RowLayout};
 use crate::kernel::simd::Tier;
 use alloc_checked::claim::Claim;
@@ -461,12 +463,25 @@ impl RowWriter {
         lasting: &[u8],
         kept: &mut Kept,
     ) -> KernelResult<()> {
+        let mut direct_fields = [std::mem::MaybeUninit::<Field>::uninit(); MAX_STACK_COLUMNS];
+        let mut direct_ptrs = [std::mem::MaybeUninit::<*const u8>::uninit(); MAX_STACK_COLUMNS];
+        let mut n_direct = 0usize;
+        let mut max_end = 0usize;
         for (at, column) in values.enumerate() {
             let Some(column) = column else {
                 continue;
             };
             let desc = column_of(columns, column)?;
             let field = layout.field(at)?;
+            if !rows.is_empty() && n_direct < MAX_STACK_COLUMNS {
+                if let Some(ptr) = direct_fixed_ptr(desc, field, rows.len()) {
+                    direct_fields[n_direct].write(*field);
+                    direct_ptrs[n_direct].write(ptr);
+                    n_direct += 1;
+                    max_end = max_end.max(field.offset + field.width);
+                    continue;
+                }
+            }
             let is_lasting = lasting.get(column as usize).is_some_and(|&byte| byte != 0);
             // SAFETY: forwarded to the caller.
             let (garbage, _) = unsafe {
@@ -485,7 +500,56 @@ impl RowWriter {
             }?;
             kept.garbage += garbage;
         }
+        if n_direct > 0 {
+            let dense_mask = if n_direct == 64 {
+                u64::MAX
+            } else {
+                (1u64 << n_direct) - 1
+            };
+            // SAFETY: `0..n_direct` elements of both arrays were initialized above, every entry in
+            // `direct_ptrs[..n_direct]` was validated by `direct_fixed_ptr` against `desc.data_size`
+            // and alignment, and `rows` are writable non-overlapping rows.
+            unsafe {
+                let fields_init =
+                    std::slice::from_raw_parts(direct_fields.as_ptr().cast::<Field>(), n_direct);
+                let ptrs_init =
+                    std::slice::from_raw_parts(direct_ptrs.as_ptr().cast::<*const u8>(), n_direct);
+                scatter_raw_columns(self.tier, fields_init, ptrs_init, dense_mask, max_end, rows)
+            }?;
+        }
         Ok(())
+    }
+}
+
+/// Returns the readable aligned base pointer of a dense, unindexed, error-free, step-1
+/// `layout::FIXED` non-variable column whose type matches `field` and whose buffer covers `rows`,
+/// enabling zero-copy multi-column L1-chunked SIMD scatter.
+#[inline(always)]
+fn direct_fixed_ptr(desc: &ColumnDesc, field: &Field, rows: usize) -> Option<*const u8> {
+    if desc.layout != col_layout::FIXED
+        || desc.ty != field.ty.code()
+        || field.ty.is_variable()
+        || desc.index != 0
+        || desc.identity_step != 1
+        || desc.identity_start < 0
+        || desc.error_count != 0
+        || desc.data == 0
+    {
+        return None;
+    }
+    let width = field.width as u64;
+    let from = (desc.identity_start as u64).checked_mul(width)?;
+    let bytes = u64::try_from(rows).ok()?.checked_mul(width)?;
+    if bytes > isize::MAX as u64 {
+        return None;
+    }
+    let end = from.checked_add(bytes)?;
+    let ptr = desc.data.checked_add(from)?;
+    ptr.checked_add(bytes)?;
+    if end <= desc.data_size && ptr.is_multiple_of(field.width.min(8) as u64) {
+        Some(ptr as *const u8)
+    } else {
+        None
     }
 }
 

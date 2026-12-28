@@ -36,7 +36,8 @@ use std::hint::select_unpredictable;
 use std::mem::transmute;
 use std::simd::num::{SimdFloat, SimdInt};
 use std::simd::{
-    f32x16, f64x8, i16x32, i16x8, i32x16, i32x4, i64x8, mask32x16, mask64x8, u8x16, u8x64, Mask,
+    f32x16, f64x8, i16x32, i16x8, i32x16, i32x4, i64x8, mask32x16, mask64x8, u16x32, u32x16, u64x8,
+    u8x16, u8x64, Mask,
 };
 
 #[derive(Clone, Copy)]
@@ -103,6 +104,7 @@ impl Simd for Neon {
     const HAS_I64_ORDER: bool = true;
     const HAS_SHUFFLE: bool = true;
     const COUNTS_FINITE: bool = true;
+    const REG_BITSET_MAX_BITS: usize = 1024;
     const HAS_LONG_CONVERSIONS: bool = true;
 
     #[inline(always)]
@@ -497,6 +499,317 @@ impl Simd for Neon {
     }
 
     #[inline(always)]
+    fn reg_bitset_u64_64(
+        self,
+        table: &[u64; 16],
+        word_count: usize,
+        d: &[u64x8; 8],
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (>= 64 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let tp = table.as_ptr().cast::<u8>();
+            let bit_lut = vld1q_u8(BIT_LUT_8.as_ptr());
+            let mask7 = vdupq_n_u8(7);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let idx_pair = |base: usize| -> (uint8x16_t, uint8x16_t) {
+                let a: [uint64x2_t; 4] = transmute(d[base]);
+                let b: [uint64x2_t; 4] = transmute(d[base + 1]);
+                let w0 = vuzp1q_u32(vreinterpretq_u32_u64(a[0]), vreinterpretq_u32_u64(a[1]));
+                let w1 = vuzp1q_u32(vreinterpretq_u32_u64(a[2]), vreinterpretq_u32_u64(a[3]));
+                let w2 = vuzp1q_u32(vreinterpretq_u32_u64(b[0]), vreinterpretq_u32_u64(b[1]));
+                let w3 = vuzp1q_u32(vreinterpretq_u32_u64(b[2]), vreinterpretq_u32_u64(b[3]));
+                let h0 = vuzp1q_u16(vreinterpretq_u16_u32(w0), vreinterpretq_u16_u32(w1));
+                let h1 = vuzp1q_u16(vreinterpretq_u16_u32(w2), vreinterpretq_u16_u32(w3));
+                let byte_idx = vuzp1q_u8(
+                    vreinterpretq_u8_u16(vshrq_n_u16::<3>(h0)),
+                    vreinterpretq_u8_u16(vshrq_n_u16::<3>(h1)),
+                );
+                let low_bytes = vuzp1q_u8(vreinterpretq_u8_u16(h0), vreinterpretq_u8_u16(h1));
+                (byte_idx, vandq_u8(low_bytes, mask7))
+            };
+            let (b0, k0) = idx_pair(0);
+            let (b1, k1) = idx_pair(2);
+            let (b2, k2) = idx_pair(4);
+            let (b3, k3) = idx_pair(6);
+            neon_lookup_bitset_64(
+                tp,
+                word_count,
+                [b0, b1, b2, b3],
+                [k0, k1, k2, k3],
+                bit_lut,
+                weights,
+            ) & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    fn reg_bitset_u32_64(
+        self,
+        table: &[u64; 16],
+        word_count: usize,
+        d: &[u32x16; 4],
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (up to 1024 bits) and NEON intrinsics are always available.
+        unsafe {
+            let tp = table.as_ptr().cast::<u8>();
+            let bit_lut = vld1q_u8(BIT_LUT_8.as_ptr());
+            let mask7 = vdupq_n_u8(7);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let idx_pair = |v: u32x16| -> (uint8x16_t, uint8x16_t) {
+                let w: [uint32x4_t; 4] = transmute(v);
+                let h0 = vuzp1q_u16(vreinterpretq_u16_u32(w[0]), vreinterpretq_u16_u32(w[1]));
+                let h1 = vuzp1q_u16(vreinterpretq_u16_u32(w[2]), vreinterpretq_u16_u32(w[3]));
+                let byte_idx = vuzp1q_u8(
+                    vreinterpretq_u8_u16(vshrq_n_u16::<3>(h0)),
+                    vreinterpretq_u8_u16(vshrq_n_u16::<3>(h1)),
+                );
+                let low_bytes = vuzp1q_u8(vreinterpretq_u8_u16(h0), vreinterpretq_u8_u16(h1));
+                (byte_idx, vandq_u8(low_bytes, mask7))
+            };
+            let (b0, k0) = idx_pair(d[0]);
+            let (b1, k1) = idx_pair(d[1]);
+            let (b2, k2) = idx_pair(d[2]);
+            let (b3, k3) = idx_pair(d[3]);
+            neon_lookup_bitset_64(
+                tp,
+                word_count,
+                [b0, b1, b2, b3],
+                [k0, k1, k2, k3],
+                bit_lut,
+                weights,
+            ) & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    fn reg_bitset_u16_64(
+        self,
+        table: &[u64; 16],
+        word_count: usize,
+        d: &[u16x32; 2],
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (up to 1024 bits) and NEON intrinsics are always available.
+        unsafe {
+            let tp = table.as_ptr().cast::<u8>();
+            let bit_lut = vld1q_u8(BIT_LUT_8.as_ptr());
+            let mask7 = vdupq_n_u8(7);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let idx_pair = |h0: uint16x8_t, h1: uint16x8_t| -> (uint8x16_t, uint8x16_t) {
+                let byte_idx = vuzp1q_u8(
+                    vreinterpretq_u8_u16(vshrq_n_u16::<3>(h0)),
+                    vreinterpretq_u8_u16(vshrq_n_u16::<3>(h1)),
+                );
+                let low_bytes = vuzp1q_u8(vreinterpretq_u8_u16(h0), vreinterpretq_u8_u16(h1));
+                (byte_idx, vandq_u8(low_bytes, mask7))
+            };
+            let lo: [uint16x8_t; 4] = transmute(d[0]);
+            let hi: [uint16x8_t; 4] = transmute(d[1]);
+            let (b0, k0) = idx_pair(lo[0], lo[1]);
+            let (b1, k1) = idx_pair(lo[2], lo[3]);
+            let (b2, k2) = idx_pair(hi[0], hi[1]);
+            let (b3, k3) = idx_pair(hi[2], hi[3]);
+            neon_lookup_bitset_64(
+                tp,
+                word_count,
+                [b0, b1, b2, b3],
+                [k0, k1, k2, k3],
+                bit_lut,
+                weights,
+            ) & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    fn reg_bitset_u8_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: u8x64,
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (>= 32 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let tp = table.as_ptr().cast::<u8>();
+            let tbl2 = uint8x16x2_t(vld1q_u8(tp), vld1q_u8(tp.add(16)));
+            let bit_lut = vld1q_u8(BIT_LUT_8.as_ptr());
+            let mask7 = vdupq_n_u8(7);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let v: [uint8x16_t; 4] = transmute(d);
+            let test16 = |x: uint8x16_t| -> uint8x16_t {
+                let bytes = vqtbl2q_u8(tbl2, vshrq_n_u8::<3>(x));
+                let bits = vqtbl1q_u8(bit_lut, vandq_u8(x, mask7));
+                vandq_u8(vtstq_u8(bytes, bits), weights)
+            };
+            pack_neon_64(test16(v[0]), test16(v[1]), test16(v[2]), test16(v[3])) & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn gather_4x8_stride(
+        self,
+        src_base: *const u8,
+        stride: usize,
+        dst: [*mut u64; 4],
+        count: usize,
+    ) {
+        let chunks = count / 4;
+        let mut p = src_base;
+        let [mut d0, mut d1, mut d2, mut d3] = dst;
+        for _ in 0..chunks {
+            // SAFETY: 4 rows have 32 readable bytes each (unaligned byte loads require 1-byte
+            // alignment only) and `d0..d3` have 4 writable `u64`s.
+            unsafe {
+                let r0_lo = neon_load_u64x2_unaligned(p);
+                let r0_hi = neon_load_u64x2_unaligned(p.add(16));
+                p = p.add(stride);
+                let r1_lo = neon_load_u64x2_unaligned(p);
+                let r1_hi = neon_load_u64x2_unaligned(p.add(16));
+                p = p.add(stride);
+                let r2_lo = neon_load_u64x2_unaligned(p);
+                let r2_hi = neon_load_u64x2_unaligned(p.add(16));
+                p = p.add(stride);
+                let r3_lo = neon_load_u64x2_unaligned(p);
+                let r3_hi = neon_load_u64x2_unaligned(p.add(16));
+                p = p.add(stride);
+
+                let c0_lo = vtrn1q_u64(r0_lo, r1_lo);
+                let c1_lo = vtrn2q_u64(r0_lo, r1_lo);
+                let c0_hi = vtrn1q_u64(r2_lo, r3_lo);
+                let c1_hi = vtrn2q_u64(r2_lo, r3_lo);
+                let c2_lo = vtrn1q_u64(r0_hi, r1_hi);
+                let c3_lo = vtrn2q_u64(r0_hi, r1_hi);
+                let c2_hi = vtrn1q_u64(r2_hi, r3_hi);
+                let c3_hi = vtrn2q_u64(r2_hi, r3_hi);
+
+                neon_store_u64x2_unaligned(d0.cast::<u8>(), c0_lo);
+                neon_store_u64x2_unaligned(d0.add(2).cast::<u8>(), c0_hi);
+                neon_store_u64x2_unaligned(d1.cast::<u8>(), c1_lo);
+                neon_store_u64x2_unaligned(d1.add(2).cast::<u8>(), c1_hi);
+                neon_store_u64x2_unaligned(d2.cast::<u8>(), c2_lo);
+                neon_store_u64x2_unaligned(d2.add(2).cast::<u8>(), c2_hi);
+                neon_store_u64x2_unaligned(d3.cast::<u8>(), c3_lo);
+                neon_store_u64x2_unaligned(d3.add(2).cast::<u8>(), c3_hi);
+
+                d0 = d0.add(4);
+                d1 = d1.add(4);
+                d2 = d2.add(4);
+                d3 = d3.add(4);
+            }
+        }
+        for _ in 0..(count & 3) {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = p as *const u64;
+                d0.write(row.read_unaligned());
+                d1.write(row.add(1).read_unaligned());
+                d2.write(row.add(2).read_unaligned());
+                d3.write(row.add(3).read_unaligned());
+                p = p.add(stride);
+                d0 = d0.add(1);
+                d1 = d1.add(1);
+                d2 = d2.add(1);
+                d3 = d3.add(1);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scatter_4x8_stride(
+        self,
+        src: [*const u64; 4],
+        dst_base: *mut u8,
+        stride: usize,
+        count: usize,
+    ) {
+        let chunks = count / 4;
+        let mut p = dst_base;
+        let [mut s0, mut s1, mut s2_ptr, mut s3_ptr] = src;
+        for _ in 0..chunks {
+            // SAFETY: `s0..s3` have 4 readable `u64`s and 4 rows have 32 writable bytes each
+            // (byte-aligned stores require 1-byte alignment only).
+            unsafe {
+                let c0_lo = neon_load_u64x2_unaligned(s0.cast::<u8>());
+                let c0_hi = neon_load_u64x2_unaligned(s0.add(2).cast::<u8>());
+                let c1_lo = neon_load_u64x2_unaligned(s1.cast::<u8>());
+                let c1_hi = neon_load_u64x2_unaligned(s1.add(2).cast::<u8>());
+                let c2_lo = neon_load_u64x2_unaligned(s2_ptr.cast::<u8>());
+                let c2_hi = neon_load_u64x2_unaligned(s2_ptr.add(2).cast::<u8>());
+                let c3_lo = neon_load_u64x2_unaligned(s3_ptr.cast::<u8>());
+                let c3_hi = neon_load_u64x2_unaligned(s3_ptr.add(2).cast::<u8>());
+
+                let r0_lo = vtrn1q_u64(c0_lo, c1_lo);
+                let r1_lo = vtrn2q_u64(c0_lo, c1_lo);
+                let r2_lo = vtrn1q_u64(c0_hi, c1_hi);
+                let r3_lo = vtrn2q_u64(c0_hi, c1_hi);
+                let r0_hi = vtrn1q_u64(c2_lo, c3_lo);
+                let r1_hi = vtrn2q_u64(c2_lo, c3_lo);
+                let r2_hi = vtrn1q_u64(c2_hi, c3_hi);
+                let r3_hi = vtrn2q_u64(c2_hi, c3_hi);
+
+                neon_store_u64x2_unaligned(p, r0_lo);
+                neon_store_u64x2_unaligned(p.add(16), r0_hi);
+                p = p.add(stride);
+                neon_store_u64x2_unaligned(p, r1_lo);
+                neon_store_u64x2_unaligned(p.add(16), r1_hi);
+                p = p.add(stride);
+                neon_store_u64x2_unaligned(p, r2_lo);
+                neon_store_u64x2_unaligned(p.add(16), r2_hi);
+                p = p.add(stride);
+                neon_store_u64x2_unaligned(p, r3_lo);
+                neon_store_u64x2_unaligned(p.add(16), r3_hi);
+                p = p.add(stride);
+
+                s0 = s0.add(4);
+                s1 = s1.add(4);
+                s2_ptr = s2_ptr.add(4);
+                s3_ptr = s3_ptr.add(4);
+            }
+        }
+        for _ in 0..(count & 3) {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = p as *mut u64;
+                row.write_unaligned(s0.read());
+                row.add(1).write_unaligned(s1.read());
+                row.add(2).write_unaligned(s2_ptr.read());
+                row.add(3).write_unaligned(s3_ptr.read());
+                p = p.add(stride);
+                s0 = s0.add(1);
+                s1 = s1.add(1);
+                s2_ptr = s2_ptr.add(1);
+                s3_ptr = s3_ptr.add(1);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn gather_4x8_rows(self, rows: &[u64], offset: usize, dst: [*mut u64; 4]) {
+        // SAFETY: forwarded to the caller, in both arms.
+        unsafe {
+            if offset == 0 {
+                neon_gather_4x8_rows::<false>(rows, 0, dst);
+            } else {
+                neon_gather_4x8_rows::<true>(rows, offset, dst);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scatter_4x8_rows(self, src: [*const u64; 4], rows: &[u64], offset: usize) {
+        // SAFETY: forwarded to the caller, in both arms.
+        unsafe {
+            if offset == 0 {
+                neon_scatter_4x8_rows::<false>(src, rows, 0);
+            } else {
+                neon_scatter_4x8_rows::<true>(src, rows, offset);
+            }
+        }
+    }
+
+    #[inline(always)]
     unsafe fn write_rows(self, rows: u64, first: u32, out: *mut u32) -> usize {
         let mut written = 0;
         // SAFETY: the table row holds 8 bytes, and `out` has room for 8 rows from each count
@@ -770,6 +1083,342 @@ impl Simd for Neon {
         }
     }
 }
+
+/// Looks up 64 bitset probes from `(byte_idx, bit_idx)` pairs against a 128-byte register-resident
+/// table (`<= 1024` bits) using `vqtbl1q_u8` (`<= 128b`), `vqtbl2q_u8` (`<= 256b`), `vqtbl4q_u8`
+/// (`<= 512b`), or dual `vqtbl4q_u8` + `vorrq_u8` (`<= 1024b`), with zero memory loads per row.
+///
+/// # Safety
+/// `tp` points to 128 readable bytes.
+#[inline(always)]
+unsafe fn neon_lookup_bitset_64(
+    tp: *const u8,
+    word_count: usize,
+    b: [uint8x16_t; 4],
+    k: [uint8x16_t; 4],
+    bit_lut: uint8x16_t,
+    weights: uint8x16_t,
+) -> u64 {
+    // SAFETY: `tp` holds 128 bytes and NEON is baseline on aarch64.
+    unsafe {
+        if word_count <= 2 {
+            let tbl1 = vld1q_u8(tp);
+            let p0 = vandq_u8(
+                vtstq_u8(vqtbl1q_u8(tbl1, b[0]), vqtbl1q_u8(bit_lut, k[0])),
+                weights,
+            );
+            let p1 = vandq_u8(
+                vtstq_u8(vqtbl1q_u8(tbl1, b[1]), vqtbl1q_u8(bit_lut, k[1])),
+                weights,
+            );
+            let p2 = vandq_u8(
+                vtstq_u8(vqtbl1q_u8(tbl1, b[2]), vqtbl1q_u8(bit_lut, k[2])),
+                weights,
+            );
+            let p3 = vandq_u8(
+                vtstq_u8(vqtbl1q_u8(tbl1, b[3]), vqtbl1q_u8(bit_lut, k[3])),
+                weights,
+            );
+            pack_neon_64(p0, p1, p2, p3)
+        } else if word_count <= 4 {
+            let tbl2 = uint8x16x2_t(vld1q_u8(tp), vld1q_u8(tp.add(16)));
+            let p0 = vandq_u8(
+                vtstq_u8(vqtbl2q_u8(tbl2, b[0]), vqtbl1q_u8(bit_lut, k[0])),
+                weights,
+            );
+            let p1 = vandq_u8(
+                vtstq_u8(vqtbl2q_u8(tbl2, b[1]), vqtbl1q_u8(bit_lut, k[1])),
+                weights,
+            );
+            let p2 = vandq_u8(
+                vtstq_u8(vqtbl2q_u8(tbl2, b[2]), vqtbl1q_u8(bit_lut, k[2])),
+                weights,
+            );
+            let p3 = vandq_u8(
+                vtstq_u8(vqtbl2q_u8(tbl2, b[3]), vqtbl1q_u8(bit_lut, k[3])),
+                weights,
+            );
+            pack_neon_64(p0, p1, p2, p3)
+        } else if word_count <= 8 {
+            let tbl4 = uint8x16x4_t(
+                vld1q_u8(tp),
+                vld1q_u8(tp.add(16)),
+                vld1q_u8(tp.add(32)),
+                vld1q_u8(tp.add(48)),
+            );
+            let p0 = vandq_u8(
+                vtstq_u8(vqtbl4q_u8(tbl4, b[0]), vqtbl1q_u8(bit_lut, k[0])),
+                weights,
+            );
+            let p1 = vandq_u8(
+                vtstq_u8(vqtbl4q_u8(tbl4, b[1]), vqtbl1q_u8(bit_lut, k[1])),
+                weights,
+            );
+            let p2 = vandq_u8(
+                vtstq_u8(vqtbl4q_u8(tbl4, b[2]), vqtbl1q_u8(bit_lut, k[2])),
+                weights,
+            );
+            let p3 = vandq_u8(
+                vtstq_u8(vqtbl4q_u8(tbl4, b[3]), vqtbl1q_u8(bit_lut, k[3])),
+                weights,
+            );
+            pack_neon_64(p0, p1, p2, p3)
+        } else {
+            // Up to 1,024 bits (128 bytes): `vqtbl4q_u8` zeroes out-of-range lanes (`>= 64`),
+            // so `tbl_lo(b) | tbl_hi(b - 64)` selects the exact byte in 0..128 branch-free.
+            let tbl_lo = uint8x16x4_t(
+                vld1q_u8(tp),
+                vld1q_u8(tp.add(16)),
+                vld1q_u8(tp.add(32)),
+                vld1q_u8(tp.add(48)),
+            );
+            let tbl_hi = uint8x16x4_t(
+                vld1q_u8(tp.add(64)),
+                vld1q_u8(tp.add(80)),
+                vld1q_u8(tp.add(96)),
+                vld1q_u8(tp.add(112)),
+            );
+            let v64 = vdupq_n_u8(64);
+            let byte0 = vorrq_u8(
+                vqtbl4q_u8(tbl_lo, b[0]),
+                vqtbl4q_u8(tbl_hi, vsubq_u8(b[0], v64)),
+            );
+            let byte1 = vorrq_u8(
+                vqtbl4q_u8(tbl_lo, b[1]),
+                vqtbl4q_u8(tbl_hi, vsubq_u8(b[1], v64)),
+            );
+            let byte2 = vorrq_u8(
+                vqtbl4q_u8(tbl_lo, b[2]),
+                vqtbl4q_u8(tbl_hi, vsubq_u8(b[2], v64)),
+            );
+            let byte3 = vorrq_u8(
+                vqtbl4q_u8(tbl_lo, b[3]),
+                vqtbl4q_u8(tbl_hi, vsubq_u8(b[3], v64)),
+            );
+            let p0 = vandq_u8(vtstq_u8(byte0, vqtbl1q_u8(bit_lut, k[0])), weights);
+            let p1 = vandq_u8(vtstq_u8(byte1, vqtbl1q_u8(bit_lut, k[1])), weights);
+            let p2 = vandq_u8(vtstq_u8(byte2, vqtbl1q_u8(bit_lut, k[2])), weights);
+            let p3 = vandq_u8(vtstq_u8(byte3, vqtbl1q_u8(bit_lut, k[3])), weights);
+            pack_neon_64(p0, p1, p2, p3)
+        }
+    }
+}
+
+/// Packs four 16-lane weighted NEON byte masks (weights from [`BIT_WEIGHTS`]) into one `u64`.
+#[inline(always)]
+unsafe fn pack_neon_64(p0: uint8x16_t, p1: uint8x16_t, p2: uint8x16_t, p3: uint8x16_t) -> u64 {
+    // SAFETY: register-only NEON pairwise additions.
+    unsafe {
+        let p01 = vpaddq_u8(p0, p1);
+        let p23 = vpaddq_u8(p2, p3);
+        let q = vpaddq_u8(p01, p23);
+        let r = vpaddq_u8(q, q);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+    }
+}
+
+/// Loads 16 bytes with 1-byte alignment into a NEON `uint64x2_t` register.
+///
+/// # Safety
+/// `ptr` must point to 16 readable bytes.
+#[inline(always)]
+unsafe fn neon_load_u64x2_unaligned(ptr: *const u8) -> uint64x2_t {
+    // SAFETY: `vld1q_u8` requires only 1-byte alignment; caller guarantees 16 readable bytes.
+    unsafe { vreinterpretq_u64_u8(vld1q_u8(ptr)) }
+}
+
+/// Stores a NEON `uint64x2_t` register as 16 bytes with 1-byte alignment.
+///
+/// # Safety
+/// `ptr` must point to 16 writable bytes.
+#[inline(always)]
+unsafe fn neon_store_u64x2_unaligned(ptr: *mut u8, val: uint64x2_t) {
+    // SAFETY: `vst1q_u8` requires only 1-byte alignment; caller guarantees 16 writable bytes.
+    unsafe { vst1q_u8(ptr, vreinterpretq_u8_u64(val)) }
+}
+
+/// NEON 4x4 8-byte matrix gather directly from row pointers `rows` (with compile-time `offset == 0`
+/// specialization to eliminate 4 pointer additions per 4 rows when fields start at offset 0).
+///
+/// # Safety
+/// Every address in `rows` has 32 readable bytes at `offset`, and each `dst[c]` has `rows.len()`
+/// writable `u64` slots disjoint from `rows`.
+#[inline(always)]
+unsafe fn neon_gather_4x8_rows<const HAS_OFFSET: bool>(
+    rows: &[u64],
+    offset: usize,
+    dst: [*mut u64; 4],
+) {
+    let count = rows.len();
+    let chunks = count / 4;
+    let mut rp = rows.as_ptr();
+    let [mut d0, mut d1, mut d2, mut d3] = dst;
+    for _ in 0..chunks {
+        // SAFETY: `chunks * 4 <= count` guarantees 4 readable row addresses (32 bytes each,
+        // loaded via 1-byte-aligned byte vectors) and 4 writable `u64`s per column.
+        unsafe {
+            let mut a0 = rp.read() as usize;
+            let mut a1 = rp.add(1).read() as usize;
+            let mut a2 = rp.add(2).read() as usize;
+            let mut a3 = rp.add(3).read() as usize;
+            rp = rp.add(4);
+            if HAS_OFFSET {
+                a0 += offset;
+                a1 += offset;
+                a2 += offset;
+                a3 += offset;
+            }
+            let p0 = a0 as *const u8;
+            let p1 = a1 as *const u8;
+            let p2 = a2 as *const u8;
+            let p3 = a3 as *const u8;
+
+            let r0_lo = neon_load_u64x2_unaligned(p0);
+            let r0_hi = neon_load_u64x2_unaligned(p0.add(16));
+            let r1_lo = neon_load_u64x2_unaligned(p1);
+            let r1_hi = neon_load_u64x2_unaligned(p1.add(16));
+            let r2_lo = neon_load_u64x2_unaligned(p2);
+            let r2_hi = neon_load_u64x2_unaligned(p2.add(16));
+            let r3_lo = neon_load_u64x2_unaligned(p3);
+            let r3_hi = neon_load_u64x2_unaligned(p3.add(16));
+
+            let c0_lo = vtrn1q_u64(r0_lo, r1_lo);
+            let c1_lo = vtrn2q_u64(r0_lo, r1_lo);
+            let c0_hi = vtrn1q_u64(r2_lo, r3_lo);
+            let c1_hi = vtrn2q_u64(r2_lo, r3_lo);
+            let c2_lo = vtrn1q_u64(r0_hi, r1_hi);
+            let c3_lo = vtrn2q_u64(r0_hi, r1_hi);
+            let c2_hi = vtrn1q_u64(r2_hi, r3_hi);
+            let c3_hi = vtrn2q_u64(r2_hi, r3_hi);
+
+            neon_store_u64x2_unaligned(d0.cast::<u8>(), c0_lo);
+            neon_store_u64x2_unaligned(d0.add(2).cast::<u8>(), c0_hi);
+            neon_store_u64x2_unaligned(d1.cast::<u8>(), c1_lo);
+            neon_store_u64x2_unaligned(d1.add(2).cast::<u8>(), c1_hi);
+            neon_store_u64x2_unaligned(d2.cast::<u8>(), c2_lo);
+            neon_store_u64x2_unaligned(d2.add(2).cast::<u8>(), c2_hi);
+            neon_store_u64x2_unaligned(d3.cast::<u8>(), c3_lo);
+            neon_store_u64x2_unaligned(d3.add(2).cast::<u8>(), c3_hi);
+
+            d0 = d0.add(4);
+            d1 = d1.add(4);
+            d2 = d2.add(4);
+            d3 = d3.add(4);
+        }
+    }
+    for _ in 0..(count & 3) {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            let mut a = rp.read() as usize;
+            rp = rp.add(1);
+            if HAS_OFFSET {
+                a += offset;
+            }
+            let row = a as *const u64;
+            d0.write(row.read_unaligned());
+            d1.write(row.add(1).read_unaligned());
+            d2.write(row.add(2).read_unaligned());
+            d3.write(row.add(3).read_unaligned());
+            d0 = d0.add(1);
+            d1 = d1.add(1);
+            d2 = d2.add(1);
+            d3 = d3.add(1);
+        }
+    }
+}
+
+/// NEON 4x4 8-byte matrix scatter directly to row pointers `rows` (with compile-time `offset == 0`
+/// specialization).
+///
+/// # Safety
+/// Each `src[c]` has `rows.len()` readable `u64`s, and every address in `rows` has 32 writable
+/// bytes at `offset` disjoint from `src` and `rows`.
+#[inline(always)]
+unsafe fn neon_scatter_4x8_rows<const HAS_OFFSET: bool>(
+    src: [*const u64; 4],
+    rows: &[u64],
+    offset: usize,
+) {
+    let count = rows.len();
+    let chunks = count / 4;
+    let mut rp = rows.as_ptr();
+    let [mut s0, mut s1, mut s2, mut s3] = src;
+    for _ in 0..chunks {
+        // SAFETY: `chunks * 4 <= count` guarantees 4 readable `u64`s per column and 4 writable
+        // rows (stored via 1-byte-aligned byte vectors).
+        unsafe {
+            let c0_lo = neon_load_u64x2_unaligned(s0.cast::<u8>());
+            let c0_hi = neon_load_u64x2_unaligned(s0.add(2).cast::<u8>());
+            let c1_lo = neon_load_u64x2_unaligned(s1.cast::<u8>());
+            let c1_hi = neon_load_u64x2_unaligned(s1.add(2).cast::<u8>());
+            let c2_lo = neon_load_u64x2_unaligned(s2.cast::<u8>());
+            let c2_hi = neon_load_u64x2_unaligned(s2.add(2).cast::<u8>());
+            let c3_lo = neon_load_u64x2_unaligned(s3.cast::<u8>());
+            let c3_hi = neon_load_u64x2_unaligned(s3.add(2).cast::<u8>());
+
+            let r0_lo = vtrn1q_u64(c0_lo, c1_lo);
+            let r1_lo = vtrn2q_u64(c0_lo, c1_lo);
+            let r2_lo = vtrn1q_u64(c0_hi, c1_hi);
+            let r3_lo = vtrn2q_u64(c0_hi, c1_hi);
+            let r0_hi = vtrn1q_u64(c2_lo, c3_lo);
+            let r1_hi = vtrn2q_u64(c2_lo, c3_lo);
+            let r2_hi = vtrn1q_u64(c2_hi, c3_hi);
+            let r3_hi = vtrn2q_u64(c2_hi, c3_hi);
+
+            let mut a0 = rp.read() as usize;
+            let mut a1 = rp.add(1).read() as usize;
+            let mut a2 = rp.add(2).read() as usize;
+            let mut a3 = rp.add(3).read() as usize;
+            rp = rp.add(4);
+            if HAS_OFFSET {
+                a0 += offset;
+                a1 += offset;
+                a2 += offset;
+                a3 += offset;
+            }
+            let p0 = a0 as *mut u8;
+            let p1 = a1 as *mut u8;
+            let p2 = a2 as *mut u8;
+            let p3 = a3 as *mut u8;
+
+            neon_store_u64x2_unaligned(p0, r0_lo);
+            neon_store_u64x2_unaligned(p0.add(16), r0_hi);
+            neon_store_u64x2_unaligned(p1, r1_lo);
+            neon_store_u64x2_unaligned(p1.add(16), r1_hi);
+            neon_store_u64x2_unaligned(p2, r2_lo);
+            neon_store_u64x2_unaligned(p2.add(16), r2_hi);
+            neon_store_u64x2_unaligned(p3, r3_lo);
+            neon_store_u64x2_unaligned(p3.add(16), r3_hi);
+
+            s0 = s0.add(4);
+            s1 = s1.add(4);
+            s2 = s2.add(4);
+            s3 = s3.add(4);
+        }
+    }
+    for _ in 0..(count & 3) {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            let mut a = rp.read() as usize;
+            rp = rp.add(1);
+            if HAS_OFFSET {
+                a += offset;
+            }
+            let row = a as *mut u64;
+            row.write_unaligned(s0.read());
+            row.add(1).write_unaligned(s1.read());
+            row.add(2).write_unaligned(s2.read());
+            row.add(3).write_unaligned(s3.read());
+            s0 = s0.add(1);
+            s1 = s1.add(1);
+            s2 = s2.add(1);
+            s3 = s3.add(1);
+        }
+    }
+}
+
+/// Lookup table mapping bit index `0..=7` to single-bit mask `1 << i` for NEON `vqtbl1q_u8`.
+static BIT_LUT_8: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Bit weights for packing 16 lane masks into 2 bytes via `vpaddq_u8`.
 static BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];

@@ -82,7 +82,9 @@ use crate::kernel::hash::{
 };
 use crate::kernel::lists::{copied, renew_room, room_for, Excess, Renew};
 use crate::kernel::prefetch::prefetch_read;
-use crate::kernel::row_store::{ColumnReader, Field, RowLayout};
+use crate::kernel::row_store::{
+    pack_inline_text, ColumnReader, Field, RowLayout, MAX_INLINE_TEXT_BYTES,
+};
 use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier, Words, CHUNK};
 pub use codes::{Code, CodeFormat, KeyCodes, CODE_WORDS};
 use std::hint::select_unpredictable;
@@ -231,10 +233,14 @@ impl KeyShape {
     }
 
     /// The rows of a table of keys: the word, and behind a word that is a hash the values.
+    /// Variable-width text keys (`VARCHAR`/`STRING`) of up to 12 bytes are stored inline in the
+    /// 16-byte field slot with zero heap or arena allocation.
     pub fn layout(&self, allocator: &QdbAllocator) -> KernelResult<RowLayout> {
         let columns = self.columns.iter().enumerate();
         let types = columns.map(|(at, column)| (column.ty, self.offset(at)));
-        RowLayout::new(self.form.width(), types, allocator)
+        let mut layout = RowLayout::new(self.form.width(), types, allocator)?;
+        layout.enable_inline_texts();
+        Ok(layout)
     }
 
     /// Where the value of the key column `index` lies in the word, when the word is
@@ -1047,13 +1053,26 @@ impl Keys for KeyReader {
                     32 => compare!(vector.values::<[u64; 4]>()?),
                     _ if field.ty.is_text() => {
                         let views: &[View] = vector.values()?;
+                        let is_inline = layout.uses_inline_text(field.ty);
                         if let Some(views) = run_of(views, first, at.len()) {
                             let views = views.iter().map(|view| &raw const *view);
-                            texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                            if is_inline {
+                                texts::compare_inline(
+                                    tier, field.ty, views, rows, offset, is_equal,
+                                );
+                            } else {
+                                texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                            }
                         } else {
                             let views = views.as_ptr();
                             let views = at.iter().map(|&at| views.wrapping_add(at as usize));
-                            texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                            if is_inline {
+                                texts::compare_inline(
+                                    tier, field.ty, views, rows, offset, is_equal,
+                                );
+                            } else {
+                                texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                            }
                         }
                     }
                     _ => {
@@ -1096,11 +1115,14 @@ impl Keys for KeyReader {
                     Column::Sixteen(values) => write_each(values, at, rows, offset),
                     Column::ThirtyTwo(values) => write_each(values, at, rows, offset),
                     Column::Views(values) => {
+                        let is_inline = layout.uses_inline_text(field.ty);
                         let is_lasting = self.is_lasting.get(index) == Some(&true);
                         let mut arena = arena.as_deref_mut().filter(|_| !is_lasting);
                         for (&at, &row) in at.iter().zip(rows) {
                             let mut value = value_of(values, at);
-                            if let Some(arena) = &mut arena {
+                            if is_inline && value.size(field.ty) <= MAX_INLINE_TEXT_BYTES {
+                                value = pack_inline_text(value, field.ty);
+                            } else if let Some(arena) = &mut arena {
                                 value = value.copy_to(field.ty, arena)?;
                             }
                             ((row as usize + offset) as *mut View).write_unaligned(value);
@@ -1277,7 +1299,13 @@ impl Keys for StoredKeys {
                     32 => compare!([u64; 4]),
                     _ if field.ty.is_text() => {
                         let views = at.iter().map(|at| own(at) as *const View);
-                        texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                        if layout.uses_inline_text(field.ty) {
+                            texts::compare_stored_inline(
+                                tier, field.ty, views, rows, offset, is_equal,
+                            );
+                        } else {
+                            texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                        }
                     }
                     _ => {
                         for ((at, &row), is_equal) in at.iter().zip(rows).zip(is_equal.iter_mut()) {
@@ -1315,9 +1343,14 @@ impl Keys for StoredKeys {
 /// As for [`Keys::compare`].
 unsafe fn prefetch_texts(layout: &RowLayout, rows: &[u64]) {
     for field in layout.fields().iter().filter(|it| it.ty.is_variable()) {
+        let is_inline = layout.uses_inline_text(field.ty);
         for &row in rows {
             // SAFETY: the row has a view at this offset.
             let text = unsafe { ((row as usize + field.offset) as *const View).read_unaligned() };
+            if is_inline && text.size(field.ty) <= MAX_INLINE_TEXT_BYTES {
+                // Word 1 holds inline text bytes, not a pointer.
+                continue;
+            }
             prefetch_read(text.address() as *const u8);
         }
     }
@@ -1419,8 +1452,10 @@ pub unsafe fn has_same_key(
     b: *const u8,
 ) -> KernelResult<bool> {
     for index in 0..shape.columns.len() {
+        let field = layout.field(index)?;
+        let is_inline_text = layout.uses_inline_text(field.ty);
         // SAFETY: forwarded to the caller.
-        if !unsafe { is_same_field(layout.field(index)?, a as u64, b as u64) } {
+        if !unsafe { is_same_field(field, is_inline_text, a as u64, b as u64) } {
             return Ok(false);
         }
     }
@@ -1432,7 +1467,7 @@ pub unsafe fn has_same_key(
 /// # Safety
 /// As for [`KeyReader::compare`].
 #[inline(always)]
-unsafe fn is_same_field(field: &Field, a: u64, b: u64) -> bool {
+unsafe fn is_same_field(field: &Field, is_inline_text: bool, a: u64, b: u64) -> bool {
     /// # Safety
     /// Both are addresses of a `T`.
     #[inline(always)]
@@ -1450,6 +1485,9 @@ unsafe fn is_same_field(field: &Field, a: u64, b: u64) -> bool {
             8 => is_same::<u64>(a, b),
             16 if !field.ty.is_variable() => is_same::<[u64; 2]>(a, b),
             32 => is_same::<[u64; 4]>(a, b),
+            _ if is_inline_text => {
+                texts::is_same_stored_inline(field.ty, a as *const u8, b as *const u8)
+            }
             _ => {
                 let read = |at: u64| (at as *const View).read_unaligned();
                 is_same_value(read(a), read(b), field.ty)

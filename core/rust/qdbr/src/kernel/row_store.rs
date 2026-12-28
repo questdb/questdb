@@ -88,7 +88,7 @@ pub use batch::{ColumnBuffer, FilterMask, Mapping, RowBatch, RowBatchDesc};
 pub use block::{
     address_rows, copy_row, copy_rows, fill_rows, Block, RowArray, RowBuffer, RowList, RowRun,
 };
-pub use columns::{keep_error, ColumnReader, Failed, FailedCells, NULL_FLAG};
+pub use columns::{keep_error, scatter_columns, ColumnReader, Failed, FailedCells, NULL_FLAG};
 pub use fetch::{RowFetch, Texts};
 pub use layout::{Field, RowLayout};
 pub use pages::{split_id, TablePages};
@@ -97,3 +97,6 @@ pub use writer::{column_of, Kept, RowWriter};
 
 pub(crate) use batch::compose;
 pub(crate) use columns::{scatter, with_value};
+#[cfg(test)]
+pub(crate) use layout::inline_text_bytes;
+pub(crate) use layout::{pack_inline_text, read_inline_tail, MAX_INLINE_TEXT_BYTES};

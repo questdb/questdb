@@ -385,13 +385,15 @@ fn bloom_fpp_alignment_max_keys_and_merge_parity() {
 /// most eight times the bytes of their Bloom filter, and never more than the largest of these.
 #[test]
 fn an_exact_bitset_takes_at_most_eight_times_the_bytes_of_a_bloom_filter() {
+    let large = ExactBitset::large_bitset_bytes();
+    let cap_for = |bloom_bytes: usize| (bloom_bytes * 8).min(large).max(bloom_bytes) as u64 * 8;
     for (rows, bits) in [
         (2, 65_537u64), // always
-        (100_000, 8 * 32_768 * 64),
-        (1_000_000, 8 * 1024 * 1024 * 8), // the Bloom filter has 2 MiB
-        (4_000_000, 8 * 1024 * 1024 * 8), // it has 8 MiB, as a large bitset
-        (MAX_BLOOM_KEYS, 16 * 1024 * 1024 * 8), // it has 16 MiB
-        (MAX_BLOOM_KEYS + 1, 16 * 1024 * 1024 * 8), // there is none
+        (100_000, cap_for(32_768 * 8)),
+        (1_000_000, cap_for(2 * 1024 * 1024)),
+        (4_000_000, cap_for(8 * 1024 * 1024)),
+        (MAX_BLOOM_KEYS, 16 * 1024 * 1024 * 8),
+        (MAX_BLOOM_KEYS + 1, 16 * 1024 * 1024 * 8),
     ] {
         assert!(ExactBitset::is_dense(bits - 1, rows), "{rows} rows");
         assert!(!ExactBitset::is_dense(bits, rows), "{rows} rows");
@@ -7295,6 +7297,190 @@ fn m8_m4_and_m9_m3_shifted_range_sparse_bloom_direct_hash_wide_and_composite_sim
         assert!(rf_null_vc.passes_null());
         assert!(!rf_null_vc.contains_utf8(b"anything"));
         drop(rf_null_vc);
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn exact_bitset_register_simd_matches_scalar_across_all_boundaries_and_types() {
+    use crate::kernel::simd::{dispatch, Isa, Simd, SimdTask, Tier};
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    struct ProbeAll<'a> {
+        bs: &'a ExactBitset,
+        v64: &'a [i64],
+        v32: &'a [i32],
+        v16: &'a [i16],
+        v8: &'a [i8],
+        vu32: &'a [u32],
+        vu16: &'a [u16],
+        pass_null: bool,
+    }
+
+    impl SimdTask for ProbeAll<'_> {
+        type Output = (u64, u64, u64, u64, u64, u64);
+
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> Self::Output {
+            let reg = self.bs.reg_bitset::<S>();
+            let m64 = self.bs.probe_i64_word_simd(
+                simd,
+                reg.as_ref(),
+                self.v64,
+                Some(i64::MIN),
+                self.pass_null,
+            );
+            let m32 = self.bs.probe_i32_word_simd(
+                simd,
+                reg.as_ref(),
+                self.v32,
+                Some(i32::MIN),
+                self.pass_null,
+            );
+            let m16 =
+                self.bs
+                    .probe_i16_word_simd(simd, reg.as_ref(), self.v16, None, self.pass_null);
+            let m8 = self
+                .bs
+                .probe_i8_word_simd(simd, reg.as_ref(), self.v8, None, self.pass_null);
+            let mu32 = self
+                .bs
+                .probe_u32_word_simd(simd, reg.as_ref(), self.vu32, self.pass_null);
+            let mu16 = self
+                .bs
+                .probe_u16_word_simd(simd, reg.as_ref(), self.vu16, self.pass_null);
+            (m64, m32, m16, m8, mu32, mu16)
+        }
+    }
+
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    let alloc = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xF6_1024);
+
+    // Every boundary place count: 1, 63, 64, 128, 255, 256, 257, 512, 1023, 1024, 1025
+    // plus negative bases, cross-type delta > 0 (`min = -200` probed by `i8`), and i64 extremes.
+    let cases: &[(i64, u64)] = &[
+        (0, 0),
+        (-10, 62),
+        (-10, 63),
+        (5, 127),
+        (-200, 254),
+        (-200, 255),
+        (-200, 256),
+        (-200, 300),
+        (0, 511),
+        (-500, 1022),
+        (-500, 1023),
+        (-500, 1024),
+        (i64::MIN + 1, 63),
+        (i64::MAX - 63, 63),
+        (1, 255),
+        (1, 511),
+        (1, 1023),
+        (70_000, 255),
+    ];
+
+    for &(min_signed, span) in cases {
+        let mut bs = ExactBitset::empty(&alloc);
+        assert!(bs.prepare(min_signed as u64, span));
+        for off in 0..=span {
+            if off == 0 || off == span || (off % 7 == 0) || rng.random_bool(0.3) {
+                bs.insert_raw((min_signed as u64).wrapping_add(off));
+            }
+        }
+        let mut v64 = [0i64; 64];
+        let mut v32 = [0i32; 64];
+        let mut v16 = [0i16; 64];
+        let mut v8 = [0i8; 64];
+        let mut vu32 = [0u32; 64];
+        let mut vu16 = [0u16; 64];
+        for i in 0..64 {
+            let pick = match i % 8 {
+                0 => i64::MIN,
+                1 => min_signed.wrapping_sub(1),
+                2 => min_signed.wrapping_add(span as i64).wrapping_add(1),
+                3 => min_signed,
+                4 => min_signed.wrapping_add(span as i64),
+                5 => 0,
+                6 => i64::MAX,
+                _ => min_signed.wrapping_add(rng.random_range(0..=span) as i64),
+            };
+            v64[i] = pick;
+            v32[i] = if i % 9 == 0 { i32::MIN } else { pick as i32 };
+            v16[i] = pick as i16;
+            v8[i] = pick as i8;
+            vu32[i] = if i % 9 == 0 { 0 } else { pick as u32 };
+            vu16[i] = if i % 9 == 0 { 0 } else { pick as u16 };
+        }
+
+        for pass_null in [false, true] {
+            let exp64 = bs.probe_i64_word(&v64, Some(i64::MIN), pass_null);
+            let exp32 = bs.probe_i32_word(&v32, Some(i32::MIN), pass_null);
+            let exp16 = bs.probe_i16_word(&v16, None, pass_null);
+            let exp8 = bs.probe_i8_word(&v8, None, pass_null);
+            let expu32 = bs.probe_u32_word(&vu32, pass_null);
+            let expu16 = bs.probe_u16_word(&vu16, pass_null);
+
+            for &isa in Isa::ALL {
+                if !isa.is_supported() {
+                    continue;
+                }
+                let tier = Tier::new(isa).unwrap();
+                let (g64, g32, g16, g8, gu32, gu16) = dispatch(
+                    tier,
+                    ProbeAll {
+                        bs: &bs,
+                        v64: &v64,
+                        v32: &v32,
+                        v16: &v16,
+                        v8: &v8,
+                        vu32: &vu32,
+                        vu16: &vu16,
+                        pass_null,
+                    },
+                );
+                assert_eq!(
+                    g64,
+                    exp64,
+                    "i64 isa={} min={min_signed} span={span}",
+                    isa.name()
+                );
+                assert_eq!(
+                    g32,
+                    exp32,
+                    "i32 isa={} min={min_signed} span={span}",
+                    isa.name()
+                );
+                assert_eq!(
+                    g16,
+                    exp16,
+                    "i16 isa={} min={min_signed} span={span}",
+                    isa.name()
+                );
+                assert_eq!(
+                    g8,
+                    exp8,
+                    "i8 isa={} min={min_signed} span={span}",
+                    isa.name()
+                );
+                assert_eq!(
+                    gu32,
+                    expu32,
+                    "u32 isa={} min={min_signed} span={span}",
+                    isa.name()
+                );
+                assert_eq!(
+                    gu16,
+                    expu16,
+                    "u16 isa={} min={min_signed} span={span}",
+                    isa.name()
+                );
+            }
+        }
+        drop(bs);
     }
 
     drop(alloc);

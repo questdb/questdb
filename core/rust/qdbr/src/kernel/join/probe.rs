@@ -79,7 +79,7 @@ use crate::kernel::join::build::Build;
 use crate::kernel::join::by_symbol::{Finder, RowsBySymbol};
 use crate::kernel::join::dict_cache::{CacheMode, DictJoinProbeCache};
 use crate::kernel::join::found::{Count, Firsts, Found, Kept, Matches};
-use crate::kernel::join::index::{following, Index};
+use crate::kernel::join::index::{following, head_address, head_count, pack_head, Index};
 use crate::kernel::join::lists::{flags, is_enough, list_rows, TakeAt};
 use crate::kernel::join::spec::{
     Extension, JoinKind, JoinSpec, PairColumn, ResidualReads, StoredField,
@@ -93,6 +93,8 @@ use crate::kernel::row_store::{RowBatch, RowRun};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 use std::hint::select_unpredictable;
+use std::marker::PhantomData;
+use std::simd::{u32x4, u64x4};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -105,12 +107,18 @@ const KEYS_AHEAD: usize = 32;
 const LINES_AHEAD: usize = 4;
 const LINE: usize = 64;
 
+/// Trailing slack allocated on every [`PairList`] so SIMD 4-at-a-time `walk` / `deepen` stores
+/// never branch on 1..=4 row tails while staying strictly inside the `AcVec` allocation.
+const WALK_SLACK: usize = 4;
+
 /// Rows of a batch, each with a row of the table.
 struct PairList {
     probe: AcVec<u32>,
     build: AcVec<u64>,
     /// How many of the places are taken.
     len: usize,
+    /// Logical room requested by the last [`PairList::make_room`] call (`<= probe.len() - WALK_SLACK`).
+    room: usize,
 }
 
 impl PairList {
@@ -119,6 +127,7 @@ impl PairList {
             probe: AcVec::new_in(allocator.clone()),
             build: AcVec::new_in(allocator.clone()),
             len: 0,
+            room: 0,
         }
     }
 
@@ -128,12 +137,14 @@ impl PairList {
         renew_swapped(&mut self.probe, allocator, excess);
         self.build.renew(excess);
         self.len = 0;
+        self.room = 0;
     }
 
-    /// Makes it have `pairs` places or more.
+    /// Makes it have `pairs` logical places (plus [`WALK_SLACK`] trailing elements for SIMD stores).
     fn make_room(&mut self, pairs: usize) -> KernelResult<()> {
-        room_for(pairs, &mut self.probe)?;
-        room_for(pairs, &mut self.build)?;
+        room_for(pairs + WALK_SLACK, &mut self.probe)?;
+        room_for(pairs + WALK_SLACK, &mut self.build)?;
+        self.room = pairs;
         Ok(())
     }
 
@@ -180,8 +191,9 @@ impl PairList {
     /// the pair `first`.
     fn prefetch(&self, first: usize, lines: usize) {
         for &row in self.build().iter().skip(first).take(KEYS_AHEAD) {
+            let addr = head_address(row);
             for line in 0..lines {
-                prefetch_read((row as usize + line * LINE) as *const u8);
+                prefetch_read((addr as usize + line * LINE) as *const u8);
             }
         }
     }
@@ -637,17 +649,34 @@ impl ProbeDriver {
         }
 
         heads.make_room(rows)?;
-        let other = table.null_row();
+        let is_found = kind == JoinKind::Semi && !is_tested;
+        let packs_count = !table.is_unique && !is_found && matches!(table.index, Index::Ordered(_));
+        let other = if packs_count {
+            pack_head(table.null_row(), 1)
+        } else {
+            table.null_row()
+        };
         let (probe, build) = (&mut *heads.probe, &mut *heads.build);
         let keeps_others = kind.keeps_probe() && !is_tested;
         // SAFETY: as above.
         heads.len = unsafe {
-            if keeps_others {
-                let found = Matches::<true> { probe, build, len: 0, other };
-                search.run(found)?.len
-            } else {
-                let found = Matches::<false> { probe, build, len: 0, other };
-                search.run(found)?.len
+            match (keeps_others, packs_count) {
+                (true, true) => {
+                    let found = Matches::<true, true> { probe, build, len: 0, other };
+                    search.run(found)?.len
+                }
+                (false, true) => {
+                    let found = Matches::<false, true> { probe, build, len: 0, other };
+                    search.run(found)?.len
+                }
+                (true, false) => {
+                    let found = Matches::<true, false> { probe, build, len: 0, other };
+                    search.run(found)?.len
+                }
+                (false, false) => {
+                    let found = Matches::<false, false> { probe, build, len: 0, other };
+                    search.run(found)?.len
+                }
             }
         };
         // the table has one key with this word, which need not be the wanted one. Where it may have
@@ -1205,11 +1234,11 @@ impl ProbeDriver {
                 self.stage = Stage::End;
             }
             Stage::Walk => {
-                let Self { heads, head, row, lines, output, .. } = self;
+                let Self { heads, head, row, lines, output, tier, .. } = self;
                 let cursor = Cursor { head, row, lines, is_far, limit: usize::MAX };
                 with_word!(form, W => {
                     // SAFETY: the heads are rows of the built table, or its NULL row.
-                    unsafe { walk::<W>(heads, cursor, stride, output) };
+                    unsafe { walk::<W>(*tier, heads, cursor, stride, output) };
                 });
                 self.mark_output();
                 if self.head == self.heads.len {
@@ -1249,6 +1278,7 @@ impl ProbeDriver {
                     extended,
                     next_extended,
                     is_limited,
+                    tier,
                     ..
                 } = self;
                 if is_unique && !*is_limited {
@@ -1267,7 +1297,7 @@ impl ProbeDriver {
                     let cursor = Cursor { head, row, lines, is_far, limit };
                     with_word!(form, W => {
                         // SAFETY: as above.
-                        unsafe { walk::<W>(heads, cursor, stride, pairs) };
+                        unsafe { walk::<W>(*tier, heads, cursor, stride, pairs) };
                     });
                     heads.len = saved_len;
                 }
@@ -1284,7 +1314,7 @@ impl ProbeDriver {
                     return unsafe { self.propose_limited_decide(table, stride, form, is_unique) };
                 }
                 // a pair that passes decides those of its row
-                let Self { heads, head, lines, pairs, turn, .. } = self;
+                let Self { heads, head, lines, pairs, turn, tier, .. } = self;
                 *turn = *head;
                 let steps = Steps {
                     stride,
@@ -1295,7 +1325,7 @@ impl ProbeDriver {
                 };
                 self.has_more = with_word!(form, W => {
                     // SAFETY: as above.
-                    unsafe { deepen::<W>(heads, head, steps, pairs) }
+                    unsafe { deepen::<W>(*tier, heads, head, steps, pairs) }
                 });
                 // SAFETY: as above.
                 unsafe { self.drop_other_keys(table) }?;
@@ -1529,8 +1559,8 @@ impl ProbeDriver {
                 self.stage = Stage::End;
                 return Ok(false);
             }
-            let (probe, build) = self.heads.at(self.head);
-            if build == 0 {
+            let (probe, head_val) = self.heads.at(self.head);
+            if head_val == 0 {
                 self.head += 1;
                 self.next_row = probe as usize + 1;
                 if self.spec.kind != JoinKind::Semi {
@@ -1542,7 +1572,13 @@ impl ProbeDriver {
                 }
                 continue;
             }
+            let build = head_address(head_val);
+            let count = head_count(head_val);
             let next_build = if is_unique {
+                0
+            } else if count > 1 {
+                pack_head(build + stride as u64, (count - 1) as u64)
+            } else if count == 1 {
                 0
             } else {
                 // SAFETY: `build` is a row of the built table, `stride` bytes apart.
@@ -2567,51 +2603,123 @@ struct Cursor<'a> {
     limit: usize,
 }
 
+struct WalkTask<'a, W> {
+    heads: &'a PairList,
+    cursor: Cursor<'a>,
+    stride: usize,
+    pairs: &'a mut PairList,
+    _word: PhantomData<W>,
+}
+
+impl<W: StoredWord> SimdTask for WalkTask<'_, W> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { heads, cursor, stride, pairs, .. } = self;
+        let Cursor { head, row, lines, is_far, limit } = cursor;
+        let max_room = pairs
+            .room
+            .min(pairs.probe.len().saturating_sub(WALK_SLACK))
+            .min(pairs.build.len().saturating_sub(WALK_SLACK));
+        let limit = limit.min(max_room);
+        let (to_probe, to_build) = (pairs.probe.as_mut_ptr(), pairs.build.as_mut_ptr());
+        let (first_head, first_len) = (*head, pairs.len);
+        let mut len = pairs.len;
+        let mut next = *row;
+        let stride64 = stride as u64;
+        let strides = u64x4::from_array([0, stride64, stride64 * 2, stride64 * 3]);
+        let step4 = u64x4::splat(stride64 * 4);
+        let mut next_prefetch = *head;
+        while *head < heads.len && len < limit {
+            let (probe, first) = heads.at(*head);
+            let cur = if next == 0 { first } else { next };
+            let count = head_count(cur);
+            if count != 0 {
+                if is_far && *head >= next_prefetch {
+                    // `WalkTask` skips touching build rows when the packed count is known;
+                    // prefetch the lines of the upcoming keys once per cache line so the
+                    // immediately following `RowBatch::gather` finds them warm in cache.
+                    heads.prefetch(*head, *lines);
+                    next_prefetch = *head + KEYS_AHEAD;
+                }
+                let addr = head_address(cur);
+                let avail = limit - len;
+                let take = count.min(avail);
+                let probes4 = u32x4::splat(probe);
+                let mut builds4 = u64x4::splat(addr) + strides;
+                let mut rem = take;
+                while rem > 4 {
+                    // SAFETY: `len < limit <= max_room <= probe.len() - WALK_SLACK`.
+                    unsafe {
+                        (to_probe.add(len) as *mut u32x4).write_unaligned(probes4);
+                        (to_build.add(len) as *mut u64x4).write_unaligned(builds4);
+                    }
+                    len += 4;
+                    builds4 += step4;
+                    rem -= 4;
+                }
+                // Emit the final 1..=4 pairs in one branch-free 4-lane vector store using the
+                // `+WALK_SLACK` tail on `pairs`.
+                // SAFETY: `rem >= 1` and `len < limit <= max_room <= probe.len() - 4`.
+                unsafe {
+                    (to_probe.add(len) as *mut u32x4).write_unaligned(probes4);
+                    (to_build.add(len) as *mut u64x4).write_unaligned(builds4);
+                }
+                len += rem;
+                if take == count {
+                    *head += 1;
+                    next = 0;
+                } else {
+                    next = pack_head(addr + (take as u64) * stride64, (count - take) as u64);
+                }
+                continue;
+            }
+            if is_far && head.is_multiple_of(KEYS_AHEAD) {
+                heads.prefetch(*head + KEYS_AHEAD, *lines);
+            }
+            let mut build = head_address(cur);
+            loop {
+                // SAFETY: `len` is below the limit, for which both lists have room, and the row is
+                // the table's (caller).
+                unsafe {
+                    *to_probe.add(len) = probe;
+                    *to_build.add(len) = build;
+                    build = following::<W>(build, stride);
+                }
+                len += 1;
+                if build == 0 {
+                    *head += 1;
+                    break;
+                }
+                if len == limit {
+                    break;
+                }
+            }
+            next = build;
+        }
+        *lines = lines_of(len - first_len, *head - first_head, stride);
+        *row = next;
+        pairs.len = len;
+    }
+}
+
 /// Appends each head with every row of its key to `pairs`, from `cursor` on, until `pairs`
 /// is full.
 ///
 /// # Safety
 /// The heads are rows of a built table, `stride` bytes apart, that start with a `W`.
 unsafe fn walk<W: StoredWord>(
+    tier: Tier,
     heads: &PairList,
     cursor: Cursor,
     stride: usize,
     pairs: &mut PairList,
 ) {
-    let Cursor { head, row, lines, is_far, limit } = cursor;
-    let limit = limit.min(pairs.probe.len()).min(pairs.build.len());
-    let (to_probe, to_build) = (pairs.probe.as_mut_ptr(), pairs.build.as_mut_ptr());
-    let (first_head, first_len) = (*head, pairs.len);
-    let mut len = pairs.len;
-    let mut next = *row;
-    while *head < heads.len && len < limit {
-        if is_far && head.is_multiple_of(KEYS_AHEAD) {
-            heads.prefetch(*head + KEYS_AHEAD, *lines);
-        }
-        let (probe, first) = heads.at(*head);
-        let mut build = if next == 0 { first } else { next };
-        loop {
-            // SAFETY: `len` is below the limit, for which both lists have room, and the row is
-            // the table's (caller).
-            unsafe {
-                *to_probe.add(len) = probe;
-                *to_build.add(len) = build;
-                build = following::<W>(build, stride);
-            }
-            len += 1;
-            if build == 0 {
-                *head += 1;
-                break;
-            }
-            if len == limit {
-                break;
-            }
-        }
-        next = build;
-    }
-    *lines = lines_of(len - first_len, *head - first_head, stride);
-    *row = next;
-    pairs.len = len;
+    dispatch(
+        tier,
+        WalkTask::<W> { heads, cursor, stride, pairs, _word: PhantomData },
+    );
 }
 
 /// The lines to ask for per key after `rows` rows of `keys` keys: those of a key and the row
@@ -2634,6 +2742,103 @@ struct Steps<'a> {
     is_far: bool,
 }
 
+struct DeepenTask<'a, W> {
+    heads: &'a mut PairList,
+    head: &'a mut usize,
+    steps: Steps<'a>,
+    pairs: &'a mut PairList,
+    _word: PhantomData<W>,
+}
+
+impl<W: StoredWord> SimdTask for DeepenTask<'_, W> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        let Self { heads, head, steps, pairs, .. } = self;
+        let Steps { stride, depth, is_unique, lines, is_far } = steps;
+        let (first_head, first_len) = (*head, pairs.len);
+        let limit = pairs
+            .room
+            .min(pairs.probe.len().saturating_sub(WALK_SLACK))
+            .min(pairs.build.len().saturating_sub(WALK_SLACK));
+        let (to_probe, to_build) = (pairs.probe.as_mut_ptr(), pairs.build.as_mut_ptr());
+        let mut len = pairs.len;
+        let mut left = 0u64;
+        let stride64 = stride as u64;
+        let strides = u64x4::from_array([0, stride64, stride64 * 2, stride64 * 3]);
+        let step4 = u64x4::splat(stride64 * 4);
+        while *head < heads.len && len + depth <= limit {
+            let (probe, head_val) = heads.at(*head);
+            let count = head_count(head_val);
+            if count != 0 {
+                let addr = head_address(head_val);
+                let take = if is_unique { 1 } else { count.min(depth) };
+                let probes4 = u32x4::splat(probe);
+                let mut builds4 = u64x4::splat(addr) + strides;
+                let mut rem = take;
+                while rem > 4 {
+                    // SAFETY: `len + rem <= len + depth <= limit <= probe.len() - WALK_SLACK`.
+                    unsafe {
+                        (to_probe.add(len) as *mut u32x4).write_unaligned(probes4);
+                        (to_build.add(len) as *mut u64x4).write_unaligned(builds4);
+                    }
+                    len += 4;
+                    builds4 += step4;
+                    rem -= 4;
+                }
+                // SAFETY: `rem >= 1` and `len < limit <= probe.len() - 4`.
+                unsafe {
+                    (to_probe.add(len) as *mut u32x4).write_unaligned(probes4);
+                    (to_build.add(len) as *mut u64x4).write_unaligned(builds4);
+                }
+                len += rem;
+                let next_head = if !is_unique && count > take {
+                    pack_head(addr + (take as u64) * stride64, (count - take) as u64)
+                } else {
+                    0
+                };
+                left |= next_head;
+                if let Some(next) = heads.build.get_mut(*head) {
+                    *next = next_head;
+                }
+                *head += 1;
+                continue;
+            }
+            if is_far && head.is_multiple_of(KEYS_AHEAD) {
+                heads.prefetch(*head + KEYS_AHEAD, *lines);
+            }
+            let mut row = head_address(head_val);
+            let end = len + depth;
+            loop {
+                // SAFETY: `len` is below the limit, for which both lists have room, and the row is
+                // the table's (caller).
+                unsafe {
+                    *to_probe.add(len) = probe;
+                    *to_build.add(len) = row;
+                    row = if is_unique {
+                        0
+                    } else {
+                        following::<W>(row, stride)
+                    };
+                }
+                len += 1;
+                if row == 0 || len == end {
+                    break;
+                }
+            }
+            left |= row;
+            if let Some(next) = heads.build.get_mut(*head) {
+                *next = row;
+            }
+            *head += 1;
+        }
+        *lines = lines_of(len - first_len, *head - first_head, stride);
+        pairs.len = len;
+        left != 0
+    }
+}
+
 /// Appends each head from `head` on with the next rows of its key to `pairs`, as long as
 /// there is room for one more, and leaves the row after those in the head, or 0. Returns
 /// whether some head has rows left.
@@ -2641,49 +2846,16 @@ struct Steps<'a> {
 /// # Safety
 /// As for [`walk`].
 unsafe fn deepen<W: StoredWord>(
+    tier: Tier,
     heads: &mut PairList,
     head: &mut usize,
     steps: Steps,
     pairs: &mut PairList,
 ) -> bool {
-    let Steps { stride, depth, is_unique, lines, is_far } = steps;
-    let (first_head, first_len) = (*head, pairs.len);
-    let limit = pairs.probe.len().min(pairs.build.len());
-    let (to_probe, to_build) = (pairs.probe.as_mut_ptr(), pairs.build.as_mut_ptr());
-    let mut len = pairs.len;
-    let mut left = 0;
-    while *head < heads.len && len + depth <= limit {
-        if is_far && head.is_multiple_of(KEYS_AHEAD) {
-            heads.prefetch(*head + KEYS_AHEAD, *lines);
-        }
-        let (probe, mut row) = heads.at(*head);
-        let end = len + depth;
-        loop {
-            // SAFETY: `len` is below the limit, for which both lists have room, and the row is
-            // the table's (caller).
-            unsafe {
-                *to_probe.add(len) = probe;
-                *to_build.add(len) = row;
-                row = if is_unique {
-                    0
-                } else {
-                    following::<W>(row, stride)
-                };
-            }
-            len += 1;
-            if row == 0 || len == end {
-                break;
-            }
-        }
-        left |= row;
-        if let Some(next) = heads.build.get_mut(*head) {
-            *next = row;
-        }
-        *head += 1;
-    }
-    *lines = lines_of(len - first_len, *head - first_head, stride);
-    pairs.len = len;
-    left != 0
+    dispatch(
+        tier,
+        DeepenTask::<W> { heads, head, steps, pairs, _word: PhantomData },
+    )
 }
 
 /// Marks every row of the key of each head. One whose first row has the mark is left out:
@@ -2692,16 +2864,24 @@ unsafe fn deepen<W: StoredWord>(
 /// # Safety
 /// As for [`walk`], and the rows have a mark at `mark`.
 unsafe fn mark_keys<W: StoredWord>(heads: &PairList, stride: usize, mark: usize) {
-    for &first in heads.build() {
+    for &head in heads.build() {
+        let first = head_address(head);
+        let count = head_count(head);
         // SAFETY: forwarded to the caller.
         unsafe {
             if is_marked(first, mark) {
                 continue;
             }
-            let mut row = first;
-            while row != 0 {
-                set_mark(row, mark);
-                row = following::<W>(row, stride);
+            if count != 0 {
+                for k in 0..count {
+                    set_mark(first + (k * stride) as u64, mark);
+                }
+            } else {
+                let mut row = first;
+                while row != 0 {
+                    set_mark(row, mark);
+                    row = following::<W>(row, stride);
+                }
             }
         }
     }

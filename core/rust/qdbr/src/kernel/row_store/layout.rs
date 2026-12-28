@@ -27,8 +27,89 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::types::{null_bytes, SqlType};
+use crate::kernel::expr::types::{null_bytes, tag, SqlType};
 use crate::kernel::expr::view::View;
+use std::slice;
+
+/// Maximum text payload length in bytes stored inline inside a 16-byte key-row slot
+/// (4-byte prefix in word 0 + 8-byte tail in word 1, zero heap or arena allocation).
+pub(crate) const MAX_INLINE_TEXT_BYTES: usize = 12;
+
+/// Whether `ty` is a variable-width text type (`VARCHAR` or `STRING`) eligible for 12-byte
+/// inline storage inside key rows. (`SYMBOL` is fixed-width 4B; `BINARY` and `ARRAY` are not.)
+#[inline(always)]
+pub(crate) const fn is_inline_text_type(ty: SqlType) -> bool {
+    matches!(ty.tag(), tag::VARCHAR | tag::STRING)
+}
+
+/// Reads bytes `4..size` (`5 <= size <= 12`) at `address` into a zero-padded little-endian `u64`
+/// with zero out-of-bounds reads.
+///
+/// # Safety
+/// `address` points to at least `size` readable bytes and `5 <= size <= MAX_INLINE_TEXT_BYTES`.
+#[inline(always)]
+pub(crate) unsafe fn read_inline_tail(address: u64, size: usize) -> u64 {
+    debug_assert!((5..=MAX_INLINE_TEXT_BYTES).contains(&size));
+    let tail_len = size - 4;
+    let ptr = (address as usize + 4) as *const u8;
+    // SAFETY: `address` has `size` readable bytes, so `ptr` has `tail_len` (`1..=8`) bytes.
+    unsafe {
+        if tail_len >= 4 {
+            let lo = (ptr as *const u32).read_unaligned() as u64;
+            let hi = (ptr.add(tail_len - 4) as *const u32).read_unaligned() as u64;
+            lo | (hi << ((tail_len - 4) * 8))
+        } else {
+            let b0 = *ptr as u64;
+            let b1 = *ptr.add(tail_len >> 1) as u64;
+            let b2 = *ptr.add(tail_len - 1) as u64;
+            b0 | (b1 << ((tail_len >> 1) * 8)) | (b2 << ((tail_len - 1) * 8))
+        }
+    }
+}
+
+/// Packs an input text [`View`] (`size <= 12` bytes, including NULL and empty) into a canonical
+/// 16-byte inline key-row slot whose word 1 holds zero-padded bytes `4..size` (or `0` when
+/// `size <= 4`).
+///
+/// # Safety
+/// `view` is a readable view of type `ty` with `view.size(ty) <= MAX_INLINE_TEXT_BYTES`.
+#[inline(always)]
+pub(crate) unsafe fn pack_inline_text(view: View, ty: SqlType) -> View {
+    let size = view.size(ty);
+    debug_assert!(size <= MAX_INLINE_TEXT_BYTES);
+    let tail = if size <= 4 {
+        0
+    } else {
+        // SAFETY: forwarded to the caller.
+        unsafe { read_inline_tail(view.address(), size) }
+    };
+    View::of_head(view.head(), tail)
+}
+
+/// Returns the byte slice of a text stored in an inline-enabled key row, unpacking inline bytes
+/// (`<= 12B`) into `scratch` without dereferencing word 1.
+///
+/// # Safety
+/// `stored` came from an inline-enabled key row of type `ty`; if `size > 12`, word 1 points to
+/// `size` readable bytes that outlive `'a`.
+#[inline(always)]
+pub(crate) unsafe fn inline_text_bytes(
+    stored: View,
+    ty: SqlType,
+    scratch: &mut [u8; MAX_INLINE_TEXT_BYTES],
+) -> &[u8] {
+    let size = stored.size(ty);
+    if size == 0 {
+        return &[];
+    }
+    if size <= MAX_INLINE_TEXT_BYTES {
+        scratch[..4].copy_from_slice(&((stored.head() >> 32) as u32).to_le_bytes());
+        scratch[4..].copy_from_slice(&stored.address().to_le_bytes());
+        return &scratch[..size];
+    }
+    // SAFETY: `size > 12`, so word 1 is a valid pointer to `size` readable bytes (caller).
+    unsafe { slice::from_raw_parts(stored.address() as *const u8, size) }
+}
 
 /// The alignment of a row, and so the largest of a value.
 const ROW_ALIGNMENT: usize = 8;
@@ -49,6 +130,9 @@ pub struct Field {
 pub struct RowLayout {
     fields: AcVec<Field>,
     stride: usize,
+    /// Whether variable-width text fields (`VARCHAR`/`STRING`) of `<= 12` bytes are stored inline
+    /// in their 16-byte row slot (word 0 = head + 4B prefix, word 1 = zero-padded tail bytes).
+    has_inline_texts: bool,
 }
 
 impl RowLayout {
@@ -88,7 +172,29 @@ impl RowLayout {
                 }
             }
         }
-        Ok(Self { fields, stride: stride(end) })
+        Ok(Self {
+            fields,
+            stride: stride(end),
+            has_inline_texts: false,
+        })
+    }
+
+    /// Enables 12-byte inline short-text storage for `VARCHAR` and `STRING` fields in this layout.
+    pub(crate) fn enable_inline_texts(&mut self) {
+        self.has_inline_texts = true;
+    }
+
+    /// Whether this layout stores `<= 12`-byte `VARCHAR` and `STRING` values inline in the row.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn has_inline_texts(&self) -> bool {
+        self.has_inline_texts
+    }
+
+    /// Whether a field of type `ty` in this layout uses 12-byte inline short-text storage.
+    #[inline(always)]
+    pub(crate) fn uses_inline_text(&self, ty: SqlType) -> bool {
+        self.has_inline_texts && is_inline_text_type(ty)
     }
 
     pub fn fields(&self) -> &[Field] {
@@ -106,9 +212,14 @@ impl RowLayout {
     /// The row has this layout, its texts are readable, and no one else uses it.
     pub unsafe fn copy_texts(&self, row: u64, arena: &mut Arena) -> KernelResult<()> {
         for field in self.fields.iter().filter(|field| field.ty.is_variable()) {
-            let view = (row as usize + field.offset) as *mut View;
-            // SAFETY: the field holds a view; the rest is forwarded to the caller.
-            unsafe { view.write_unaligned(view.read_unaligned().copy_to(field.ty, arena)?) };
+            let cell = (row as usize + field.offset) as *mut View;
+            // SAFETY: the field holds a view (or inline text slot); the rest is forwarded to caller.
+            let view = unsafe { cell.read_unaligned() };
+            if self.uses_inline_text(field.ty) && view.size(field.ty) <= MAX_INLINE_TEXT_BYTES {
+                // Already stored inline in the 16-byte row slot (word 1 is payload bytes, not a ptr).
+                continue;
+            }
+            unsafe { cell.write_unaligned(view.copy_to(field.ty, arena)?) };
         }
         Ok(())
     }

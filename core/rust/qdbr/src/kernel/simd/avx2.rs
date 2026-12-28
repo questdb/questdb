@@ -39,8 +39,8 @@ use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
 use std::mem::{transmute, transmute_copy};
 use std::simd::{
-    f32x16, f64x8, i16x16, i16x32, i32x16, i32x8, i64x8, mask32x16, mask64x8, u8x16, u8x32, u8x64,
-    Mask, MaskElement,
+    f32x16, f64x8, i16x16, i16x32, i32x16, i32x8, i64x8, mask32x16, mask64x8, u16x32, u32x16,
+    u64x8, u8x16, u8x32, u8x64, Mask, MaskElement,
 };
 
 #[derive(Clone, Copy)]
@@ -120,6 +120,8 @@ impl Simd for Avx2 {
     const COMPARES_WORDS: bool = true;
     const HAS_I64_ORDER: bool = true;
     const HAS_SHUFFLE: bool = true;
+    const REG_BITSET_MAX_BITS: usize = 256;
+    const HAS_WIDE_GATHER_4X8: bool = true;
 
     #[inline(always)]
     fn call<T: SimdTask>(self, task: T) -> T::Output {
@@ -539,6 +541,313 @@ impl Simd for Avx2 {
     }
 
     #[inline(always)]
+    fn reg_bitset_u64_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: &[u64x8; 8],
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (>= 32 bytes) and `Avx2` proves AVX2 support.
+        unsafe {
+            let tbl = _mm256_loadu_si256(table.as_ptr() as *const __m256i);
+            let v31 = _mm256_set1_epi32(31);
+            let mut hits = 0u64;
+            for (i, &chunk) in d.iter().enumerate() {
+                let [lo, hi]: [__m256i; 2] = transmute(chunk);
+                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(
+                    _mm256_shuffle_ps::<0x88>(_mm256_castsi256_ps(lo), _mm256_castsi256_ps(hi)),
+                ));
+                let m = avx2_reg_bitset_8(tbl, v31, packed);
+                hits |= (m as u64) << (i * 8);
+            }
+            hits & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    fn reg_bitset_u32_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: &[u32x16; 4],
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (>= 32 bytes) and `Avx2` proves AVX2 support.
+        unsafe {
+            let tbl = _mm256_loadu_si256(table.as_ptr() as *const __m256i);
+            let v31 = _mm256_set1_epi32(31);
+            let mut hits = 0u64;
+            for (i, &chunk) in d.iter().enumerate() {
+                let [lo, hi]: [__m256i; 2] = transmute(chunk);
+                let m0 = avx2_reg_bitset_8(tbl, v31, lo) as u64;
+                let m1 = avx2_reg_bitset_8(tbl, v31, hi) as u64;
+                hits |= (m0 | (m1 << 8)) << (i * 16);
+            }
+            hits & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    fn reg_bitset_u16_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: &[u16x32; 2],
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (>= 32 bytes) and `Avx2` proves AVX2 support.
+        unsafe {
+            let tbl = _mm256_loadu_si256(table.as_ptr() as *const __m256i);
+            let v31 = _mm256_set1_epi32(31);
+            let mut hits = 0u64;
+            for (i, &chunk) in d.iter().enumerate() {
+                let lanes: [__m128i; 4] = transmute(chunk);
+                for (j, lane) in lanes.into_iter().enumerate() {
+                    let m = avx2_reg_bitset_8(tbl, v31, _mm256_cvtepu16_epi32(lane));
+                    hits |= (m as u64) << (i * 32 + j * 8);
+                }
+            }
+            hits & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    fn reg_bitset_u8_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: u8x64,
+        valid_mask: u64,
+    ) -> u64 {
+        // SAFETY: `table` holds 128 bytes (>= 32 bytes) and `Avx2` proves AVX2 support.
+        unsafe {
+            let tbl = _mm256_loadu_si256(table.as_ptr() as *const __m256i);
+            let v31 = _mm256_set1_epi32(31);
+            let bytes = d.as_array();
+            let mut hits = 0u64;
+            for i in 0..8 {
+                let raw = _mm_loadl_epi64(bytes.as_ptr().add(i * 8) as *const __m128i);
+                let m = avx2_reg_bitset_8(tbl, v31, _mm256_cvtepu8_epi32(raw));
+                hits |= (m as u64) << (i * 8);
+            }
+            hits & valid_mask
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn gather_4x8_stride(
+        self,
+        src_base: *const u8,
+        stride: usize,
+        dst: [*mut u64; 4],
+        count: usize,
+    ) {
+        let mut i = 0usize;
+        let mut p = src_base;
+        while i + 4 <= count {
+            // SAFETY: rows `i..i+4` have 32 readable bytes each and `dst[0..4]` have 4 writable
+            // `u64` slots at `i..i+4`; `Avx2` proves AVX2 support.
+            unsafe {
+                let r0 = _mm256_loadu_si256(p as *const __m256i);
+                let r1 = _mm256_loadu_si256(p.add(stride) as *const __m256i);
+                let r2 = _mm256_loadu_si256(p.add(stride * 2) as *const __m256i);
+                let r3 = _mm256_loadu_si256(p.add(stride * 3) as *const __m256i);
+
+                let t0 = _mm256_unpacklo_epi64(r0, r1);
+                let t1 = _mm256_unpackhi_epi64(r0, r1);
+                let t2 = _mm256_unpacklo_epi64(r2, r3);
+                let t3 = _mm256_unpackhi_epi64(r2, r3);
+
+                let c0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
+                let c1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
+                let c2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
+                let c3 = _mm256_permute2x128_si256::<0x31>(t1, t3);
+
+                _mm256_storeu_si256(dst[0].add(i) as *mut __m256i, c0);
+                _mm256_storeu_si256(dst[1].add(i) as *mut __m256i, c1);
+                _mm256_storeu_si256(dst[2].add(i) as *mut __m256i, c2);
+                _mm256_storeu_si256(dst[3].add(i) as *mut __m256i, c3);
+
+                p = p.add(stride * 4);
+            }
+            i += 4;
+        }
+        while i < count {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = p as *const u64;
+                dst[0].add(i).write(row.read_unaligned());
+                dst[1].add(i).write(row.add(1).read_unaligned());
+                dst[2].add(i).write(row.add(2).read_unaligned());
+                dst[3].add(i).write(row.add(3).read_unaligned());
+                p = p.add(stride);
+            }
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scatter_4x8_stride(
+        self,
+        src: [*const u64; 4],
+        dst_base: *mut u8,
+        stride: usize,
+        count: usize,
+    ) {
+        let mut i = 0usize;
+        let mut p = dst_base;
+        while i + 4 <= count {
+            // SAFETY: `src[0..4]` have 4 readable `u64`s at `i..i+4` and rows `i..i+4` have 32
+            // writable bytes each; `Avx2` proves AVX2 support.
+            unsafe {
+                let c0 = _mm256_loadu_si256(src[0].add(i) as *const __m256i);
+                let c1 = _mm256_loadu_si256(src[1].add(i) as *const __m256i);
+                let c2 = _mm256_loadu_si256(src[2].add(i) as *const __m256i);
+                let c3 = _mm256_loadu_si256(src[3].add(i) as *const __m256i);
+
+                let t0 = _mm256_unpacklo_epi64(c0, c1);
+                let t1 = _mm256_unpackhi_epi64(c0, c1);
+                let t2 = _mm256_unpacklo_epi64(c2, c3);
+                let t3 = _mm256_unpackhi_epi64(c2, c3);
+
+                let r0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
+                let r1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
+                let r2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
+                let r3 = _mm256_permute2x128_si256::<0x31>(t1, t3);
+
+                _mm256_storeu_si256(p as *mut __m256i, r0);
+                _mm256_storeu_si256(p.add(stride) as *mut __m256i, r1);
+                _mm256_storeu_si256(p.add(stride * 2) as *mut __m256i, r2);
+                _mm256_storeu_si256(p.add(stride * 3) as *mut __m256i, r3);
+
+                p = p.add(stride * 4);
+            }
+            i += 4;
+        }
+        while i < count {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = p as *mut u64;
+                row.write_unaligned(src[0].add(i).read());
+                row.add(1).write_unaligned(src[1].add(i).read());
+                row.add(2).write_unaligned(src[2].add(i).read());
+                row.add(3).write_unaligned(src[3].add(i).read());
+                p = p.add(stride);
+            }
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn gather_4x8_rows(self, rows: &[u64], offset: usize, dst: [*mut u64; 4]) {
+        let count = rows.len();
+        let mut i = 0usize;
+        while i + 4 <= count {
+            // SAFETY: `rows[i..i+4]` each have 32 readable bytes at `offset` and `dst[0..4]` have
+            // 4 writable `u64` slots; `Avx2` proves AVX2 support.
+            unsafe {
+                let r0 = _mm256_loadu_si256(
+                    (*rows.get_unchecked(i) as usize + offset) as *const __m256i,
+                );
+                let r1 = _mm256_loadu_si256(
+                    (*rows.get_unchecked(i + 1) as usize + offset) as *const __m256i,
+                );
+                let r2 = _mm256_loadu_si256(
+                    (*rows.get_unchecked(i + 2) as usize + offset) as *const __m256i,
+                );
+                let r3 = _mm256_loadu_si256(
+                    (*rows.get_unchecked(i + 3) as usize + offset) as *const __m256i,
+                );
+
+                let t0 = _mm256_unpacklo_epi64(r0, r1);
+                let t1 = _mm256_unpackhi_epi64(r0, r1);
+                let t2 = _mm256_unpacklo_epi64(r2, r3);
+                let t3 = _mm256_unpackhi_epi64(r2, r3);
+
+                _mm256_storeu_si256(
+                    dst[0].add(i) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x20>(t0, t2),
+                );
+                _mm256_storeu_si256(
+                    dst[1].add(i) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x20>(t1, t3),
+                );
+                _mm256_storeu_si256(
+                    dst[2].add(i) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x31>(t0, t2),
+                );
+                _mm256_storeu_si256(
+                    dst[3].add(i) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x31>(t1, t3),
+                );
+            }
+            i += 4;
+        }
+        while i < count {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = (*rows.get_unchecked(i) as usize + offset) as *const u64;
+                dst[0].add(i).write(row.read_unaligned());
+                dst[1].add(i).write(row.add(1).read_unaligned());
+                dst[2].add(i).write(row.add(2).read_unaligned());
+                dst[3].add(i).write(row.add(3).read_unaligned());
+            }
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scatter_4x8_rows(self, src: [*const u64; 4], rows: &[u64], offset: usize) {
+        let count = rows.len();
+        let mut i = 0usize;
+        while i + 4 <= count {
+            // SAFETY: `src[0..4]` have 4 readable `u64`s at `i..i+4` and `rows[i..i+4]` each have
+            // 32 writable bytes at `offset`; `Avx2` proves AVX2 support.
+            unsafe {
+                let c0 = _mm256_loadu_si256(src[0].add(i) as *const __m256i);
+                let c1 = _mm256_loadu_si256(src[1].add(i) as *const __m256i);
+                let c2 = _mm256_loadu_si256(src[2].add(i) as *const __m256i);
+                let c3 = _mm256_loadu_si256(src[3].add(i) as *const __m256i);
+
+                let t0 = _mm256_unpacklo_epi64(c0, c1);
+                let t1 = _mm256_unpackhi_epi64(c0, c1);
+                let t2 = _mm256_unpacklo_epi64(c2, c3);
+                let t3 = _mm256_unpackhi_epi64(c2, c3);
+
+                _mm256_storeu_si256(
+                    (*rows.get_unchecked(i) as usize + offset) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x20>(t0, t2),
+                );
+                _mm256_storeu_si256(
+                    (*rows.get_unchecked(i + 1) as usize + offset) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x20>(t1, t3),
+                );
+                _mm256_storeu_si256(
+                    (*rows.get_unchecked(i + 2) as usize + offset) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x31>(t0, t2),
+                );
+                _mm256_storeu_si256(
+                    (*rows.get_unchecked(i + 3) as usize + offset) as *mut __m256i,
+                    _mm256_permute2x128_si256::<0x31>(t1, t3),
+                );
+            }
+            i += 4;
+        }
+        while i < count {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = (*rows.get_unchecked(i) as usize + offset) as *mut u64;
+                row.write_unaligned(src[0].add(i).read());
+                row.add(1).write_unaligned(src[1].add(i).read());
+                row.add(2).write_unaligned(src[2].add(i).read());
+                row.add(3).write_unaligned(src[3].add(i).read());
+            }
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
     unsafe fn write_rows(self, rows: u64, first: u32, out: *mut u32) -> usize {
         let mut written = 0;
         // SAFETY: the table row holds 8 bytes, and `out` has room for 8 rows from each count
@@ -780,6 +1089,25 @@ impl Simd for Avx2 {
             *prev = Some(values[i - 1]);
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
+    }
+}
+
+/// Probes 8 bit offsets in `d32` against the 256-bit table in `tbl` (8 x `u32`).
+///
+/// Shifting `w` left by `(!d32) & 31 == 31 - (d32 & 31)` places the tested bit directly in the
+/// sign bit so `vmovmskps` extracts all 8 hits in one instruction.
+///
+/// # Safety
+/// The CPU supports AVX2.
+#[inline(always)]
+unsafe fn avx2_reg_bitset_8(tbl: __m256i, v31: __m256i, d32: __m256i) -> u32 {
+    // SAFETY: register-only AVX2 arithmetic.
+    unsafe {
+        let word_idx = _mm256_srli_epi32::<5>(d32);
+        let word = _mm256_permutevar8x32_epi32(tbl, word_idx);
+        let shift = _mm256_andnot_si256(d32, v31);
+        let shifted = _mm256_sllv_epi32(word, shift);
+        _mm256_movemask_ps(_mm256_castsi256_ps(shifted)) as u32
     }
 }
 

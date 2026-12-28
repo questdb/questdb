@@ -89,7 +89,7 @@ use crate::kernel::join::places::{small_bytes, KeySet, Ordered, Places};
 use crate::kernel::join::spec::JoinSpec;
 use crate::kernel::key_columns::{KeyForm, StoredWord};
 use crate::kernel::partition::Partitioning;
-use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::prefetch::{l2_cache_bytes, prefetch_read};
 use crate::kernel::row_store::Block;
 use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier};
 use std::cell::UnsafeCell;
@@ -101,9 +101,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MANY: u64 = 7;
 /// Where the address of an entry starts.
 const ADDRESS_AT: u32 = 16;
-/// The size of index and rows from which a search asks for memory ahead: about the
-/// second-level cache of a core.
-const LARGE_BYTES: usize = 1 << 21;
+/// The size of index and rows from which a search asks for memory ahead: derived at runtime
+/// from the detected per-core L2 cache size (clamped to `[256 KiB, 2 MiB]`).
+#[inline]
+fn large_bytes() -> usize {
+    l2_cache_bytes().clamp(256 * 1024, 1 << 21)
+}
 /// The rows that a search in a large table takes through its steps at once.
 const LARGE_CHUNK: usize = 128;
 const SMALL_CHUNK: usize = 256;
@@ -132,6 +135,38 @@ pub fn rows_of(entry: u64) -> u64 {
 #[inline(always)]
 pub fn distance(bytes: usize) -> u64 {
     (bytes as u64) << ADDRESS_AT
+}
+
+/// Bit position of the optional exact row count packed into the upper 16 bits of a build head
+/// address (`1..=MAX_PACKED_COUNT` when known; `0` means unknown, falling back to [`following`]).
+pub const HEAD_COUNT_SHIFT: u32 = 48;
+/// Mask extracting the 48-bit row address from a possibly count-packed head.
+pub const HEAD_ADDRESS_MASK: u64 = (1u64 << HEAD_COUNT_SHIFT) - 1;
+/// Maximum exact row count packed into the upper 16 bits of a head (`65_535`). Keys with more
+/// rows leave the upper 16 bits `0` so `walk` falls back cleanly to [`following`].
+pub const MAX_PACKED_COUNT: u64 = u16::MAX as u64;
+
+/// Packs `count` into the upper 16 bits of `address` when `address` fits in 48 bits and
+/// `1 <= count <= MAX_PACKED_COUNT`; otherwise returns `address` unmodified.
+#[inline(always)]
+pub fn pack_head(address: u64, count: u64) -> u64 {
+    if (address & !HEAD_ADDRESS_MASK) == 0 && count > 0 && count <= MAX_PACKED_COUNT {
+        address | (count << HEAD_COUNT_SHIFT)
+    } else {
+        address
+    }
+}
+
+/// Extracts the 48-bit build row address from a possibly count-packed head.
+#[inline(always)]
+pub fn head_address(head: u64) -> u64 {
+    head & HEAD_ADDRESS_MASK
+}
+
+/// Extracts the packed row count from `head`, or `0` when the count is unknown.
+#[inline(always)]
+pub fn head_count(head: u64) -> usize {
+    (head >> HEAD_COUNT_SHIFT) as usize
 }
 
 /// The row after `row` when it has the same word, else 0.
@@ -363,7 +398,7 @@ impl Index {
             Index::Set(set) => set.size(),
             Index::Ordered(index) => index.size(),
         };
-        bytes > LARGE_BYTES
+        bytes > large_bytes()
     }
 
     /// Tells `found` the first row with each of `words`, and returns it.
@@ -618,5 +653,27 @@ impl Hashed {
                 0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{head_address, head_count, pack_head, MAX_PACKED_COUNT};
+
+    #[test]
+    fn pack_head_handles_bounds_and_non_48_bit_addresses() {
+        let addr = 0x0000_7FFF_1234_5678u64;
+        assert_eq!(head_address(pack_head(addr, 1)), addr);
+        assert_eq!(head_count(pack_head(addr, 1)), 1);
+        assert_eq!(
+            head_count(pack_head(addr, MAX_PACKED_COUNT)),
+            MAX_PACKED_COUNT as usize
+        );
+        // Zero and overflowing counts stay unpacked (`head_count == 0`).
+        assert_eq!(pack_head(addr, 0), addr);
+        assert_eq!(pack_head(addr, MAX_PACKED_COUNT + 1), addr);
+        // Addresses using upper bits (LA57 / ARM64 TBI/MTE) stay unmodified without panicking.
+        let wide_addr = 0xAB00_7FFF_1234_5678u64;
+        assert_eq!(pack_head(wide_addr, 7), wide_addr);
     }
 }

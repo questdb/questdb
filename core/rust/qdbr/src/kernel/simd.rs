@@ -207,6 +207,15 @@ pub trait Simd: Bytes {
     /// (AArch64 NEON `scvtf`/`fcvtzs`, x86-64 AVX-512DQ `vcvtqq2pd`/`vcvttpd2qq`).
     const HAS_LONG_CONVERSIONS: bool = cfg!(target_arch = "aarch64");
 
+    /// Maximum bit positions a register-resident small bitset probe supports on this tier
+    /// (`1024` on AVX-512 and NEON, `256` on AVX2, `0` on SSE2/Scalar).
+    const REG_BITSET_MAX_BITS: usize = 0;
+
+    /// Whether this tier benefits from wide (256/512-bit) 4x8-byte transposed gather (AVX2 and
+    /// AVX-512). 128-bit NEON achieves higher gather bandwidth writing one column stream at a time
+    /// while still benefiting from 4x8-byte transposed scatter.
+    const HAS_WIDE_GATHER_4X8: bool = false;
+
     /// Sets `hashes[i]` to the word hash ([`crate::kernel::hash`]) of
     /// `words[i]` for every `i < len`. The lanes after `len`, up to the next
     /// multiple of [`WORD_LANES`], may be hashed too.
@@ -448,6 +457,193 @@ pub trait Simd: Bytes {
     #[inline(always)]
     fn booleans<M: MaskElement>(self, mask: Mask<M, 32>) -> u8x32 {
         booleans(mask)
+    }
+
+    /// Tests 64 bit offsets in `d` against the small bitset in `table[..word_count]` (zero-padded
+    /// to 16 words) and returns a 64-bit hit mask masked by `valid_mask`.
+    ///
+    /// Active lanes (where `valid_mask` has bit `i` set) must satisfy `offset < word_count * 64`
+    /// and `word_count * 64 <= Self::REG_BITSET_MAX_BITS`. Inactive lanes may hold arbitrary bits.
+    #[inline(always)]
+    fn reg_bitset_u64_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: &[u64x8; 8],
+        valid_mask: u64,
+    ) -> u64 {
+        let mut hits = 0u64;
+        let mut rem = valid_mask;
+        while rem != 0 {
+            let lane = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let off = d[lane >> 3].as_array()[lane & 7] as usize;
+            hits |= ((table[off >> 6] >> (off & 63)) & 1) << lane;
+        }
+        hits
+    }
+
+    /// [`Self::reg_bitset_u64_64`] for 32-bit bit offsets.
+    #[inline(always)]
+    fn reg_bitset_u32_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: &[u32x16; 4],
+        valid_mask: u64,
+    ) -> u64 {
+        let mut hits = 0u64;
+        let mut rem = valid_mask;
+        while rem != 0 {
+            let lane = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let off = d[lane >> 4].as_array()[lane & 15] as usize;
+            hits |= ((table[off >> 6] >> (off & 63)) & 1) << lane;
+        }
+        hits
+    }
+
+    /// [`Self::reg_bitset_u64_64`] for 16-bit bit offsets.
+    #[inline(always)]
+    fn reg_bitset_u16_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: &[u16x32; 2],
+        valid_mask: u64,
+    ) -> u64 {
+        let mut hits = 0u64;
+        let mut rem = valid_mask;
+        while rem != 0 {
+            let lane = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let off = d[lane >> 5].as_array()[lane & 31] as usize;
+            hits |= ((table[off >> 6] >> (off & 63)) & 1) << lane;
+        }
+        hits
+    }
+
+    /// [`Self::reg_bitset_u64_64`] for 8-bit bit offsets (`<= 256` bits).
+    #[inline(always)]
+    fn reg_bitset_u8_64(
+        self,
+        table: &[u64; 16],
+        _word_count: usize,
+        d: u8x64,
+        valid_mask: u64,
+    ) -> u64 {
+        let arr = d.as_array();
+        let mut hits = 0u64;
+        let mut rem = valid_mask;
+        while rem != 0 {
+            let lane = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let off = arr[lane] as usize;
+            hits |= ((table[off >> 6] >> (off & 63)) & 1) << lane;
+        }
+        hits
+    }
+
+    /// Gathers `count` rows of 4 adjacent 8-byte fields (`32` bytes per row at `stride` bytes
+    /// apart starting at `src_base`) into four dense `u64` column buffers `dst[0..4]` using a
+    /// SIMD 4x4 8-byte matrix transpose where supported.
+    ///
+    /// # Safety
+    /// Every row `i in 0..count` has 32 readable bytes at `src_base.add(i * stride)`, and each
+    /// `dst[c]` has `count` writable `u64` slots non-overlapping with `src_base`.
+    #[inline(always)]
+    unsafe fn gather_4x8_stride(
+        self,
+        src_base: *const u8,
+        stride: usize,
+        dst: [*mut u64; 4],
+        count: usize,
+    ) {
+        let mut p = src_base;
+        for i in 0..count {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = p as *const u64;
+                dst[0].add(i).write(row.read_unaligned());
+                dst[1].add(i).write(row.add(1).read_unaligned());
+                dst[2].add(i).write(row.add(2).read_unaligned());
+                dst[3].add(i).write(row.add(3).read_unaligned());
+                p = p.add(stride);
+            }
+        }
+    }
+
+    /// Scatters `count` rows from four dense `u64` column buffers `src[0..4]` into 4 adjacent
+    /// 8-byte fields (`32` bytes per row at `stride` bytes apart starting at `dst_base`) using a
+    /// SIMD 4x4 8-byte matrix transpose where supported.
+    ///
+    /// # Safety
+    /// Each `src[c]` has `count` readable `u64` elements, and every row `i in 0..count` has 32
+    /// writable bytes at `dst_base.add(i * stride)` non-overlapping with `src`.
+    #[inline(always)]
+    unsafe fn scatter_4x8_stride(
+        self,
+        src: [*const u64; 4],
+        dst_base: *mut u8,
+        stride: usize,
+        count: usize,
+    ) {
+        let mut p = dst_base;
+        for i in 0..count {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = p as *mut u64;
+                row.write_unaligned(src[0].add(i).read());
+                row.add(1).write_unaligned(src[1].add(i).read());
+                row.add(2).write_unaligned(src[2].add(i).read());
+                row.add(3).write_unaligned(src[3].add(i).read());
+                p = p.add(stride);
+            }
+        }
+    }
+
+    /// Gathers 4 adjacent 8-byte fields (`32` bytes at `row + offset` for each `row` in `rows`)
+    /// into four dense `u64` column buffers `dst[0..4]` using a SIMD 4x4 8-byte matrix transpose
+    /// where supported. Works for both contiguous and scattered row addresses without a stride
+    /// scan.
+    ///
+    /// # Safety
+    /// Every address in `rows` has 32 readable bytes at `offset`, and each `dst[c]` has
+    /// `rows.len()` writable `u64` slots non-overlapping with `rows`.
+    #[inline(always)]
+    unsafe fn gather_4x8_rows(self, rows: &[u64], offset: usize, dst: [*mut u64; 4]) {
+        for (i, &r) in rows.iter().enumerate() {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = (r as usize + offset) as *const u64;
+                dst[0].add(i).write(row.read_unaligned());
+                dst[1].add(i).write(row.add(1).read_unaligned());
+                dst[2].add(i).write(row.add(2).read_unaligned());
+                dst[3].add(i).write(row.add(3).read_unaligned());
+            }
+        }
+    }
+
+    /// Scatters four dense `u64` column buffers `src[0..4]` into 4 adjacent 8-byte fields (`32`
+    /// bytes at `row + offset` for each `row` in `rows`) using a SIMD 4x4 8-byte matrix transpose
+    /// where supported. Works for both contiguous and scattered row addresses without a stride
+    /// scan.
+    ///
+    /// # Safety
+    /// Each `src[c]` has `rows.len()` readable `u64` elements, and every address in `rows` has 32
+    /// writable bytes at `offset` non-overlapping with `src` and `rows`.
+    #[inline(always)]
+    unsafe fn scatter_4x8_rows(self, src: [*const u64; 4], rows: &[u64], offset: usize) {
+        for (i, &r) in rows.iter().enumerate() {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                let row = (r as usize + offset) as *mut u64;
+                row.write_unaligned(src[0].add(i).read());
+                row.add(1).write_unaligned(src[1].add(i).read());
+                row.add(2).write_unaligned(src[2].add(i).read());
+                row.add(3).write_unaligned(src[3].add(i).read());
+            }
+        }
     }
 
     /// Writes `first` plus the number of each set bit of `rows` to `out`, in ascending order,
@@ -702,6 +898,16 @@ impl Tier {
             #[cfg(test)]
             Isa::Scalar => Some(Wide::Scalar),
             _ => None,
+        }
+    }
+
+    /// Whether this tier benefits from wide (256/512-bit) 4x8-byte transposed gather.
+    #[inline(always)]
+    pub fn has_wide_gather_4x8(self) -> bool {
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 | Isa::Avx512 => true,
+            _ => false,
         }
     }
 }

@@ -339,7 +339,15 @@ fn null_values(spec: &JoinSpec, allocator: &QdbAllocator) -> KernelResult<Block>
 /// a walk from it.
 fn null_row(spec: &JoinSpec, null_values: u64, allocator: &QdbAllocator) -> KernelResult<Block> {
     let stride = spec.layout.stride();
-    let null_row = Block::zeroed(2 * stride, allocator)?;
+    let bytes = 2 * stride;
+    let null_row = Block::zeroed(bytes, allocator)?;
+    let start = null_row.ptr() as u64;
+    let end = start.wrapping_add(bytes as u64);
+    if start >> 48 != 0 || end >> 48 != 0 {
+        return Err(crate::kernel::error::KernelError::invalid(
+            "an address of more than 48 bits",
+        ));
+    }
     // SAFETY: the block has room for two rows, which nothing else reads or writes yet.
     unsafe {
         spec.layout

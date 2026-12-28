@@ -338,17 +338,17 @@ impl StreamGrouping {
                 }
                 (Some(left), Some(right)) => {
                     let Piece { bucket, groups, memory: left_memory } = left;
-                    let right_run = right.groups();
-                    // SAFETY: the pieces are complete, this is the only use of their states, and
-                    // what they point at stays with the result.
-                    let merged = unsafe { exchange.merge_groups(&spec.groups, groups, &right_run) };
                     let Piece {
                         bucket: right_bucket,
                         groups: right_groups,
                         memory: right_memory,
                     } = right;
-                    exchange.recycle_held(right_groups);
                     drop(right_bucket);
+                    // SAFETY: the pieces are complete, this is the only use of their states, and
+                    // what they point at (`left_memory` and `right_memory`) stays live across the
+                    // merge and with the result.
+                    let merged =
+                        unsafe { exchange.merge_groups(&spec.groups, groups, right_groups) };
                     match merged {
                         Ok(groups) => {
                             let memory =
@@ -530,6 +530,13 @@ impl Exchange {
         }
         self.first = 0;
         self.former.clear();
+        if self.former.allocator().query_limit().is_some() {
+            let mut drop_all = Excess::new(usize::MAX);
+            self.merging = None;
+            self.table = None;
+            renew_spares(&mut self.spare_keys, &mut drop_all);
+            renew_spares(&mut self.spare_states, &mut drop_all);
+        }
     }
 
     /// The bytes of the heaps.
@@ -617,7 +624,7 @@ impl Exchange {
         Ok(memory)
     }
 
-    /// Adds the groups `right` to `left`.
+    /// Adds the groups `right` to `left`, consuming `right` so its buffers release promptly.
     ///
     /// # Safety
     /// What they point at lasts as long as the result, and no one uses the states of `right`
@@ -626,17 +633,27 @@ impl Exchange {
         &mut self,
         spec: &GroupSpec,
         mut left: Held,
-        right: &GroupRun,
+        right: Held,
     ) -> KernelResult<Held> {
         if spec.keys.is_none() {
-            let (into, from) = (left.states_mut(), right.states);
+            let (into, from) = (left.states_mut(), right.run().states);
             // SAFETY: both have the only group of a bucket; the rest is up to the caller.
             unsafe { merge_states(spec, &[into], &[from], &mut self.heaps) }?;
+            self.recycle_held(right);
             return Ok(left);
         }
-        let allocator = self.former.allocator();
-        if self.merging.is_none() {
-            let work = Merging::new(spec, allocator);
+        let allocator = self.former.allocator().clone();
+        let is_limited = allocator.query_limit().is_some();
+        if is_limited {
+            let mut drop_all = Excess::new(usize::MAX);
+            self.merging = None;
+            self.table = None;
+            renew_spares(&mut self.spare_keys, &mut drop_all);
+            renew_spares(&mut self.spare_states, &mut drop_all);
+        }
+        let mut local_work = is_limited.then(|| Merging::new(spec, &allocator));
+        if !is_limited && self.merging.is_none() {
+            let work = Merging::new(spec, &allocator);
             self.merging = Some(Box::try_new_in(work, allocator.clone())?);
         }
         let mut table = match left {
@@ -645,39 +662,51 @@ impl Exchange {
                 let mut table = match self.table.take() {
                     Some(table) => table,
                     None => Box::try_new_in(
-                        Groups::new(spec, self.tier, allocator)?,
+                        Groups::new(spec, self.tier, &allocator)?,
                         allocator.clone(),
                     )?,
                 };
-                let work = self
-                    .merging
-                    .as_deref_mut()
-                    .ok_or_else(|| KernelError::invalid("missing merge workspace"))?;
+                let work = match (&mut local_work, self.merging.as_deref_mut()) {
+                    (Some(work), _) | (None, Some(work)) => work,
+                    (None, None) => {
+                        return Err(KernelError::invalid("missing merge workspace"));
+                    }
+                };
                 // SAFETY: forwarded to the caller, here and below.
                 unsafe { table.merge(spec, &rows.run(), false, work, &mut self.heaps) }?;
                 let StoredGroups { keys, states } = *rows;
-                let allocator = self.former.allocator();
-                recycle_spare(&mut self.spare_keys, keys, allocator);
-                recycle_spare(&mut self.spare_states, states, allocator);
+                recycle_spare(&mut self.spare_keys, keys, &allocator);
+                recycle_spare(&mut self.spare_states, states, &allocator);
                 table
             }
             Held::Single { .. } | Held::Failed => {
+                self.recycle_held(right);
                 return Err(KernelError::invalid(
                     "cannot merge a failed or keyless stream group piece with keys",
                 ));
             }
         };
-        let work = self
-            .merging
-            .as_deref_mut()
-            .ok_or_else(|| KernelError::invalid("missing merge workspace"))?;
-        unsafe { table.merge(spec, right, false, work, &mut self.heaps) }?;
+        let work = match (&mut local_work, self.merging.as_deref_mut()) {
+            (Some(work), _) | (None, Some(work)) => work,
+            (None, None) => {
+                return Err(KernelError::invalid("missing merge workspace"));
+            }
+        };
+        let right_run = right.run();
+        unsafe { table.merge(spec, &right_run, false, work, &mut self.heaps) }?;
+        drop(local_work);
+        self.recycle_held(right);
         if table.len() < TABLE_GROUPS {
             let keys = self.take_keys(spec.key_size())?;
             let states = self.take_states(spec.state_size)?;
-            let rows = table.take_with(keys, states)?;
-            self.table = Some(table);
-            let allocator = self.former.allocator().clone();
+            let mut rows = table.take_with(keys, states)?;
+            if is_limited {
+                drop(table);
+                let _ = rows.keys.trim();
+                let _ = rows.states.trim();
+            } else {
+                self.table = Some(table);
+            }
             Ok(Held::Rows(Box::try_new_in(rows, allocator)?))
         } else {
             Ok(Held::Table(table))
@@ -704,6 +733,13 @@ fn take_spare(
     stride: usize,
     allocator: &QdbAllocator,
 ) -> KernelResult<RowArray> {
+    if allocator.query_limit().is_some() {
+        let mut drop_all = Excess::new(usize::MAX);
+        renew_spares(spares, &mut drop_all);
+        let mut array = RowArray::new(stride, allocator)?;
+        array.grow_little();
+        return Ok(array);
+    }
     while let Some(mut array) = pop(spares) {
         if array.stride() == stride && array.shares_accounts(allocator) {
             array.clear();
@@ -714,8 +750,59 @@ fn take_spare(
 }
 
 fn recycle_spare(spares: &mut AcVec<RowArray>, mut array: RowArray, allocator: &QdbAllocator) {
-    if spares.len() < MAX_SPARE_ARRAYS && array.capacity() > 0 && array.shares_accounts(allocator) {
+    if allocator.query_limit().is_none()
+        && spares.len() < MAX_SPARE_ARRAYS
+        && array.capacity() > 0
+        && array.shares_accounts(allocator)
+    {
         array.clear();
-        let _ = spares.push(array);
+        if spares.push(array).is_err() {
+            let _ = crate::allocator::take_last_alloc_error();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{recycle_spare, take_spare, MAX_SPARE_ARRAYS};
+    use crate::allocator::{AcVec, TestAllocatorState};
+    use crate::kernel::row_store::RowArray;
+
+    #[test]
+    fn spares_recycle_when_unlimited_and_drop_under_query_limit() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut spares = AcVec::new_in(alloc.clone());
+
+        // Unlimited query: retains up to MAX_SPARE_ARRAYS buffers and reuses their capacity.
+        for _ in 0..MAX_SPARE_ARRAYS + 2 {
+            let mut arr = RowArray::new(16, &alloc).unwrap();
+            arr.extend(64).unwrap();
+            recycle_spare(&mut spares, arr, &alloc);
+        }
+        assert_eq!(spares.len(), MAX_SPARE_ARRAYS);
+        let reused = take_spare(&mut spares, 16, &alloc).unwrap();
+        assert!(reused.capacity() >= 64);
+        assert_eq!(reused.len(), 0);
+        assert_eq!(spares.len(), MAX_SPARE_ARRAYS - 1);
+        drop(reused);
+
+        // Tight query memory limit: take_spare clears cached spares and recycle_spare drops buffers.
+        tas.set_tracker_limit(1 << 20);
+        let fresh = take_spare(&mut spares, 16, &alloc).unwrap();
+        assert_eq!(fresh.capacity(), 0);
+        assert!(spares.is_empty());
+        drop(fresh);
+
+        let used_before = tas.tracker_used();
+        let mut arr = RowArray::new(16, &alloc).unwrap();
+        arr.extend(256).unwrap();
+        assert!(tas.tracker_used() > used_before);
+        recycle_spare(&mut spares, arr, &alloc);
+        assert!(spares.is_empty());
+        assert_eq!(tas.tracker_used(), used_before);
+
+        drop(spares);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

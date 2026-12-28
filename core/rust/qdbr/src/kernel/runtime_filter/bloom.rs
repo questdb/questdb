@@ -43,9 +43,9 @@
 
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::lists::{Excess, Renew};
-use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::prefetch::{l2_cache_bytes, prefetch_read};
 use crate::kernel::row_store::Block;
-use crate::kernel::simd::{dispatch, first_rows, Tier};
+use crate::kernel::simd::{dispatch, first_rows, Simd, Tier};
 use crate::kernel::sort::run::Loop;
 use std::mem::size_of;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
@@ -69,8 +69,16 @@ const MIN_BLOOM_WORDS: usize = 4;
 /// Distinct-key ceiling above which Bloom construction is skipped in favour of Min/Max or Bypass.
 pub const MAX_BLOOM_KEYS: usize = 8_000_000;
 
-/// Threshold above which probing and bulk insertion issue software prefetches (`256 KiB`, L2 size).
+/// Upper bound / default threshold above which probing and bulk insertion issue software
+/// prefetches (`256 KiB`). See [`prefetch_threshold_bytes`] for the runtime L2-derived cutoff.
 pub const PREFETCH_THRESHOLD_BYTES: usize = 256 * 1024;
+
+/// Runtime prefetch cutoff for Bloom filters, derived from the detected per-core L2 cache size
+/// (`l2 / 4`, clamped to `[64 KiB, PREFETCH_THRESHOLD_BYTES]`).
+#[inline]
+pub fn prefetch_threshold_bytes() -> usize {
+    (l2_cache_bytes() / 4).clamp(64 * 1024, PREFETCH_THRESHOLD_BYTES)
+}
 
 /// How many keys ahead of a probe or an insertion its word is prefetched.
 const PREFETCH_DISTANCE: usize = 16;
@@ -83,10 +91,10 @@ pub const SMALL_BITSET_DISTANCE: u64 = 65_536;
 /// needs no hash there and lets no other key pass: that pays for a bitset in the next larger cache.
 const EXACT_BITSET_FACTOR: usize = 8;
 
-/// The bytes beyond which a bitset takes no more than the Bloom filter. Up to here a probe costs less
-/// than one of a Bloom filter even for keys in no order (4.6 cycles instead of 4.9 on an Apple M4,
-/// 1.6 instead of 4.8 for keys in the order of a table), and of 16 MiB it costs more (9.6 and 5.4).
-const LARGE_BITSET_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum exact bitset size before deferring to a Bloom filter, derived at runtime from the
+/// detected per-core L2 cache size (`2 * l2`, clamped to `[512 KiB, 8 MiB]`).
+const MIN_LARGE_BITSET_BYTES: usize = 512 * 1024;
+const MAX_LARGE_BITSET_BYTES: usize = 8 * 1024 * 1024;
 
 /// The number of patterns, a power of two.
 const PATTERNS: usize = 4_096;
@@ -298,7 +306,7 @@ impl WordBloom {
 
     #[inline(always)]
     pub fn needs_prefetch(&self) -> bool {
-        self.bytes() > PREFETCH_THRESHOLD_BYTES
+        self.bytes() > prefetch_threshold_bytes()
     }
 
     #[inline(always)]
@@ -469,15 +477,24 @@ impl ExactBitset {
         }
     }
 
+    /// Runtime cap (in bytes) beyond which [`Self::is_dense`] caps an exact bitset unless the
+    /// equivalent Bloom filter is at least as large itself.
+    #[inline]
+    pub fn large_bitset_bytes() -> usize {
+        l2_cache_bytes()
+            .saturating_mul(2)
+            .clamp(MIN_LARGE_BITSET_BYTES, MAX_LARGE_BITSET_BYTES)
+    }
+
     /// Whether `rows` build rows whose keys span the inclusive distance `span` get a bitset: it
     /// takes at most [`EXACT_BITSET_FACTOR`] times the bytes of their Bloom filter, or of the
-    /// largest one when they are too many for any, but no more than [`LARGE_BITSET_BYTES`] unless
-    /// the Bloom filter is as large itself.
+    /// largest one when they are too many for any, but no more than [`Self::large_bitset_bytes`]
+    /// unless the Bloom filter is as large itself.
     pub fn is_dense(span: u64, rows: usize) -> bool {
         let bloom = WordBloom::words_for_keys(rows);
         let bloom = bloom.map_or(MAX_BLOOM_BYTES, |words| words * size_of::<u64>());
         let bytes = (bloom * EXACT_BITSET_FACTOR)
-            .min(LARGE_BITSET_BYTES)
+            .min(Self::large_bitset_bytes())
             .max(bloom);
         span <= SMALL_BITSET_DISTANCE || span < bytes as u64 * 8
     }
@@ -603,8 +620,100 @@ impl ExactBitset {
         (min, max)
     }
 
+    /// Prepares a register-resident copy of this bitset if it fits in `S`'s vector registers
+    /// (`<= S::REG_BITSET_MAX_BITS` bit positions). Call once per batch outside the 64-row loop.
+    #[inline(always)]
+    pub fn reg_bitset<S: Simd>(&self) -> Option<RegBitset> {
+        let max_words = S::REG_BITSET_MAX_BITS / 64;
+        if max_words == 0 || self.active_words == 0 || self.active_words > max_words {
+            return None;
+        }
+        let mut table = [0u64; 16];
+        let n = self.active_words;
+        table[..n].copy_from_slice(&self.words[..n]);
+        Some(RegBitset { table, word_count: n })
+    }
+
+    /// Probes up to 64 signed `i64` values with 2-op unsigned shifted `u64x8` SIMD range check
+    /// and register-resident SIMD lookup when `reg` is `Some`, else fused single-load lookup.
+    #[inline(always)]
+    pub fn probe_i64_word_simd<S: Simd>(
+        &self,
+        simd: S,
+        reg: Option<&RegBitset>,
+        values: &[i64],
+        null_sentinel: Option<i64>,
+        pass_null: bool,
+    ) -> u64 {
+        self.probe_signed_word_i64_simd(simd, reg, values, null_sentinel, pass_null)
+    }
+
+    /// Probes up to 64 signed `i32` values directly with `u32x16` SIMD and optional register lookup.
+    #[inline(always)]
+    pub fn probe_i32_word_simd<S: Simd>(
+        &self,
+        simd: S,
+        reg: Option<&RegBitset>,
+        values: &[i32],
+        null_sentinel: Option<i32>,
+        pass_null: bool,
+    ) -> u64 {
+        self.probe_signed_word_i32_simd(simd, reg, values, null_sentinel, pass_null)
+    }
+
+    /// Probes up to 64 signed `i16` values directly with `u16x32` SIMD and optional register lookup.
+    #[inline(always)]
+    pub fn probe_i16_word_simd<S: Simd>(
+        &self,
+        simd: S,
+        reg: Option<&RegBitset>,
+        values: &[i16],
+        null_sentinel: Option<i16>,
+        pass_null: bool,
+    ) -> u64 {
+        self.probe_signed_word_i16_simd(simd, reg, values, null_sentinel, pass_null)
+    }
+
+    /// Probes up to 64 signed `i8` values directly with `u8x64` SIMD and optional register lookup.
+    #[inline(always)]
+    pub fn probe_i8_word_simd<S: Simd>(
+        &self,
+        simd: S,
+        reg: Option<&RegBitset>,
+        values: &[i8],
+        null_sentinel: Option<i8>,
+        pass_null: bool,
+    ) -> u64 {
+        self.probe_signed_word_i8_simd(simd, reg, values, null_sentinel, pass_null)
+    }
+
+    /// Probes up to 64 unsigned `u32` values (`IPV4` where `0` is NULL) with `u32x16` SIMD.
+    #[inline(always)]
+    pub fn probe_u32_word_simd<S: Simd>(
+        &self,
+        simd: S,
+        reg: Option<&RegBitset>,
+        values: &[u32],
+        pass_null: bool,
+    ) -> u64 {
+        self.probe_unsigned_word_u32_simd(simd, reg, values, pass_null)
+    }
+
+    /// Probes up to 64 unsigned `u16` values (`CHAR` where `0` is NULL) with `u16x32` SIMD.
+    #[inline(always)]
+    pub fn probe_u16_word_simd<S: Simd>(
+        &self,
+        simd: S,
+        reg: Option<&RegBitset>,
+        values: &[u16],
+        pass_null: bool,
+    ) -> u64 {
+        self.probe_unsigned_word_u16_simd(simd, reg, values, pass_null)
+    }
+
     /// Probes up to 64 signed `i64` values with 2-op unsigned shifted `u64x8` SIMD range check
     /// and fused single-load bitset lookup, returning a 64-bit hit bitmask.
+    #[cfg(test)]
     #[inline(always)]
     pub fn probe_i64_word(
         &self,
@@ -612,10 +721,11 @@ impl ExactBitset {
         null_sentinel: Option<i64>,
         pass_null: bool,
     ) -> u64 {
-        self.probe_signed_word_i64(values, null_sentinel, pass_null)
+        self.probe_signed_word_i64_memory(values, null_sentinel, pass_null)
     }
 
     /// Probes up to 64 signed `i32` values directly with 2-op unsigned shifted `u32x16` SIMD.
+    #[cfg(test)]
     #[inline(always)]
     pub fn probe_i32_word(
         &self,
@@ -623,10 +733,11 @@ impl ExactBitset {
         null_sentinel: Option<i32>,
         pass_null: bool,
     ) -> u64 {
-        self.probe_signed_word_i32(values, null_sentinel, pass_null)
+        self.probe_signed_word_i32_memory(values, null_sentinel, pass_null)
     }
 
     /// Probes up to 64 signed `i16` values directly with 2-op unsigned shifted `u16x32` SIMD.
+    #[cfg(test)]
     #[inline(always)]
     pub fn probe_i16_word(
         &self,
@@ -634,27 +745,86 @@ impl ExactBitset {
         null_sentinel: Option<i16>,
         pass_null: bool,
     ) -> u64 {
-        self.probe_signed_word_i16(values, null_sentinel, pass_null)
+        self.probe_signed_word_i16_memory(values, null_sentinel, pass_null)
     }
 
     /// Probes up to 64 signed `i8` values directly with 2-op unsigned shifted `u8x64` SIMD.
+    #[cfg(test)]
     #[inline(always)]
     pub fn probe_i8_word(&self, values: &[i8], null_sentinel: Option<i8>, pass_null: bool) -> u64 {
-        self.probe_signed_word_i8(values, null_sentinel, pass_null)
+        self.probe_signed_word_i8_memory(values, null_sentinel, pass_null)
     }
 
     /// Probes up to 64 unsigned `u32` values (`IPV4` where `0` is NULL) with 2-op unsigned
     /// shifted `u32x16` SIMD and fused single-load bitset lookup.
+    #[cfg(test)]
     #[inline(always)]
     pub fn probe_u32_word(&self, values: &[u32], pass_null: bool) -> u64 {
-        self.probe_unsigned_word_u32(values, pass_null)
+        self.probe_unsigned_word_u32_memory(values, pass_null)
     }
 
     /// Probes up to 64 unsigned `u16` values (`CHAR` where `0` is NULL) with 2-op unsigned
     /// shifted `u16x32` SIMD and fused single-load bitset lookup.
+    #[cfg(test)]
     #[inline(always)]
     pub fn probe_u16_word(&self, values: &[u16], pass_null: bool) -> u64 {
-        self.probe_unsigned_word_u16(values, pass_null)
+        self.probe_unsigned_word_u16_memory(values, pass_null)
+    }
+}
+
+/// Zero-padded copy of a small [`ExactBitset`] sized to live in SIMD registers across a batch.
+#[derive(Copy, Clone)]
+pub struct RegBitset {
+    table: [u64; 16],
+    word_count: usize,
+}
+
+trait RegBitsetVec: Copy {
+    const FITS_ANY_DELTA: bool;
+    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64;
+}
+
+impl RegBitsetVec for u64x8 {
+    const FITS_ANY_DELTA: bool = true;
+
+    #[inline(always)]
+    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
+        // SAFETY: `impl_probe_signed_word!` always passes a slice of length `64 / 8 == 8`.
+        let arr = unsafe { &*(d.as_ptr() as *const [u64x8; 8]) };
+        simd.reg_bitset_u64_64(&reg.table, reg.word_count, arr, valid_mask)
+    }
+}
+
+impl RegBitsetVec for u32x16 {
+    const FITS_ANY_DELTA: bool = true;
+
+    #[inline(always)]
+    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
+        // SAFETY: callers always pass a slice of length `64 / 16 == 4`.
+        let arr = unsafe { &*(d.as_ptr() as *const [u32x16; 4]) };
+        simd.reg_bitset_u32_64(&reg.table, reg.word_count, arr, valid_mask)
+    }
+}
+
+impl RegBitsetVec for u16x32 {
+    const FITS_ANY_DELTA: bool = true;
+
+    #[inline(always)]
+    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
+        // SAFETY: callers always pass a slice of length `64 / 32 == 2`.
+        let arr = unsafe { &*(d.as_ptr() as *const [u16x32; 2]) };
+        simd.reg_bitset_u16_64(&reg.table, reg.word_count, arr, valid_mask)
+    }
+}
+
+impl RegBitsetVec for u8x64 {
+    const FITS_ANY_DELTA: bool = false;
+
+    #[inline(always)]
+    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
+        // SAFETY: callers always pass a slice of length `64 / 64 == 1`.
+        let v = unsafe { *d.get_unchecked(0) };
+        simd.reg_bitset_u8_64(&reg.table, reg.word_count, v, valid_mask)
     }
 }
 
@@ -735,10 +905,123 @@ unsafe fn lookup_chunk<T: BitsetOffset, const N: usize>(
 }
 
 macro_rules! impl_probe_signed_word {
-    ($fn_name:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal) => {
+    ($fn_simd:ident, $fn_mem:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal) => {
         impl ExactBitset {
             #[inline(always)]
-            fn $fn_name(
+            fn $fn_simd<S: Simd>(
+                &self,
+                simd: S,
+                reg: Option<&RegBitset>,
+                values: &[$signed],
+                null_sentinel: Option<$signed>,
+                pass_null: bool,
+            ) -> u64 {
+                if self.active_words == 0 {
+                    return 0;
+                }
+                let len = values.len().min(64);
+                let slice = &values[..len];
+                // SAFETY: `$signed` and `$unsigned` have identical size, alignment, and valid bits.
+                let u_slice =
+                    unsafe { slice::from_raw_parts(slice.as_ptr() as *const $unsigned, len) };
+                let (min64, max64) = self.signed_bounds();
+                let type_lo = if null_sentinel == Some(<$signed>::MIN) {
+                    <$signed>::MIN as i64 + 1
+                } else {
+                    <$signed>::MIN as i64
+                };
+                let lo = min64.max(type_lo);
+                let hi = max64.min(<$signed>::MAX as i64);
+                if lo > hi {
+                    if !pass_null {
+                        return 0;
+                    }
+                    let Some(s) = null_sentinel else {
+                        return 0;
+                    };
+                    let su = s as $unsigned;
+                    let mut null_mask = 0u64;
+                    if len == 64 {
+                        let vnull = <$vec>::splat(su);
+                        for (i, ch) in u_slice.as_chunks::<$lanes>().0.iter().enumerate() {
+                            null_mask |=
+                                <$vec>::from_array(*ch).simd_eq(vnull).to_bitmask() << (i * $lanes);
+                        }
+                    } else {
+                        for (i, &vu) in u_slice.iter().enumerate() {
+                            null_mask |= ((vu == su) as u64) << i;
+                        }
+                    }
+                    return null_mask;
+                }
+                let u_min = (lo as $signed) as $unsigned;
+                let u_span = ((hi as $signed) as $unsigned).wrapping_sub(u_min);
+                let delta = (lo as u64).wrapping_sub(self.min) as usize;
+                let interior_null = match null_sentinel {
+                    Some(s) if (s as i64) >= lo && (s as i64) <= hi => Some(s as $unsigned),
+                    _ => None,
+                };
+                if len == 64 {
+                    if let Some(reg) = reg {
+                        if <$vec>::FITS_ANY_DELTA || delta == 0 || self.span < 256 {
+                            let vmin = <$vec>::splat(u_min);
+                            let vspan = <$vec>::splat(u_span);
+                            let vdelta = <$vec>::splat(delta as $unsigned);
+                            let (chunks, _) = u_slice.as_chunks::<$lanes>();
+                            let mut d_buf = [<$vec>::splat(0); 64 / $lanes];
+                            let mut ok_mask = 0u64;
+                            let mut null_mask = 0u64;
+                            if let Some(su) = interior_null {
+                                let vnull = <$vec>::splat(su);
+                                for (i, ch) in chunks.iter().enumerate() {
+                                    let vu = <$vec>::from_array(*ch);
+                                    let is_null = vu.simd_eq(vnull);
+                                    let d = vu - vmin;
+                                    let ok = d.simd_le(vspan) & !is_null;
+                                    d_buf[i] = if delta == 0 { d } else { d + vdelta };
+                                    ok_mask |= ok.to_bitmask() << (i * $lanes);
+                                    if pass_null {
+                                        null_mask |= is_null.to_bitmask() << (i * $lanes);
+                                    }
+                                }
+                            } else if pass_null {
+                                if let Some(s) = null_sentinel {
+                                    let vnull = <$vec>::splat(s as $unsigned);
+                                    for (i, ch) in chunks.iter().enumerate() {
+                                        let vu = <$vec>::from_array(*ch);
+                                        let d = vu - vmin;
+                                        let ok = d.simd_le(vspan);
+                                        d_buf[i] = if delta == 0 { d } else { d + vdelta };
+                                        ok_mask |= ok.to_bitmask() << (i * $lanes);
+                                        null_mask |= vu.simd_eq(vnull).to_bitmask() << (i * $lanes);
+                                    }
+                                } else {
+                                    for (i, ch) in chunks.iter().enumerate() {
+                                        let vu = <$vec>::from_array(*ch);
+                                        let d = vu - vmin;
+                                        let ok = d.simd_le(vspan);
+                                        d_buf[i] = if delta == 0 { d } else { d + vdelta };
+                                        ok_mask |= ok.to_bitmask() << (i * $lanes);
+                                    }
+                                }
+                            } else {
+                                for (i, ch) in chunks.iter().enumerate() {
+                                    let vu = <$vec>::from_array(*ch);
+                                    let d = vu - vmin;
+                                    let ok = d.simd_le(vspan);
+                                    d_buf[i] = if delta == 0 { d } else { d + vdelta };
+                                    ok_mask |= ok.to_bitmask() << (i * $lanes);
+                                }
+                            }
+                            return <$vec>::probe_reg(simd, reg, &d_buf, ok_mask) | null_mask;
+                        }
+                    }
+                }
+                self.$fn_mem(values, null_sentinel, pass_null)
+            }
+
+            #[inline(always)]
+            fn $fn_mem(
                 &self,
                 values: &[$signed],
                 null_sentinel: Option<$signed>,
@@ -884,10 +1167,83 @@ macro_rules! impl_probe_signed_word {
 }
 
 macro_rules! impl_probe_unsigned_word {
-    ($fn_name:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
+    ($fn_simd:ident, $fn_mem:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
         impl ExactBitset {
             #[inline(always)]
-            fn $fn_name(&self, values: &[$unsigned], pass_null: bool) -> u64 {
+            fn $fn_simd<S: Simd>(
+                &self,
+                simd: S,
+                reg: Option<&RegBitset>,
+                values: &[$unsigned],
+                pass_null: bool,
+            ) -> u64 {
+                if self.active_words == 0 {
+                    return 0;
+                }
+                let len = values.len().min(64);
+                let slice = &values[..len];
+                let lo64 = self.min.max(1);
+                let hi64 = self
+                    .min
+                    .saturating_add(self.span)
+                    .min(<$unsigned>::MAX as u64);
+                if lo64 > hi64 {
+                    if !pass_null {
+                        return 0;
+                    }
+                    let mut null_mask = 0u64;
+                    if len == 64 {
+                        let vzero = <$vec>::splat(0);
+                        for (i, ch) in slice.as_chunks::<$lanes>().0.iter().enumerate() {
+                            null_mask |=
+                                <$vec>::from_array(*ch).simd_eq(vzero).to_bitmask() << (i * $lanes);
+                        }
+                    } else {
+                        for (i, &v) in slice.iter().enumerate() {
+                            null_mask |= ((v == 0) as u64) << i;
+                        }
+                    }
+                    return null_mask;
+                }
+                if len == 64 {
+                    if let Some(reg) = reg {
+                        let u_min = lo64 as $unsigned;
+                        let u_span = (hi64 - lo64) as $unsigned;
+                        let delta = (lo64 - self.min) as usize;
+                        let vmin = <$vec>::splat(u_min);
+                        let vspan = <$vec>::splat(u_span);
+                        let vdelta = <$vec>::splat(delta as $unsigned);
+                        let vzero = <$vec>::splat(0);
+                        let (chunks, _) = slice.as_chunks::<$lanes>();
+                        let mut d_buf = [vzero; 64 / $lanes];
+                        let mut ok_mask = 0u64;
+                        let mut null_mask = 0u64;
+                        if pass_null {
+                            for (i, ch) in chunks.iter().enumerate() {
+                                let vu = <$vec>::from_array(*ch);
+                                let d = vu - vmin;
+                                let ok = d.simd_le(vspan);
+                                d_buf[i] = if delta == 0 { d } else { d + vdelta };
+                                ok_mask |= ok.to_bitmask() << (i * $lanes);
+                                null_mask |= vu.simd_eq(vzero).to_bitmask() << (i * $lanes);
+                            }
+                        } else {
+                            for (i, ch) in chunks.iter().enumerate() {
+                                let vu = <$vec>::from_array(*ch);
+                                let d = vu - vmin;
+                                let ok = d.simd_le(vspan);
+                                d_buf[i] = if delta == 0 { d } else { d + vdelta };
+                                ok_mask |= ok.to_bitmask() << (i * $lanes);
+                            }
+                        }
+                        return <$vec>::probe_reg(simd, reg, &d_buf, ok_mask) | null_mask;
+                    }
+                }
+                self.$fn_mem(values, pass_null)
+            }
+
+            #[inline(always)]
+            fn $fn_mem(&self, values: &[$unsigned], pass_null: bool) -> u64 {
                 if self.active_words == 0 {
                     return 0;
                 }
@@ -978,9 +1334,49 @@ macro_rules! impl_probe_unsigned_word {
     };
 }
 
-impl_probe_signed_word!(probe_signed_word_i64, i64, u64, u64x8, 8);
-impl_probe_signed_word!(probe_signed_word_i32, i32, u32, u32x16, 16);
-impl_probe_signed_word!(probe_signed_word_i16, i16, u16, u16x32, 32);
-impl_probe_signed_word!(probe_signed_word_i8, i8, u8, u8x64, 64);
-impl_probe_unsigned_word!(probe_unsigned_word_u32, u32, u32x16, 16);
-impl_probe_unsigned_word!(probe_unsigned_word_u16, u16, u16x32, 32);
+impl_probe_signed_word!(
+    probe_signed_word_i64_simd,
+    probe_signed_word_i64_memory,
+    i64,
+    u64,
+    u64x8,
+    8
+);
+impl_probe_signed_word!(
+    probe_signed_word_i32_simd,
+    probe_signed_word_i32_memory,
+    i32,
+    u32,
+    u32x16,
+    16
+);
+impl_probe_signed_word!(
+    probe_signed_word_i16_simd,
+    probe_signed_word_i16_memory,
+    i16,
+    u16,
+    u16x32,
+    32
+);
+impl_probe_signed_word!(
+    probe_signed_word_i8_simd,
+    probe_signed_word_i8_memory,
+    i8,
+    u8,
+    u8x64,
+    64
+);
+impl_probe_unsigned_word!(
+    probe_unsigned_word_u32_simd,
+    probe_unsigned_word_u32_memory,
+    u32,
+    u32x16,
+    16
+);
+impl_probe_unsigned_word!(
+    probe_unsigned_word_u16_simd,
+    probe_unsigned_word_u16_memory,
+    u16,
+    u16x32,
+    32
+);
