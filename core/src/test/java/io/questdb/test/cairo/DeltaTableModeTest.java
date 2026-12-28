@@ -32,6 +32,8 @@ import io.questdb.cairo.ColumnVersionWriter;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolverImpl;
+import io.questdb.cairo.TableModeState;
+import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableNameRegistryRO;
 import io.questdb.cairo.TableNameRegistryStore;
 import io.questdb.cairo.TableReader;
@@ -52,6 +54,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.str.LPSZ;
@@ -66,10 +69,14 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 public class DeltaTableModeTest extends AbstractCairoTest {
@@ -98,7 +105,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
 
             @Override
             protected TableWriterAPI createDeltaTableWriter(TableToken token, String reason) {
-                Assert.assertTrue("provider must receive the current Delta token", token.isDelta());
+                Assert.assertTrue("provider must receive the current Delta token", isDeltaTable(token));
                 providerCalls++;
                 return super.createDeltaTableWriter(token, reason);
             }
@@ -163,7 +170,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 TestUtils.assertContains(error.getFlyweightMessage(), "force WAL bypass is not supported for Delta tables");
             }
             Assert.assertEquals(0, engine.getTableSequencerAPI().lastTxn(token));
-            Assert.assertTrue(engine.getUpdatedTableToken(token).isDelta());
+            Assert.assertTrue(engine.isDeltaTable(engine.getUpdatedTableToken(token)));
         });
     }
 
@@ -171,7 +178,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     public void testGetSequencedWriterRefusesReadOnlyOnDeltaTable() throws Exception {
         assertMemoryLeak(() -> {
             TableToken deltaToken = createDelta();
-            Assert.assertTrue(deltaToken.isDelta());
+            Assert.assertTrue(engine.isDeltaTable(deltaToken));
             isReadOnly = true;
             try {
                 CairoException error = Assert.assertThrows(
@@ -203,7 +210,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.reloadTableNames());
                 final TableToken reloaded = engine.verifyTableName("t_broken");
                 Assert.assertEquals(broken, reloaded);
-                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertFalse(engine.isDeltaTable(reloaded));
                 Assert.assertEquals(healthy, engine.verifyTableName("t_healthy"));
             } finally {
                 Files.move(backup, meta);
@@ -216,7 +223,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.reloadTableNames());
                 final TableToken reloaded = engine.verifyTableName("t_broken");
                 Assert.assertEquals(broken, reloaded);
-                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertFalse(engine.isDeltaTable(reloaded));
             } finally {
                 Files.write(meta, originalMeta);
             }
@@ -228,7 +235,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.reloadTableNames());
                 final TableToken reloaded = engine.verifyTableName("t_broken");
                 Assert.assertEquals(broken, reloaded);
-                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertFalse(engine.isDeltaTable(reloaded));
             } finally {
                 Files.write(meta, originalMeta);
             }
@@ -243,7 +250,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.reloadTableNames());
                 final TableToken reloaded = engine.verifyTableName("t_broken");
                 Assert.assertEquals(broken, reloaded);
-                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertFalse(engine.isDeltaTable(reloaded));
             } finally {
                 Files.write(meta, originalMeta);
             }
@@ -261,7 +268,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.reloadTableNames());
                 final TableToken reloaded = engine.verifyTableName("t_broken");
                 Assert.assertEquals(broken, reloaded);
-                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertFalse(engine.isDeltaTable(reloaded));
                 Assert.assertEquals(healthy, engine.verifyTableName("t_healthy"));
             } finally {
                 Files.write(meta, originalMeta);
@@ -284,7 +291,8 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
             Assert.assertTrue(token.isWal());
-            Assert.assertTrue(token.isDelta());
+            Assert.assertTrue(engine.isDeltaTable(token));
+            Assert.assertEquals(TableModeState.DeltaRuns.INSTANCE, engine.getTableModeState(token));
             Assert.assertEquals(TableToken.Type.TABLE, token.getType());
             assertEmptyDelta(token);
             assertMeta(token, TableUtils.META_FORMAT_VERSION_DELTA, TableWriteMode.DELTA_RUNS);
@@ -299,6 +307,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Assert.assertTrue(pinned.reload());
                 Assert.assertEquals(TableWriteMode.DELTA_RUNS, pinned.getMetadata().getWriteMode());
                 Assert.assertEquals(TableWriteMode.DELTA_RUNS, writer.getMetadata().getWriteMode());
+                Assert.assertEquals(TableWriteMode.DELTA_RUNS, writer.getWriteMode());
                 assertRefused(() -> writer.newRow(0), "native row writes are not supported");
             }
             engine.releaseAllReaders();
@@ -488,7 +497,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             engine.closeNameRegistry();
             Files.delete(java.nio.file.Path.of(root, "tables.d.0"));
             Assert.assertTrue(engine.reloadTableNames());
-            assertTokenAndModeEquals(delta, engine.verifyTableName("d"));
+            assertTokenAndModeEquals(true, delta, engine.verifyTableName("d"));
             assertRefused(() -> engine.getWalWriter(delta), "WAL writers are not supported");
         });
     }
@@ -512,7 +521,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             Assert.assertTrue(engine.reloadTableNames());
             Assert.assertNotNull(engine.verifyTableName("ok_tbl"));
             TableToken reloadedBad = engine.verifyTableName("bad_ver");
-            Assert.assertFalse(reloadedBad.isDelta());
+            Assert.assertFalse(engine.isDeltaTable(reloadedBad));
             assertRefused(() -> engine.getReader(reloadedBad), "metadata version does not match runtime version");
         });
     }
@@ -532,7 +541,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                     // the registry defers refusal to opening that table.
                     Assert.assertTrue(engine.reloadTableNames());
                     TableToken reloaded = engine.verifyTableName("d");
-                    Assert.assertFalse(reloaded.isDelta());
+                    Assert.assertFalse(engine.isDeltaTable(reloaded));
                     assertRefused(() -> engine.getReader(reloaded), "invalid Delta table metadata");
                 } finally {
                     mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, TableWriteMode.DELTA_RUNS);
@@ -541,7 +550,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             engine.closeNameRegistry();
             Files.deleteIfExists(java.nio.file.Path.of(root, "tables.d.0"));
             Assert.assertTrue(engine.reloadTableNames());
-            assertTokenAndModeEquals(token, engine.verifyTableName("d"));
+            assertTokenAndModeEquals(true, token, engine.verifyTableName("d"));
         });
     }
 
@@ -568,7 +577,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             engine.releaseInactive();
             engine.load();
             Assert.assertFalse(engine.verifyTableName("d").isWal());
-            Assert.assertFalse(engine.verifyTableName("d").isDelta());
+            Assert.assertFalse(engine.isDeltaTable(engine.verifyTableName("d")));
         });
     }
 
@@ -608,7 +617,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             rejectMetadataReads = true;
             try {
                 Assert.assertTrue(engine.reloadTableNames());
-                assertTokenAndModeEquals(token, engine.verifyTableName("d"));
+                assertTokenAndModeEquals(true, token, engine.verifyTableName("d"));
                 assertRefused(() -> engine.getTableWriterAPI(token, "test"), "Delta table writer is not available");
                 assertRefused(() -> engine.getTableWriterAPI("d", "test"), "Delta table writer is not available");
                 assertRefused(() -> engine.getWalWriterUnsafe(token), "WAL writers are not supported");
@@ -627,15 +636,15 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             TableToken token = createDelta();
             try (TableNameRegistryRO registry = new TableNameRegistryRO(engine, new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString()))) {
                 registry.reload();
-                assertTokenAndModeEquals(token, registry.getTableToken("d"));
+                assertTokenAndModeEquals(registry, true, token, registry.getTableToken("d"));
                 replaceRegistryFlags(token, 0);
                 registry.reload();
-                assertTokenAndModeEquals(token, registry.getTableToken("d"));
+                assertTokenAndModeEquals(registry, true, token, registry.getTableToken("d"));
                 Assert.assertFalse(Files.exists(java.nio.file.Path.of(root, "tables.d.1")));
                 Assert.assertTrue(engine.reloadTableNames());
                 Assert.assertTrue(Files.exists(java.nio.file.Path.of(root, "tables.d.1")));
                 registry.reload();
-                assertTokenAndModeEquals(token, registry.getTableToken("d"));
+                assertTokenAndModeEquals(registry, true, token, registry.getTableToken("d"));
             }
         });
     }
@@ -651,7 +660,177 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 replaceRegistryFlags(token, flags);
                 Assert.assertTrue(engine.reloadTableNames());
             }
-            assertTokenAndModeEquals(token, engine.verifyTableName("d"));
+            assertTokenAndModeEquals(true, token, engine.verifyTableName("d"));
+        });
+    }
+
+    @Test
+    public void testLegacyDeltaSkipsCompactionWhenMetaMissingAndRecoversOnNextReload() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createDelta();
+            java.nio.file.Path meta = java.nio.file.Path.of(root, token.getDirName(), TableUtils.META_FILE_NAME);
+            java.nio.file.Path backup = java.nio.file.Path.of(root, token.getDirName(), "_meta.bak");
+            byte[] originalMeta = Files.readAllBytes(meta);
+
+            replaceRegistryFlags(token, 0);
+            Files.move(meta, backup);
+            try {
+                Assert.assertTrue(engine.reloadTableNames());
+                Assert.assertFalse(engine.isDeltaTable(token));
+                Assert.assertFalse("unverified legacy entry must skip forced compaction", Files.exists(java.nio.file.Path.of(root, "tables.d.1")));
+            } finally {
+                Files.move(backup, meta);
+            }
+
+            Files.write(meta, new byte[originalMeta.length]);
+            try {
+                Assert.assertTrue(engine.reloadTableNames());
+                Assert.assertFalse(engine.isDeltaTable(token));
+                Assert.assertFalse("zeroed legacy _meta must skip forced compaction", Files.exists(java.nio.file.Path.of(root, "tables.d.1")));
+            } finally {
+                Files.write(meta, originalMeta);
+            }
+
+            Assert.assertTrue(engine.reloadTableNames());
+            Assert.assertTrue("Delta mode must recover once _meta is restored", engine.isDeltaTable(token));
+            Assert.assertTrue("compaction must run once all legacy entries verify", Files.exists(java.nio.file.Path.of(root, "tables.d.1")));
+        });
+    }
+
+    @Test
+    public void testLegacyDeltaWithMissingMetaDoesNotLoseConversionOfAnotherTable() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createDelta();
+            execute("CREATE TABLE w (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE w SET TYPE BYPASS WAL");
+            replaceRegistryFlags(token, 0);
+            java.nio.file.Path meta = java.nio.file.Path.of(root, token.getDirName(), TableUtils.META_FILE_NAME);
+            java.nio.file.Path backup = java.nio.file.Path.of(root, token.getDirName(), "_meta.bak");
+            engine.releaseInactive();
+            engine.closeNameRegistry();
+            Files.move(meta, backup);
+            try {
+                engine.reloadTableNames(null);
+                engine.load();
+                Assert.assertFalse(engine.verifyTableName("w").isWal());
+                Assert.assertFalse(engine.isDeltaTable(token));
+            } finally {
+                Files.move(backup, meta);
+            }
+
+            // The next start does not convert anything: it reads what the previous one saved.
+            engine.releaseInactive();
+            engine.closeNameRegistry();
+            engine.reloadTableNames(null);
+            Assert.assertFalse("the conversion must be saved", engine.verifyTableName("w").isWal());
+            Assert.assertTrue("the legacy entry must stay unverified until _meta is back", engine.isDeltaTable(token));
+        });
+    }
+
+    @Test
+    public void testModeStateSurvivesRenameAndDropUntilPurge() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createDelta();
+            Assert.assertEquals(TableModeState.DeltaRuns.INSTANCE, engine.getTableModeState(token));
+
+            TableToken renamed = engine.getTableNameRegistry().rename("d", "d_renamed", token);
+            Assert.assertEquals(token.getDirName(), renamed.getDirName());
+            Assert.assertEquals(TableModeState.DeltaRuns.INSTANCE, engine.getTableModeState(renamed));
+            Assert.assertEquals(TableModeState.DeltaRuns.INSTANCE, engine.getTableNameRegistry().getTableModeStateByDirName(token.getDirName()));
+
+            Assert.assertTrue(engine.getTableNameRegistry().dropTable(renamed));
+            Assert.assertTrue(engine.isTableDropped(renamed));
+            Assert.assertEquals(TableModeState.DeltaRuns.INSTANCE, engine.getTableNameRegistry().getTableModeStateByDirName(renamed.getDirName()));
+
+            engine.getTableNameRegistry().purgeToken(renamed);
+            Assert.assertEquals(TableModeState.WalSegments.INSTANCE, engine.getTableNameRegistry().getTableModeStateByDirName(renamed.getDirName()));
+            // Setting mode state on a purged token must be ignored rather than leaking an orphaned map entry.
+            engine.getTableNameRegistry().setTableModeState(renamed, TableModeState.DeltaRuns.INSTANCE);
+            Assert.assertEquals(TableModeState.WalSegments.INSTANCE, engine.getTableNameRegistry().getTableModeStateByDirName(renamed.getDirName()));
+            engine.reconcileTableNameRegistryState();
+
+            // Non-WAL tables and views cannot transition to Delta or SwitchPending mode.
+            Assert.assertThrows(IllegalArgumentException.class, () -> engine.getTableNameRegistry().setTableModeState(
+                    new TableToken("b", "b", null, 1, false, false, false), TableModeState.DeltaRuns.INSTANCE));
+            for (TableToken.Type type : TableToken.Type.values()) {
+                if (type != TableToken.Type.TABLE) {
+                    Assert.assertThrows(IllegalArgumentException.class, () -> engine.getTableNameRegistry().setTableModeState(
+                            new TableToken("v", "v", null, 1, type, true, false, false, false),
+                            new TableModeState.SwitchPending(1)));
+                }
+            }
+
+            execute("CREATE TABLE w (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken wal = engine.verifyTableName("w");
+            Assert.assertEquals(TableModeState.WalSegments.INSTANCE, engine.getTableModeState(wal));
+            // The caller has converted the table on disk, so the flag is written whatever the in-memory state is.
+            engine.getTableNameRegistry().persistDeltaFlag(wal);
+            Assert.assertTrue(engine.reloadTableNames());
+            Assert.assertTrue(engine.isDeltaTable(wal));
+            engine.reconcileTableNameRegistryState();
+            // A late report of the pending switch must not undo the finished one.
+            engine.getTableNameRegistry().setTableModeState(wal, new TableModeState.SwitchPending(1));
+            Assert.assertEquals(TableModeState.DeltaRuns.INSTANCE, engine.getTableModeState(wal));
+        });
+    }
+
+    @Test
+    public void testPersistDeltaFlagKeepsTableWhenRegistryFileCannotGrow() throws Exception {
+        final AtomicBoolean isFull = new AtomicBoolean();
+        final AtomicLong lengthAtFailure = new AtomicLong();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long allocatedSize, long size) {
+                if (isFull.get()) {
+                    // What a process that dies here leaves behind.
+                    lengthAtFailure.set(readRegistryLength());
+                    return false;
+                }
+                return super.allocate(fd, allocatedSize, size);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE w (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken wal = engine.verifyTableName("w");
+            // Reopen the registry file through this facade.
+            engine.closeNameRegistry();
+            engine.reloadTableNames(null);
+            // Every call adds the same two records, so the file fills up at different points of them.
+            final TableNameRegistry registry = engine.getTableNameRegistry();
+            int failures = 0;
+            for (int i = 0; i < 400; i++) {
+                final long length = readRegistryLength();
+                isFull.set(true);
+                try {
+                    registry.persistDeltaFlag(wal);
+                    continue;
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                    failures++;
+                } finally {
+                    isFull.set(false);
+                }
+                Assert.assertEquals("neither record may be visible at the failure", length, lengthAtFailure.get());
+                Assert.assertEquals("neither record may be visible after the failure", length, readRegistryLength());
+                assertRegistered(wal);
+                // The next records replace the failed ones.
+                registry.persistDeltaFlag(wal);
+                assertRegistered(wal);
+            }
+            Assert.assertTrue("the file had to grow too rarely [failures=" + failures + ']', failures > 3);
+        });
+    }
+
+    @Test
+    public void testReadOnlyRegistryReloadInvalidFlagsDoesNotLeakMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createDelta();
+            long flags = replaceRegistryFlags(token, 17);
+            try (TableNameRegistryRO registry = new TableNameRegistryRO(engine, new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString()))) {
+                assertRefused(registry::reload, "invalid table registry flags");
+            } finally {
+                replaceRegistryFlags(token, flags);
+            }
         });
     }
 
@@ -660,11 +839,11 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
             TableToken renamed = engine.getTableNameRegistry().rename("d", "renamed", token);
-            Assert.assertTrue(renamed.isDelta());
+            Assert.assertTrue(engine.isDeltaTable(renamed));
             Assert.assertThrows(CairoException.class, () -> engine.getTableWriterAPI(token, "test"));
             assertRefused(() -> engine.getTableWriterAPI(renamed, "test"), "Delta table writer is not available");
             Assert.assertTrue(engine.reloadTableNames());
-            assertTokenAndModeEquals(renamed, engine.verifyTableName("renamed"));
+            assertTokenAndModeEquals(true, renamed, engine.verifyTableName("renamed"));
         });
     }
 
@@ -672,8 +851,8 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     public void testWriterRoutingRejectsMismatchedIdAndDirectory() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
-            TableToken wrongId = new TableToken("d", token.getDirName(), null, token.getTableId() + 1, true, false, false).withDelta();
-            TableToken wrongDirectory = new TableToken("d", "anotherDirectory", null, token.getTableId(), true, false, false).withDelta();
+            TableToken wrongId = new TableToken("d", token.getDirName(), null, token.getTableId() + 1, true, false, false);
+            TableToken wrongDirectory = new TableToken("d", "anotherDirectory", null, token.getTableId(), true, false, false);
             assertWriterIdentityRejected(wrongId);
             assertWriterIdentityRejected(wrongDirectory);
             assertEmptyDelta(token);
@@ -681,36 +860,48 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testWriterRoutingUsesCurrentModeForStaleTokens() throws Exception {
+    public void testWriterRoutingUsesCurrentModeFromRegistry() throws Exception {
         assertMemoryLeak(() -> {
             TableToken delta = createDelta();
-            TableToken staleWal = new TableToken("d", delta.getDirName(), null, delta.getTableId(), true, false, false);
+            TableToken copyOfDelta = new TableToken("d", delta.getDirName(), null, delta.getTableId(), true, false, false);
             execute("CREATE TABLE w (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             TableToken wal = engine.verifyTableName("w");
-            TableToken staleDelta = wal.withDelta();
-            Assert.assertEquals(delta, staleWal);
-            Assert.assertEquals(wal, staleDelta);
+            TableToken copyOfWal = new TableToken("w", wal.getDirName(), null, wal.getTableId(), true, false, false);
+            Assert.assertEquals(delta, copyOfDelta);
+            Assert.assertEquals(wal, copyOfWal);
             try (MetadataCacheWriter cache = engine.getMetadataCache().writeLock()) {
                 cache.clearCache();
             }
             rejectMetadataReads = true;
             try {
-                Assert.assertTrue(engine.isDeltaTable(staleWal));
-                Assert.assertFalse(engine.isDeltaTable(staleDelta));
-                assertRefused(() -> engine.getTableWriterAPI(staleWal, "test"), "Delta table writer is not available");
-                assertRefused(() -> engine.getWalWriter(staleWal), "WAL writers are not supported");
-                assertRefused(() -> engine.getWalWriterUnsafe(staleWal), "WAL writers are not supported");
-                assertRefused(() -> new WalWriter(configuration, staleWal, engine.getTableSequencerAPI(), engine.getDdlListener(staleWal), engine.getWalDirectoryPolicy(), engine.getWalLocker(), engine.getRecentWriteTracker(), engine.getTelemetryWal()), "WAL writers are not supported");
-                try (TableWriterAPI writer = engine.getTableWriterAPI(staleDelta, "test")) {
+                Assert.assertTrue(engine.isDeltaTable(copyOfDelta));
+                Assert.assertFalse(engine.isDeltaTable(copyOfWal));
+                assertRefused(() -> engine.getTableWriterAPI(copyOfDelta, "test"), "Delta table writer is not available");
+                assertRefused(() -> engine.getWalWriter(copyOfDelta), "WAL writers are not supported");
+                assertRefused(() -> engine.getWalWriterUnsafe(copyOfDelta), "WAL writers are not supported");
+                assertRefused(() -> new WalWriter(configuration, copyOfDelta, engine.getTableSequencerAPI(), engine.getDdlListener(copyOfDelta), engine.getWalDirectoryPolicy(), engine.getWalLocker(), engine.getRecentWriteTracker(), engine.getTelemetryWal()), "WAL writers are not supported");
+                try (TableWriterAPI writer = engine.getTableWriterAPI(copyOfWal, "test")) {
                     Assert.assertTrue(writer instanceof WalWriter);
                     Assert.assertSame(wal, writer.getTableToken());
+                    Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, writer.getWriteMode());
                 }
-                try (WalWriter writer = engine.getWalWriterUnsafe(staleDelta)) {
+                try (WalWriter writer = engine.getWalWriterUnsafe(copyOfWal)) {
                     Assert.assertSame(wal, writer.getTableToken());
                 }
-                try (WalWriter writer = engine.getWalWriter(staleDelta)) {
+                try (WalWriter writer = engine.getWalWriter(copyOfWal)) {
                     Assert.assertSame(wal, writer.getTableToken());
                 }
+
+                // Transitioning TableModeState in the registry immediately changes routing for an already-held token.
+                engine.getTableNameRegistry().setTableModeState(wal, TableModeState.DeltaRuns.INSTANCE);
+                try {
+                    Assert.assertTrue(engine.isDeltaTable(wal));
+                    assertRefused(() -> engine.getTableWriterAPI(wal, "test"), "Delta table writer is not available");
+                    assertRefused(() -> engine.getWalWriter(wal), "WAL writers are not supported");
+                } finally {
+                    engine.getTableNameRegistry().setTableModeState(wal, TableModeState.WalSegments.INSTANCE);
+                }
+                Assert.assertFalse(engine.isDeltaTable(wal));
             } finally {
                 rejectMetadataReads = false;
             }
@@ -751,9 +942,11 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             execute("CREATE TABLE b (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             try (TableWriterAPI writer = engine.getTableWriterAPI("w", "test")) {
                 Assert.assertTrue(writer instanceof WalWriter);
+                Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, writer.getWriteMode());
             }
             try (TableWriterAPI writer = engine.getTableWriterAPI("b", "test")) {
                 Assert.assertTrue(writer instanceof TableWriter);
+                Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, writer.getWriteMode());
             }
             Assert.assertEquals(2, providerCalls);
             assertMeta(engine.verifyTableName("w"), ColumnType.VERSION, TableWriteMode.WAL_SEGMENTS);
@@ -769,7 +962,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             TableToken token = createDelta();
             execute("ALTER TABLE d SUSPEND WAL");
             assertRefused(() -> engine.rebaseWalTable(token), "cannot rebase WAL for a Delta table");
-            assertTokenAndModeEquals(token, engine.verifyTableName("d"));
+            assertTokenAndModeEquals(true, token, engine.verifyTableName("d"));
             assertMeta(token, TableUtils.META_FORMAT_VERSION_DELTA, TableWriteMode.DELTA_RUNS);
             assertEmptyDelta(token);
         });
@@ -813,12 +1006,12 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             }
             replaceRegistryFlags(token, 0);
             Assert.assertTrue(engine.reloadTableNames());
-            assertTokenAndModeEquals(token, engine.verifyTableName("d"));
+            assertTokenAndModeEquals(delta, token, engine.verifyTableName("d"));
             Assert.assertTrue("legacy projection must be compacted", Files.exists(java.nio.file.Path.of(root, "tables.d.1")));
             reject.set(true);
             try {
                 Assert.assertTrue(engine.reloadTableNames());
-                assertTokenAndModeEquals(token, engine.verifyTableName("d"));
+                assertTokenAndModeEquals(delta, token, engine.verifyTableName("d"));
             } finally {
                 reject.set(false);
             }
@@ -860,9 +1053,13 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertTokenAndModeEquals(TableToken expected, TableToken actual) {
+    private static void assertTokenAndModeEquals(boolean expectedDelta, TableToken expected, TableToken actual) {
+        assertTokenAndModeEquals(engine.getTableNameRegistry(), expectedDelta, expected, actual);
+    }
+
+    private static void assertTokenAndModeEquals(TableNameRegistry registry, boolean expectedDelta, TableToken expected, TableToken actual) {
         Assert.assertEquals(expected, actual);
-        Assert.assertEquals(expected.isDelta(), actual.isDelta());
+        Assert.assertEquals(expectedDelta, registry.isDeltaTable(actual));
     }
 
     private static void assertWriterIdentityRejected(TableToken token) {
@@ -879,9 +1076,25 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertRegistered(TableToken token) {
+        try (TableNameRegistryRO registry = new TableNameRegistryRO(engine, new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString()))) {
+            registry.reload();
+            Assert.assertEquals(token, registry.getTableToken(token.getTableName()));
+            Assert.assertFalse(registry.isTableDropped(token));
+        }
+    }
+
     private static TableToken createDelta() throws Exception {
         execute("CREATE TABLE d (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY DELTA");
         return engine.verifyTableName("d");
+    }
+
+    private static long readRegistryLength() {
+        try (RandomAccessFile file = new RandomAccessFile(java.nio.file.Path.of(root, "tables.d.0").toFile(), "r")) {
+            return Long.reverseBytes(file.readLong());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static long replaceRegistryFlags(TableToken token, long flags) {

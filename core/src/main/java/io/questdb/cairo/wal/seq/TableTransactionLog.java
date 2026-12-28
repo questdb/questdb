@@ -294,6 +294,15 @@ public class TableTransactionLog implements Closeable {
         return fd;
     }
 
+    long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
+        try {
+            return txnLogFile.addDeltaTableSwitchEntry(structureVersion, timestamp);
+        } finally {
+            // Header publication can precede a sync failure; this is still an accepted transaction.
+            lastTxn = txnLogFile.lastTxn();
+        }
+    }
+
     long addEntry(long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         try {
             return txnLogFile.addEntry(structureVersion, walId, segmentId, segmentTxn, timestamp, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
@@ -411,6 +420,10 @@ public class TableTransactionLog implements Closeable {
                 configuration.getBypassWalFdCache()
         );
         return cursor;
+    }
+
+    boolean isDeltaTableSwitchTail() {
+        return txnLogFile.isDeltaTableSwitchTail();
     }
 
     boolean isDropped() {

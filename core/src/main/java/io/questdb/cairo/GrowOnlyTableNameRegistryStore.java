@@ -56,24 +56,42 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
     }
 
     public synchronized void logAddTable(final TableToken tableToken) {
-        writeEntry(tableToken, OPERATION_ADD);
+        logAddTable(tableToken, false);
+    }
+
+    public synchronized void logAddTable(final TableToken tableToken, boolean isDelta) {
+        writeEntry(tableToken, OPERATION_ADD, isDelta);
         tableNameMemory.sync(false);
     }
 
     public synchronized void logDropTable(final TableToken tableToken) {
-        writeEntry(tableToken, OPERATION_REMOVE);
+        writeEntry(tableToken, OPERATION_REMOVE, false);
         tableNameMemory.sync(false);
     }
 
     /**
      * Records a table swap: drops {@code oldToken} and registers {@code newToken} under the same name in one
-     * durable step. Both records are appended and then made durable by one {@code sync}, so a crash cannot
-     * persist the drop without the add. REMOVE is written first so replay folds it before the ADD, matching
+     * durable step. The file length is published once, after both records, so neither a crash nor a failed write can
+     * record the drop without the add. REMOVE is written first so replay folds it before the ADD, matching
      * {@code reloadFromTablesFile}'s same-name repoint order.
      */
     public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken) {
-        writeEntry(oldToken, OPERATION_REMOVE);
-        writeEntry(newToken, OPERATION_ADD);
+        logSwapTable(oldToken, newToken, false);
+    }
+
+    public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken, boolean isNewDelta) {
+        final long appendOffset = tableNameMemory.getAppendOffset();
+        try {
+            appendEntry(oldToken, OPERATION_REMOVE, false);
+            appendEntry(newToken, OPERATION_ADD, isNewDelta);
+        } catch (Throwable th) {
+            // The file length still ends before the first record. Append the next one there.
+            if (tableNameMemory.isOpen()) {
+                tableNameMemory.jumpTo(appendOffset);
+            }
+            throw th;
+        }
+        tableNameMemory.putLong(0L, tableNameMemory.getAppendOffset());
         tableNameMemory.sync(false);
     }
 
@@ -84,25 +102,37 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
         return this;
     }
 
-    protected void writeEntry(TableToken tableToken, int operation) {
-        tableNameMemory.putInt(operation);
-        tableNameMemory.putStr(tableToken.getTableName());
-        tableNameMemory.putStr(tableToken.getDirName());
-        tableNameMemory.putInt(tableToken.getTableId());
+    // Appends the record without publishing it: readers stop at the file length.
+    protected void appendEntry(TableToken tableToken, int operation, boolean isDelta) {
         final int tableType =
                 tableToken.isLiveView() ? TABLE_TYPE_LIVE_VIEW
                         : tableToken.isView() ? TABLE_TYPE_VIEW
                           : tableToken.isMatView() ? TABLE_TYPE_MAT
                             : tableToken.isWal() ? TABLE_TYPE_WAL
                               : TABLE_TYPE_NON_WAL;
+        if (isDelta && tableType != TABLE_TYPE_WAL) {
+            throw new IllegalArgumentException("Delta registry flag requires a regular WAL table [table=" + tableToken + ']');
+        }
+        tableNameMemory.putInt(operation);
+        tableNameMemory.putStr(tableToken.getTableName());
+        tableNameMemory.putStr(tableToken.getDirName());
+        tableNameMemory.putInt(tableToken.getTableId());
         tableNameMemory.putInt(tableType);
 
         if (operation != OPERATION_REMOVE) {
-            tableNameMemory.putLong(TABLE_NAME_ENTRY_FLAGS_VERSION | (tableToken.isDelta() ? TABLE_NAME_ENTRY_FLAG_DELTA : 0));
+            tableNameMemory.putLong(TABLE_NAME_ENTRY_FLAGS_VERSION | (isDelta ? TABLE_NAME_ENTRY_FLAG_DELTA : 0));
             for (int i = 1; i < TABLE_NAME_ENTRY_RESERVED_LONGS; i++) {
                 tableNameMemory.putLong(0);
             }
         }
+    }
+
+    protected void writeEntry(TableToken tableToken, int operation) {
+        writeEntry(tableToken, operation, false);
+    }
+
+    protected void writeEntry(TableToken tableToken, int operation, boolean isDelta) {
+        appendEntry(tableToken, operation, isDelta);
         tableNameMemory.putLong(0L, tableNameMemory.getAppendOffset());
     }
 }

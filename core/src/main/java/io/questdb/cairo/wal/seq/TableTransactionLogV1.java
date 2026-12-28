@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MemorySerializer;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
@@ -50,6 +51,8 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
+import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_VERSION;
+import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 import static io.questdb.cairo.wal.WalUtils.WAL_SEQUENCER_FORMAT_VERSION_V1;
 
@@ -174,6 +177,29 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         }
         long offset = TableTransactionLogFile.HEADER_SIZE + (maxTxn - 1) * RECORD_SIZE;
         return ff.readNonNegativeLong(logFileFd, offset);
+    }
+
+    @Override
+    public long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
+        long appendOffset = txnMem.getAppendOffset();
+        try {
+            putRecord(structureVersion, DELTA_TABLE_SWITCH_WAL_ID, DELTA_TABLE_SWITCH_VERSION, TableWriteMode.DELTA_RUNS, timestamp);
+            // The first sync leaves maxTxn unchanged, including when the record shares its page.
+            txnMem.sync(false);
+        } catch (Throwable th) {
+            isPastTailUnchecked = true;
+            txnMem.jumpTo(appendOffset);
+            throw th;
+        }
+        Unsafe.storeFence();
+        long nextTxn = maxTxn.incrementAndGet();
+        txnMem.putLong(MAX_TXN_OFFSET_64, nextTxn);
+        txnMem.sync(false);
+        if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+            ff.fdatasync(txnMem.getFd());
+        }
+        markFlushed();
+        return nextTxn;
     }
 
     @Override
@@ -306,6 +332,15 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
             cursor.close();
             throw th;
         }
+    }
+
+    @Override
+    public boolean isDeltaTableSwitchTail() {
+        long lastTxn = maxTxn.get();
+        if (lastTxn > 0) {
+            return WalUtils.DELTA_TABLE_SWITCH_WAL_ID == txnMem.getInt(HEADER_SIZE + (lastTxn - 1) * RECORD_SIZE + TX_LOG_WAL_ID_OFFSET);
+        }
+        return false;
     }
 
     @Override

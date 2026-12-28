@@ -35,6 +35,8 @@ import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.IDGenerator;
 import io.questdb.cairo.IDGeneratorFactory;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableModeGate;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.TableToken;
@@ -155,6 +157,7 @@ public class TableSequencerImpl implements TableSequencer {
             openOrRecoverMetadata(tableTransactionLog.getMaxMetadataVersion());
             // For a newly created table and an existing one alike.
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
+            readDeltaTableSwitch();
         } catch (CairoException ex) {
             closeLocked();
             if (ex.isTableDropped()) {
@@ -322,6 +325,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public int getNextWalId() {
+        TableModeGate.checkWalWriteAllowed(engine, tableToken, "WAL writers are not supported for Delta tables");
         // A local writer can start before the first WAL scan after a restart.
         seqTxnTracker.initWalRowCountFloor(engine.getRecentWriteTracker(), tableToken, seqTxnTracker.getWriterTxn(), lastTxn());
         return (int) walIdGenerator.getNextId();
@@ -462,9 +466,10 @@ public class TableSequencerImpl implements TableSequencer {
         // Activation is at the next txn; restored history must be complete before primary appends resume.
         // Keep caller intent explicit: the legacy (-1,-1,-1) sentinel is also a valid pack address.
         assert getPackStartTxn() <= lastTxn() + 1;
-        // Report a drop or suspension first.
+        // Report a drop, suspension or pending switch first: starting a switch also sets the boundary.
         checkDropped();
         checkHardSuspended();
+        TableModeGate.checkWalWriteAllowed(engine, tableToken, "WAL schema changes are not supported for Delta tables");
         if (getPackStartTxn() > 0) {
             throw CairoException.nonCritical().put("Delta schema change requires pack coordinates");
         }
@@ -481,8 +486,9 @@ public class TableSequencerImpl implements TableSequencer {
         checkDropped();
         checkHardSuspended();
         if (reservedTxn == 0) {
+            TableModeGate.checkNotSwitchPending(engine, tableToken, "apply schema change");
             checkNoDeltaPublication();
-        } else if (deltaReservedTxn != reservedTxn || lastTxn() + 1 != reservedTxn || !tableToken.isDelta()
+        } else if (deltaReservedTxn != reservedTxn || lastTxn() + 1 != reservedTxn || !engine.getTableModeState(tableToken).isDelta()
                 || metadata.getMetadataVersion() != expectedStructureVersion) {
             throw CairoException.critical(0).put("Delta metadata reservation changed [table=").put(tableToken)
                     .put(", txn=").put(reservedTxn).put(']');
@@ -597,6 +603,7 @@ public class TableSequencerImpl implements TableSequencer {
         assert !closed;
         checkDropped();
         checkHardSuspended();
+        TableModeGate.checkWalWriteAllowed(engine, tableToken, "WAL writes are not supported for Delta tables");
         checkNoDeltaPublication();
         if (expectedLastTxn != Long.MAX_VALUE && lastTxn() != expectedLastTxn) {
             return FENCE_REJECTED;
@@ -644,6 +651,7 @@ public class TableSequencerImpl implements TableSequencer {
 
             reconcileMetadataWithCommittedLog(tableTransactionLog.getMaxMetadataVersion());
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
+            readDeltaTableSwitch();
             long lastTxn = tableTransactionLog.lastTxn();
             LOG.info()
                     .$("reloaded table sequencer [table=").$(tableToken)
@@ -960,7 +968,7 @@ public class TableSequencerImpl implements TableSequencer {
         checkDropped();
         checkHardSuspended();
         // Reservations are admitted only for Delta tables; revalidate the mode with the publication fence.
-        if (deltaReservedTxn != txn || lastTxn() + 1 != txn || !tableToken.isDelta()
+        if (deltaReservedTxn != txn || lastTxn() + 1 != txn || !engine.getTableModeState(tableToken).isDelta()
                 || metadata.getMetadataVersion() != structureVersion) {
             throw CairoException.critical(0).put("Delta transaction reservation changed [table=").put(tableToken).put(", txn=").put(txn).put(']');
         }
@@ -1008,6 +1016,63 @@ public class TableSequencerImpl implements TableSequencer {
         return nextStructureTxn(structureVersion, change, walId, segmentId, segmentTxn, txn);
     }
 
+    long beginDeltaTableSwitch(long validatedMetadataVersion, long validatedAppliedTxn) {
+        checkDropped();
+        final TableModeState currentMode = engine.getTableModeState(tableToken);
+        if (currentMode.isDelta()) {
+            return 0;
+        }
+        if (currentMode instanceof TableModeState.SwitchPending(long switchTxn)) {
+            setPackStartTxn(switchTxn + 1);
+            return switchTxn;
+        }
+        if (seqTxnTracker.isSuspended() || engine.isWalApplySuspended(tableToken, seqTxnTracker)) {
+            throw CairoException.nonCritical().put("cannot convert a suspended table to Delta, resume WAL first [table=")
+                    .put(tableToken.getTableName()).put(", error=").put(seqTxnTracker.getErrorMessage()).put(']');
+        }
+        checkHardSuspended();
+        if (metadata.getMetadataVersion() != validatedMetadataVersion || lastTxn() != validatedAppliedTxn) {
+            throw CairoException.nonCritical()
+                    .put("cannot convert table to Delta while WAL transactions are pending [table=")
+                    .put(tableToken.getTableName())
+                    .put(", appliedTxn=").put(validatedAppliedTxn)
+                    .put(", lastTxn=").put(lastTxn())
+                    .put(']');
+        }
+        final long previousTxn = lastTxn();
+        final long timestamp = microClock.getTicks();
+        final boolean isDurableMode = CommitMode.isPowerLossDurable(engine.getConfiguration().getCommitMode());
+        final long orphanSweepMark = isDurableMode ? seqTxnTracker.snapshotOrphanSweepMark() : 0;
+        try {
+            // Refuse writes before the SWITCH is written. Its syncs take long enough for a multi-table batch to pass
+            // its checks, commit other tables, and then fail on this one.
+            engine.getTableNameRegistry().setTableModeState(tableToken, new TableModeState.SwitchPending(previousTxn + 1));
+            final long txn = tableTransactionLog.addDeltaTableSwitchEntry(metadata.getMetadataVersion(), timestamp);
+            assert txn == previousTxn + 1;
+            // Persist after the accepted SWITCH: a boundary ahead of an unaccepted control could
+            // reinterpret later ordinary WAL writes.
+            tableTransactionLog.setPackStartTxn(txn + 1);
+            if (isDurableMode) {
+                seqTxnTracker.markWriterDurable(STRUCTURAL_CHANGE_WAL_ID, orphanSweepMark, txn);
+            }
+            return txn;
+        } catch (Throwable th) {
+            if (lastTxn() == previousTxn) {
+                engine.getTableNameRegistry().setTableModeState(tableToken, TableModeState.WalSegments.INSTANCE);
+                distressed = true;
+            }
+            seqTxnTracker.fenceDurableFrontier(th);
+            throw th;
+        } finally {
+            // A header-sync failure can occur after SWITCH has become visible in _txnlog.
+            final long currentTxn = lastTxn();
+            if (currentTxn > previousTxn) {
+                notifyTxnCommitted(currentTxn);
+                engine.getWalListener().nonDataTxnCommitted(tableToken, currentTxn, timestamp);
+            }
+        }
+    }
+
     void finishDeltaRecovery(long appliedTxn) {
         if (lastTxn() != appliedTxn || deltaReservedTxn > appliedTxn + 1) {
             throw CairoException.critical(0).put("Delta recovery did not reach the journal frontier [table=")
@@ -1021,6 +1086,31 @@ public class TableSequencerImpl implements TableSequencer {
             throw CairoException.critical(0).put("unexpected Delta publication fence [table=").put(tableToken).put(", txn=").put(txn).put(']');
         }
         deltaReservedTxn = 0;
+    }
+
+    /**
+     * Returns the txn of the SWITCH in this table's log, or -1 when the log has none. Validates a SWITCH tail, so a
+     * malformed record fails here.
+     */
+    long getDeltaTableSwitchTxn() {
+        final long txn = tableTransactionLog.lastTxn();
+        if (txn > 0 && tableTransactionLog.isDeltaTableSwitchTail()) {
+            try (
+                    TableSequencerCursorHolder holder = new TableSequencerCursorHolder();
+                    TransactionLogCursor cursor = getTransactionLogCursor(txn - 1, holder)
+            ) {
+                if (!cursor.hasNext()) {
+                    throw CairoException.critical(0).put("missing committed sequencer tail");
+                }
+                final int walId = cursor.getWalId();
+                PackTransport.validateRecord(cursor.getTxn(), tableTransactionLog.getPackStartTxn(), walId, cursor.getSegmentId(), cursor.getSegmentTxn());
+                if (walId == WalUtils.DELTA_TABLE_SWITCH_WAL_ID) {
+                    return txn;
+                }
+            }
+        }
+        final long packStartTxn = tableTransactionLog.getPackStartTxn();
+        return packStartTxn > 1 && txn >= packStartTxn - 1 ? packStartTxn - 1 : -1;
     }
 
     long getPackStartTxn() {
@@ -1040,7 +1130,7 @@ public class TableSequencerImpl implements TableSequencer {
         checkDropped();
         checkHardSuspended();
         checkNoDeltaPublication();
-        if (!tableToken.isDelta() || metadata.getMetadataVersion() != structureVersion) {
+        if (!engine.getTableModeState(tableToken).isDelta() || metadata.getMetadataVersion() != structureVersion) {
             throw TableReferenceOutOfDateException.of(tableToken);
         }
         if (lastTxn() != appliedTxn) {
@@ -1050,8 +1140,47 @@ public class TableSequencerImpl implements TableSequencer {
         return deltaReservedTxn = lastTxn() + 1;
     }
 
+    void setPackStartTxn(long packStartTxn) {
+        checkDropped();
+        checkHardSuspended();
+        checkNoDeltaPublication();
+        if (!engine.getTableModeState(tableToken).isDeltaOrSwitchPending()) {
+            throw CairoException.nonCritical().put("pack transport requires a Delta table");
+        }
+        PackTransport.checkBoundary(getPackStartTxn(), packStartTxn, lastTxn());
+        try {
+            tableTransactionLog.setPackStartTxn(packStartTxn);
+        } catch (Throwable th) {
+            distressed = true;
+            seqTxnTracker.fenceDurableFrontier(th);
+            throw th;
+        }
+    }
+
     void unlockRead() {
         schemaLock.readLock().unlock();
+    }
+
+    private void readDeltaTableSwitch() {
+        // Runs for a Delta table too: it validates the SWITCH tail.
+        final long switchTxn = getDeltaTableSwitchTxn();
+        if (switchTxn > 0
+                && !engine.getTableModeState(tableToken).isDelta()
+                && !engine.getConfiguration().isReadOnlyInstance()) {
+            if (tableTransactionLog.getPackStartTxn() == 0) {
+                // SWITCH can survive a crash before its transport header is flushed.
+                // The accepted control fixes the boundary on reopen.
+                try {
+                    tableTransactionLog.setPackStartTxn(switchTxn + 1);
+                } catch (Throwable th) {
+                    seqTxnTracker.fenceDurableFrontier(th);
+                    throw th;
+                }
+            }
+            if (!engine.isTableDropped(tableToken)) {
+                engine.getTableNameRegistry().setTableModeState(tableToken, new TableModeState.SwitchPending(switchTxn));
+            }
+        }
     }
 
     void unlockWrite() {

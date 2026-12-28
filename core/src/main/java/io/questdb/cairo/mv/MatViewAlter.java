@@ -302,7 +302,7 @@ public final class MatViewAlter {
             if (viewState.isDropped()) {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
             }
-            DeltaTableCoordinator.checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
+            engine.getDeltaTableCoordinator().checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 // The view's backlog belongs to the old base table, so a view that has completed a refresh needs RESUME
                 // SKIP BACKLOG, also when the new base is the old one renamed, with the same table id. A view that never
@@ -312,7 +312,7 @@ public final class MatViewAlter {
                 final long seqTxn;
                 final Lock roleLock = MatViewCommitFence.acquire(engine);
                 try {
-                    DeltaTableCoordinator.checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
+                    engine.getDeltaTableCoordinator().checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
                     walWriter.resetMatViewState(
                             viewState.getLastRefreshBaseTxn(),
                             viewState.getLastRefreshFinishTimestampUs(),

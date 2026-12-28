@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -810,8 +811,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         reject(Status.INTERNAL_ERROR, rejectMsg, fd);
                         return leaveCommitBatch(seq);
                     }
-                    // A Delta table's writer keeps no savepoints: its frames take the normal path.
-                    if (!(tud.getWriter() instanceof WalWriter walWriter)) {
+                    // A Delta table's writer (or a table switching to Delta) keeps no savepoints: its frames take the normal path.
+                    if (!(tud.getWriter() instanceof WalWriter walWriter)
+                            || engine.getTableModeState(tud.getTableToken()).isDeltaOrSwitchPending()) {
                         return leaveCommitBatch(seq);
                     }
                     if (blockRows > 0) {
@@ -1974,7 +1976,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 // Only the replicated tier acknowledges Delta commits; the local tier is not supported for them yet.
                 if (durableAckEnabled && DurabilityTier.hasLocal(durableAckTiers)) {
                     final TableToken current = engine.getUpdatedTableToken(tud.getTableToken());
-                    if (current != null && current.isDelta()) {
+                    if (current != null && engine.getTableModeState(current).isDeltaOrSwitchPending()) {
                         throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
                                 .put(current).put(']');
                     }
@@ -2462,11 +2464,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return isCommitted;
     }
 
-    // The part of commitBatchEntries() under the role-switch read lock: the role check, then each table's
+    // The part of commitBatchEntries() under the role-switch read lock: the role and mode checks, then each table's
     // sequencing, in the order the tables joined.
     private boolean commitBatchEntriesUnderFence(int n) {
         try {
             throwIfReadOnlyUnderFence();
+            // Refuse the whole batch before the first commit if one of its tables is switching to Delta.
+            for (int i = 0; i < n; i++) {
+                TableModeGate.checkWalWriterMode(engine, commitBatchEntries.getQuick(i).writer);
+            }
         } catch (Throwable th) {
             LOG.error().$('[').$(fd).$("] commit batch refused [firstSeq=").$(firstCommitBatchSequence)
                     .$(", lastSeq=").$(lastCommitBatchSequence)
@@ -2856,7 +2862,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     // rejectCairoError(CairoException) with errorText for the exception's own message.
     private void rejectCairoError(CairoException e, CharSequence errorText) {
-        if (e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) {
+        if ((e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance())
+                || (e.isTableModeTransition() && !e.isTableSuspended())) {
             roleChangeClosePending = true;
             reject(Status.NOT_ACCEPTING_WRITES, errorText, fd);
             return;

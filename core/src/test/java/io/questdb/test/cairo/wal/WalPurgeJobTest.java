@@ -385,16 +385,16 @@ public class WalPurgeJobTest extends AbstractCairoTest {
                 store.resetMemory();
                 store.writeEntry(walSeqToken, GrowOnlyTableNameRegistryStore.OPERATION_ADD);
                 store.writeEntry(walSeqToken, GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
-                store.writeEntry(deltaSeqToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_ADD);
-                store.writeEntry(deltaSeqToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
+                store.logAddTable(deltaSeqToken, true);
+                store.logDropTable(deltaSeqToken);
                 store.writeEntry(walSegToken, GrowOnlyTableNameRegistryStore.OPERATION_ADD);
                 store.writeEntry(walSegToken, GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
-                store.writeEntry(deltaSegToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_ADD);
-                store.writeEntry(deltaSegToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
+                store.logAddTable(deltaSegToken, true);
+                store.logDropTable(deltaSegToken);
             }
             engine.reloadTableNames();
-            Assert.assertTrue(engine.getTableNameRegistry().getReverseMapItemByDirName(deltaSeqToken.getDirName()).getToken().isDelta());
-            Assert.assertTrue(engine.getTableNameRegistry().getReverseMapItemByDirName(deltaSegToken.getDirName()).getToken().isDelta());
+            Assert.assertTrue(engine.getTableModeState(deltaSeqToken).isDelta());
+            Assert.assertTrue(engine.getTableModeState(deltaSegToken).isDelta());
             drainPurgeJob();
 
             assertExistence(true, walSeqToken);
@@ -439,10 +439,10 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             )) {
                 store.resetMemory();
                 store.writeEntry(v2WalToken, GrowOnlyTableNameRegistryStore.OPERATION_ADD);
-                store.writeEntry(v2DeltaToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+                store.logAddTable(v2DeltaToken, true);
             }
             engine.reloadTableNames();
-            Assert.assertTrue(engine.verifyTableName("v2_delta").isDelta());
+            Assert.assertTrue(engine.getTableModeState(engine.verifyTableName("v2_delta")).isDelta());
             drainPurgeJob();
 
             assertSeqPartExistence(true, v2WalToken, 0);

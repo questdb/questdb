@@ -39,6 +39,7 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
@@ -251,7 +252,7 @@ public class TableUpdateDetails implements Closeable {
      * all of its rows or none. A dropped table refuses the new column.
      */
     void commitBeforeNewColumn() throws CommitFailedException {
-        if (commitOnClose && tableToken.isDelta() && writerAPI.getUncommittedRowCount() > 0
+        if (commitOnClose && isDeltaWriter() && writerAPI.getUncommittedRowCount() > 0
                 && !engine.isTableDropped(tableToken) && !tryCommitBeforeLine()) {
             throw EntryUnavailableException.instance("Delta publication");
         }
@@ -278,7 +279,7 @@ public class TableUpdateDetails implements Closeable {
                 if (ex.isReadOnlyAccessRefusal()) {
                     throw ex;
                 }
-                if (!ex.isTableDropped()) {
+                if (!ex.isTableDropped() && !ex.isTableModeTransition()) {
                     handleCommitException(ex);
                 }
                 throw CommitFailedException.instance(ex, ex.isTableDropped());
@@ -315,7 +316,7 @@ public class TableUpdateDetails implements Closeable {
      */
     boolean tryCommitOnClose() {
         // A refused line marks the entry in error, but leaves the rows before it valid in a Delta writer.
-        if (writerAPI == null || !commitOnClose || (writerInError && !tableToken.isDelta()) || !writerAPI.hasPendingDataToCommit()) {
+        if (writerAPI == null || !commitOnClose || (writerInError && !isDeltaWriter()) || !writerAPI.hasPendingDataToCommit()) {
             return true;
         }
         try {
@@ -331,12 +332,14 @@ public class TableUpdateDetails implements Closeable {
             putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), retryable).I$();
         } catch (CairoException ex) {
             if (ex.isReadOnlyAccessRefusal()) {
-                if (tableToken.isDelta()) {
+                if (isDeltaWriter()) {
                     dropRows("node is read-only");
                 }
+            } else if (ex.isTableModeTransition()) {
+                dropRows("Delta table switch");
             } else if (!ex.isTableDropped()) {
                 putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
-            } else if (tableToken.isDelta()) {
+            } else if (isDeltaWriter()) {
                 final long droppedRows = writerAPI.getUncommittedRowCount();
                 LOG.info().$("dropping uncommitted ILP/TCP rows, the table was dropped [table=").$(tableToken).$(", uncommittedRows=").$(droppedRows).I$();
             }
@@ -488,6 +491,14 @@ public class TableUpdateDetails implements Closeable {
 
     public boolean isAssignedToJob() {
         return assignedToJob;
+    }
+
+    /**
+     * Whether this entry holds a writer that commits straight to Delta. The writer answers, not the table's current
+     * mode: a WAL writer can outlive its table's switch to Delta.
+     */
+    public boolean isDeltaWriter() {
+        return writerAPI != null && writerAPI.getWriteMode() == TableWriteMode.DELTA_RUNS;
     }
 
     public boolean isDropped() {

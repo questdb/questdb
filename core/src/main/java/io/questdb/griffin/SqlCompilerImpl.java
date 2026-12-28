@@ -50,6 +50,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -374,7 +375,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             @Nullable Runnable onIntermediateCommit
     ) {
         assert batchSize > 0;
-        final boolean isAdaptive = isAdaptiveBatching && writer.getTableToken().isDelta() && writer.getUncommittedRowCount() == 0;
+        final boolean isAdaptive = isAdaptiveBatching && writer.getWriteMode() == TableWriteMode.DELTA_RUNS && writer.getUncommittedRowCount() == 0;
         if (isAdaptive) {
             writer.setBatchAdaptive(true);
         }
@@ -1557,7 +1558,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final Record record = cursor.getRecord();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         CommonUtils.TimestampUnitConverter converter = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType()).getTimestampUnitConverter(fromTimestampType);
-        final boolean isDelta = writer.getTableToken().isDelta();
+        final boolean isDelta = writer.getWriteMode() == TableWriteMode.DELTA_RUNS;
         while (cursor.hasNext()) {
             checkCopyCancelled(context, isDelta, rowCount);
             final long cursorTimestamp = record.getTimestamp(cursorTimestampIndex);
@@ -1613,7 +1614,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long rowCount = 0;
         final Record record = cursor.getRecord();
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
-        final boolean isDelta = writer.getTableToken().isDelta();
+        final boolean isDelta = writer.getWriteMode() == TableWriteMode.DELTA_RUNS;
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
             checkCopyCancelled(context, isDelta, rowCount);
@@ -1655,7 +1656,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             @Nullable Runnable onIntermediateCommit
     ) {
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
-        final boolean isDelta = writer.getTableToken().isDelta();
+        final boolean isDelta = writer.getWriteMode() == TableWriteMode.DELTA_RUNS;
         long commitTarget = batchSize;
         long rowCount = 0;
         final Record record = cursor.getRecord();
@@ -2023,7 +2024,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             TableToken tableToken,
             int position
     ) throws SqlException {
-        if (tableToken.isDelta()
+        if (executionContext.getCairoEngine().getTableModeState(tableToken).isDeltaOrSwitchPending()
                 && !executionContext.isWalApplication()
                 && !executionContext.getCairoEngine().isReadOnlyMode()) {
             throw SqlException.position(position)
@@ -2558,7 +2559,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
         }
-        DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
+        engine.getDeltaTableCoordinator().checkSupportedViewBase(baseTableToken);
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
             throw SqlException.$(position, "circular dependency detected for materialized view [view=")
                     .put(matViewToken.getTableName()).put(", baseTable=").put(baseTableToken.getTableName()).put(']');
@@ -3556,7 +3557,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // so no refusal stands in its way.
         // Delta uses the WAL sequencer but is a distinct table type. SET TYPE WAL/BYPASS WAL
         // must not be mistaken for cancelling a pending ordinary WAL conversion.
-        final boolean isCancel = !tableToken.isDelta()
+        final boolean isCancel = !engine.getTableModeState(tableToken).isDeltaOrSwitchPending()
                 && (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
         try {
             try (TableReader reader = isCancel ? null : engine.getReader(tableToken)) {
@@ -3572,9 +3573,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
-            if (engine.verifyTableToken(tableToken).isDelta()) {
-                throw SqlException.$(pos, "cannot change table type of a Delta table");
-            }
+            TableModeGate.checkNotDeltaOrSwitchPending(engine, engine.verifyTableToken(tableToken), "cannot change table type of a Delta table");
             if (!isCancel) {
                 validateAlterTableSetType(pos, tableToken);
             }
@@ -3596,12 +3595,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (engine.isReadOnlyMode()) {
                         throw CairoException.readOnlyAccess();
                     }
-                    engine.fireRoleSwitchMintObserver();
-                    path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
-                    if (isCancel) {
-                        ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
-                    } else {
-                        TableUtils.createConvertFile(ff, path, walFlag);
+                    final Lock ddlGate = engine.getDeltaTableCoordinator().getDdlGateLock();
+                    ddlGate.lock();
+                    try {
+                        TableModeGate.checkNotDeltaOrSwitchPending(engine, engine.verifyTableToken(tableToken), "cannot change table type of a Delta table");
+                        engine.fireRoleSwitchMintObserver();
+                        path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+                        if (isCancel) {
+                            ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
+                        } else {
+                            TableUtils.createConvertFile(ff, path, walFlag);
+                        }
+                    } finally {
+                        ddlGate.unlock();
                     }
                 } finally {
                     lock.unlock();
@@ -3617,9 +3623,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private void alterTableSuspend(int tableNamePosition, TableToken tableToken, ErrorTag errorTag, String errorMessage, SqlExecutionContext executionContext) {
         try {
+            // SET TYPE DELTA checks for a suspended table under the same lock, so only one of the two takes effect.
+            final Lock ddlGate = engine.getDeltaTableCoordinator().getDdlGateLock();
+            ddlGate.lock();
+            try {
+                TableModeGate.checkNotSwitchPending(engine, tableToken, "suspend WAL");
+                if (!executionContext.isValidationOnly()) {
+                    engine.addWalApplySuspended(tableToken);
+                    engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
+                }
+            } finally {
+                ddlGate.unlock();
+            }
             if (!executionContext.isValidationOnly()) {
-                engine.addWalApplySuspended(tableToken);
-                engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
                 executionContext.storeTelemetry(TelemetryEvent.WAL_APPLY_SUSPEND, TelemetryOrigin.WAL_APPLY);
             }
             compiledQuery.ofTableSuspend();
@@ -4727,7 +4743,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } else if (isFormatKeyword(tok)) {
                     alterTableSetFormat(tableToken, tableNamePosition, tableMetadata);
                 } else if (isTypeKeyword(tok)) {
-                    tok = expectToken(lexer, "'bypass' or 'wal'");
+                    tok = expectToken(lexer, "'bypass', 'wal' or 'delta'");
                     if (isBypassKeyword(tok)) {
                         tok = expectToken(lexer, "'wal'");
                         if (isWalKeyword(tok)) {
@@ -4737,8 +4753,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                     } else if (isWalKeyword(tok)) {
                         alterTableSetType(executionContext, tableNamePosition, tableToken, (byte) 1);
+                    } else if (SqlKeywords.isDeltaKeyword(tok)) {
+                        executionContext.getSecurityContext().authorizeAlterTableSetType(tableToken);
+                        compiledQuery.ofAlter(alterOperationBuilder.ofSetTableTypeDelta(tableNamePosition, tableToken).build());
                     } else {
-                        throw SqlException.$(lexer.lastTokenPosition(), "'bypass' or 'wal' expected");
+                        throw SqlException.$(lexer.lastTokenPosition(), "'bypass', 'wal' or 'delta' expected");
                     }
                 }
             } else if (isResumeKeyword(tok)) {
@@ -5883,7 +5902,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier, destinationWriterIndexes,
                     metadataVersion, timestampIndexFound, !model.isBatchExplicit(),
-                    tableToken.isDelta() && isRowRepeatable(planner.getRoot()), model.getBatchSize(), model.getO3MaxLag());
+                    isRowRepeatable(planner.getRoot()), model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -6221,7 +6240,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (baseTableToken == null) {
             return;
         }
-        CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(matViewToken, baseTableToken);
+        CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(engine, matViewToken, baseTableToken);
         if (refusal == null) {
             final int viewTimestampType;
             try (TableMetadata viewMetadata = engine.getTableMetadata(matViewToken)) {
@@ -6947,7 +6966,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             for (int i = 0, n = writerMetadata.getColumnCount(); i < n; i++) {
                 writerIndexes.add(writerMetadata.getColumnMetadata(i).getOriginalWriterIndex());
             }
-            if (pageFrameCursor != null && writerAPI.getColumnarRowAppender() != null && writerAPI.getTableToken().isDelta()
+            if (pageFrameCursor != null && writerAPI.getColumnarRowAppender() != null && writerAPI.getWriteMode() == TableWriteMode.DELTA_RUNS
                     && InsertAsSelectOperationImpl.haveMatchingBatchTypes(cursorMetadata, writerMetadata, writerIndexes)) {
                 reporter.onProgress(CopyDataProgressReporter.Stage.Start, pageFrameCursor.size());
                 final long insertCount = InsertAsSelectOperationImpl.copyPageFrames(context, writerAPI, factory, pageFrameCursor,
@@ -6975,7 +6994,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     entityColumnFilter,
                                     configuration
                             ),
-                            isAdaptive && tableToken.isDelta() && isRowRepeatable(planner.getRoot()),
+                            isAdaptive && writerAPI.getWriteMode() == TableWriteMode.DELTA_RUNS && isRowRepeatable(planner.getRoot()),
                             batchSize,
                             o3MaxLag,
                             reporter,
@@ -7058,7 +7077,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (!engine.isWalTable(baseTableToken)) {
                 throw SqlException.$(op.getBaseTableNamePosition(), "base table must be a WAL table [name=").put(op.getBaseTableName()).put(']');
             }
-            DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
+            engine.getDeltaTableCoordinator().checkSupportedViewBase(baseTableToken);
             if (baseTableToken.isLiveView()) {
                 // Live-on-live composition is not supported; live views may
                 // become composable once the apply pipeline supports LV-as-base.

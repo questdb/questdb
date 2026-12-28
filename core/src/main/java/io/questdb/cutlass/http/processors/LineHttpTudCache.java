@@ -35,6 +35,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.StagedTableWriterBatch;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
@@ -204,11 +205,14 @@ public class LineHttpTudCache implements QuietCloseable {
         int key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
         if (key < 0) {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
-            // We only need to check for rename or drop if there are no uncommitted rows;
-            // it's too taxing to check for them for every row. A dropped WAL table keeps
+            // We only need to check for rename, drop, or completed WAL->Delta switch if there are no
+            // uncommitted rows; it's too taxing to check for them for every row. A dropped WAL table keeps
             // its token under its directory name until purge, so the rename check misses it.
             if (!tud.isFirstRow()
-                    || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()))) {
+                    || !(tud.isTableRenamed()
+                    || engine.isTableDropped(tud.getTableToken())
+                    || (TableModeGate.isStaleWalWriter(engine, tud.getWriter())
+                    && engine.getTableModeState(tud.getTableToken()).isDelta()))) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
                 // connection authenticates separately, so the identity that created this entry is
                 // not necessarily the identity writing now. Rebind it, otherwise the commit would
@@ -218,11 +222,11 @@ public class LineHttpTudCache implements QuietCloseable {
                 tud.updateSecurityContext(securityContext);
                 return tud;
             } else {
-                // Table was renamed, we need to evict this TUD from cache
+                // Table was renamed, dropped, or switched to Delta; evict this TUD and re-probe
+                // because removeAt() can shift a colliding entry into the freed slot.
                 tableUpdateDetails.removeAt(key);
                 Misc.free(tud);
-                // continue and re-create the tud
-                key = -key - 1;
+                key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
             }
         }
 
@@ -497,7 +501,8 @@ public class LineHttpTudCache implements QuietCloseable {
     // rows would refuse them after the tables ahead of it committed, and the client's retry would commit those again.
     // Refuses the request before its first commit instead, with what the view's commit runs: the insert
     // authorization, then the view's frozen-zone check on the request's rows. Skips the entries the commits skip:
-    // dropped ones and ones without rows, whose identity may be an earlier request's.
+    // dropped ones and ones without rows, whose identity may be an earlier request's. A pending WAL->Delta switch
+    // refuses the request here for the same reason.
     private void validatePreCommit() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
@@ -509,6 +514,8 @@ public class LineHttpTudCache implements QuietCloseable {
                 tud.authorizeCommit();
                 // the cache takes only WAL tables, and a materialized view is always one
                 ((WalWriter) tud.getWriter()).validateUncommittedUserRows();
+            } else {
+                TableModeGate.checkWalWriterMode(engine, tud.getWriter());
             }
         }
     }

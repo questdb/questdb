@@ -144,6 +144,9 @@ acknowledgements that never come. It never grants a weaker tier than the one ask
   fatal flush failure. An Enterprise replica resolves configured `adaptive` to `nosync` and cannot grant it.
   The tier reports the local durable frontier (`STATUS_LOCAL_DURABLE_ACK`, 0x0E). It survives a power loss,
   not loss of the disk.
+- The `local` tier covers only tables that commit through WAL segments. A connection that was granted it and
+  then writes to a table without them gets a schema mismatch error and stops sending, for its other tables too.
+  Remove `local` from the request of such a client before its table changes type.
 - The `replicated` tier reports the upload frontier (`STATUS_DURABLE_ACK`). OSS cannot grant it. Enterprise's
   upload-backed registry composes both tiers on an eligible primary; this is implemented, not deferred.
 - With both tiers requested, the client trims its store-and-forward copy only on the replicated acknowledgement;

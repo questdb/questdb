@@ -31,7 +31,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.StagedTableWriterBatch;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.arr.ArrayTypeDriver;
@@ -609,6 +611,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         walWriter.validateUncommittedUserRows();
         if (walWriter.getUncommittedRowCount() > 0) {
             final TableToken token = walWriter.getTableToken();
+            TableModeGate.checkWalWriterMode(engine, walWriter);
             if (checkDropAndRename) {
                 final TableToken current = engine.getUpdatedTableTokenIfSameTable(token);
                 if (current == null || engine.isTableDropped(token)) {
@@ -1921,7 +1924,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             // cached writers to remain in the list until transaction end
                             @SuppressWarnings("resource")
                             TableWriterAPI tableWriterAPI = pendingWriters.valueAt(index);
-                            if (tableToken.isDelta() || tableWriterAPI.getTableToken().isDelta()) {
+                            if (tableWriterAPI.getWriteMode() == TableWriteMode.DELTA_RUNS) {
                                 throw CairoException.nonCritical()
                                         .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
                                         .put("]; delta tables are read-only for UPDATE");

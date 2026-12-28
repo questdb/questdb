@@ -232,7 +232,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                 throw th;
             }
 
-            if (logic.hasOnDiskSegments() || tableToken.isDelta()) {
+            if (logic.hasOnDiskSegments() || engine.getTableModeState(tableToken).isDeltaOrSwitchPending()) {
                 try {
                     tableDropped = fetchSequencerPairs();
                 } catch (Throwable th) {
@@ -499,7 +499,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     throw ex;
                 }
                 final long safeToPurgeTxn = getSafeToPurgeUpToTxn(txReader.getSeqTxn());
-                if (tableToken.isDelta()) {
+                if (engine.getTableModeState(tableToken).isDeltaOrSwitchPending()) {
                     engine.getWalTxnTypeHandler().purgeDeltaEvents(engine, tableToken, safeToPurgeTxn);
                 }
                 LOG.debug().$("checking outstanding WAL transactions [table=").$(tableToken)

@@ -423,7 +423,7 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
             long nameTxn,
             long lastTxn
     ) {
-        if (tableToken.isDelta() && !isEpochRangeAvailable(tableToken, 0, nameTxn)) {
+        if (engine.getTableModeState(tableToken).isDelta() && !isEpochRangeAvailable(tableToken, 0, nameTxn)) {
             return false;
         }
         final int holders = txnScoreboard.scanRangeHolders(nameTxn, lastTxn);
@@ -518,7 +518,7 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
                         && previousNameVersion < nextNameVersion
                         && txnScoreboard.isRangeAvailable(previousNameVersion, nextNameVersion)
                         // Like a dropped version, a replaced one of a Delta table is replayed from its directory.
-                        && isEpochRangeAvailable(tableToken, tableToken.isDelta() ? 0 : previousNameVersion, nextNameVersion);
+                        && isEpochRangeAvailable(tableToken, engine.getTableModeState(tableToken).isDelta() ? 0 : previousNameVersion, nextNameVersion);
 
                 // Sometimes TableWriter can create a partition folder before committing the transaction
                 // and then clean it before committing because it was not necessary to do a copy on write.

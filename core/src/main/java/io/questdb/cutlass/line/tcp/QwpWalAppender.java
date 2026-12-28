@@ -174,7 +174,7 @@ public class QwpWalAppender implements QuietCloseable {
                 return appendToWalStreaming0(securityContext, tableBlock, tud, isColumnCreationAllowed, closesTransaction);
             } catch (MetadataChangedException e) {
                 // Each retry finds at least one more of the block's new columns in a Delta table that others also change.
-                if (retryCount == maxMetadataChangeRetries + (tud.getWriter().getTableToken().isDelta() ? tableBlock.getColumnCount() : 0)) {
+                if (retryCount == maxMetadataChangeRetries + (tud.isDeltaWriter() ? tableBlock.getColumnCount() : 0)) {
                     throw CairoException.nonCritical().put("metadata changed too many times during WAL append");
                 }
                 tableBlock.resetRowIteration();

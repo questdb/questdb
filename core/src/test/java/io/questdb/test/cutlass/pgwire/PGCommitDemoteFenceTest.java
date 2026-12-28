@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
@@ -269,6 +270,7 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                         new Class[]{TableWriterAPI.class},
                         (proxy, method, args) -> switch (method.getName()) {
                             case "getTableToken" -> walToken;
+                            case "getWriteMode" -> TableWriteMode.WAL_SEGMENTS;
                             case "commit" -> {
                                 commits.incrementAndGet();
                                 boolean acquired = writeLock.tryLock();
@@ -297,12 +299,13 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
 
                 // Parked Delta writer must be refused before lock/commit.
                 final AtomicInteger deltaCommits = new AtomicInteger();
-                final TableToken deltaToken = new TableToken("upd_delta", "upd_delta~2", null, 2, true, false, false).withDelta();
+                final TableToken deltaToken = new TableToken("upd_delta", "upd_delta~2", null, 2, true, false, false);
                 final TableWriterAPI deltaWriter = (TableWriterAPI) Proxy.newProxyInstance(
                         TableWriterAPI.class.getClassLoader(),
                         new Class[]{TableWriterAPI.class},
                         (proxy, method, args) -> switch (method.getName()) {
                             case "getTableToken" -> deltaToken;
+                            case "getWriteMode" -> TableWriteMode.DELTA_RUNS;
                             case "commit" -> {
                                 deltaCommits.incrementAndGet();
                                 yield null;

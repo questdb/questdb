@@ -123,7 +123,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         } else {
             if (engine.getTableSequencerAPI().isTxnTrackerInitialised(tableToken)) {
                 if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn)
-                        || hasPendingDeltaSavePoint(tableToken)) {
+                        || hasPendingDeltaSavePoint(tableToken)
+                        || isPendingDeltaTableSwitch(tableToken, seqTxn)) {
                     notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                 }
             } else {
@@ -133,7 +134,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
                     try (TxReader txReader = this.txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE)) {
                         TableUtils.safeReadTxn(this.txReader, millisecondClock, spinLockTimeout);
                         if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)
-                                || hasPendingDeltaSavePoint(tableToken)) {
+                                || hasPendingDeltaSavePoint(tableToken)
+                                || isPendingDeltaTableSwitch(tableToken, seqTxn)) {
                             notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                         }
                     } catch (CairoException e) {
@@ -158,11 +160,18 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
     }
 
     private boolean hasPendingDeltaSavePoint(TableToken tableToken) {
-        if (!tableToken.isDelta() || engine.isWalApplySuspended(tableToken)) {
+        if (!engine.getTableModeState(tableToken).isDelta() || engine.isWalApplySuspended(tableToken)) {
             return false;
         }
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
         return tracker != null && !tracker.isSuspended() && hasPendingSavePoint(tracker);
+    }
+
+    private boolean isPendingDeltaTableSwitch(TableToken tableToken, long seqTxn) {
+        return seqTxn > 0
+                && engine.getTableModeState(tableToken).isSwitchPending()
+                && !engine.isWalApplySuspended(tableToken)
+                && !engine.getTableSequencerAPI().isSuspended(tableToken);
     }
 
     private boolean republishNotificationsFromTrackers() {
@@ -174,7 +183,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
             }
             SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
             if (!tracker.isSuspended() && (tracker.getWriterTxn() < tracker.getSeqTxn()
-                    || (tableToken.isDelta() && hasPendingSavePoint(tracker)))) {
+                    || (engine.getTableModeState(tableToken).isDelta() && hasPendingSavePoint(tracker))
+                    || engine.getTableModeState(tableToken).isSwitchPending())) {
                 if (!engine.notifyWalTxnCommitted(tableToken)) {
                     return false;
                 }

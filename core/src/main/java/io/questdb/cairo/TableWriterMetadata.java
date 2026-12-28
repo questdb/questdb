@@ -333,6 +333,10 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         this.txReader = txReader;
     }
 
+    public void setWriteMode(int writeMode) {
+        this.writeMode = writeMode;
+    }
+
     public void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
     }

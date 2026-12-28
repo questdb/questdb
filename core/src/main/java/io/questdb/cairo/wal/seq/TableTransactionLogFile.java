@@ -85,6 +85,11 @@ public interface TableTransactionLogFile extends Closeable {
     long TX_LOG_COMMIT_TIMESTAMP_OFFSET = TX_LOG_SEGMENT_TXN_OFFSET + Integer.BYTES;
 
     /**
+     * Appends and flushes a {@link io.questdb.cairo.wal.WalUtils#DELTA_TABLE_SWITCH_WAL_ID} control record.
+     */
+    long addDeltaTableSwitchEntry(long structureVersion, long timestamp);
+
+    /**
      * Adds a new data transaction to the log
      * <p>
      * s     * @param structureVersion version of the table structure
@@ -197,6 +202,11 @@ public interface TableTransactionLogFile extends Closeable {
      * Zero for existing event coordinates; otherwise the first transaction addressed through packs.
      */
     long getPackStartTxn();
+
+    /**
+     * @return true if the last committed record in the log is a Delta table switch control
+     */
+    boolean isDeltaTableSwitchTail();
 
     /**
      * @return Returns true if the table is marked as dropped in the sequencer log files

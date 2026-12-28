@@ -292,8 +292,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * REFRESH ... FULL and RESUME refuse such a base at the statement, and the FULL refresh job checks again before it
      * truncates.
      */
-    public static @Nullable CharSequence getBaseTableKindRefusal(@NotNull TableToken viewToken, @NotNull TableToken baseTableToken) {
-        if (!baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView() || baseTableToken.isLiveView()) {
+    public static @Nullable CharSequence getBaseTableKindRefusal(@NotNull CairoEngine engine, @NotNull TableToken viewToken, @NotNull TableToken baseTableToken) {
+        if (!baseTableToken.isWal() || engine.getTableModeState(baseTableToken).isDeltaOrSwitchPending() || baseTableToken.isView() || baseTableToken.isLiveView()) {
             return "base table is not a WAL table or a materialized view [view=" + viewToken.getTableName()
                     + ", baseTable=" + baseTableToken.getTableName()
                     + "]; move the view to another base table with ALTER MATERIALIZED VIEW ... WITH BASE, or re-create the view";
@@ -2278,7 +2278,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
             // The statement refused a base the view cannot refresh from, and the refresh job checks again before it
             // truncates: such a base fails the refresh with the view's rows in place.
-            final CharSequence baseTableKindRefusal = getBaseTableKindRefusal(viewToken, baseTableToken);
+            final CharSequence baseTableKindRefusal = getBaseTableKindRefusal(engine, viewToken, baseTableToken);
             if (baseTableKindRefusal != null) {
                 refreshFailState(viewDefinition, viewState, walWriter, baseTableKindRefusal);
                 return false;
@@ -5503,7 +5503,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 final TableToken baseTableToken = engine.getTableTokenIfExists(viewDefinition.getBaseTableName());
                 long scanToTxn = -1;
                 long appliedTxn = -1;
-                if (baseTableToken != null && !MatViewBacklog.isUnusableBase(baseTableToken)) {
+                if (baseTableToken != null && !MatViewBacklog.isUnusableBase(engine, baseTableToken)) {
                     // The tracker's writer txn may trail the transaction a reader sees, so it bounds the scan, and the
                     // sequencer's last transaction bounds the cache position: a view refreshed from a reader is never
                     // ahead of that.

@@ -75,6 +75,9 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     protected boolean peerDisconnected;
     protected SecurityContext securityContext = DenyAllSecurityContext.INSTANCE;
     private boolean goodMeasurement;
+    // Set when a table that switches to Delta refuses buffered rows. Separate from peerDisconnected, which still lets the lines
+    // received before the client closed reach their tables.
+    private boolean isModeTransitionDisconnect;
     private long lastQueueFullLogMillis = 0;
     private long lastTableBusyLogMillis = 0;
     private long nextCheckIdleTime;
@@ -122,7 +125,11 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     continue;
                 }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_REFUSED) {
+                    LOG.info().$("disconnecting due to Delta table switch [table=").$(tud.getTableToken()).I$();
+                    isModeTransitionDisconnect = true;
+                }
+                if (action != LineTcpMeasurementScheduler.CLOSE_TUD_DEFERRED) {
                     tud.close();
                 }
             }
@@ -137,6 +144,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         Misc.free(recvBuffer);
         peerDisconnected = false;
         goodMeasurement = true;
+        isModeTransitionDisconnect = false;
         tableBusyRetryAfterMillis = 0;
         lastTableBusyLogMillis = 0;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
@@ -145,7 +153,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             final int action = scheduler.prepareWalTudForClose(tud, true);
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
-            if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+            if (action != LineTcpMeasurementScheduler.CLOSE_TUD_DEFERRED) {
                 tud.close();
             }
         }
@@ -180,6 +188,11 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                         LOG.info().$("closing writer because table has been dropped (2) [table=").$(tud.getTableToken()).I$();
                         tud.setWriterInError();
                         tud.releaseWriter(false);
+                    } else if (ex.getReason() instanceof CairoException ce && ce.isTableModeTransition()) {
+                        LOG.info().$("closing WAL writer and disconnecting due to Delta table switch [table=").$(tud.getTableToken()).I$();
+                        tud.setWriterInError();
+                        tud.dropRows("Delta table switch");
+                        isModeTransitionDisconnect = true;
                     } else if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                         // The table refused the sender's rows and rolled them back, as a materialized view refuses a
                         // backfill row past its frozen zone, or every row once its REFRESH LIMIT is gone: bad data, not a
@@ -225,7 +238,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             try {
                 IOContextResult parseResult = parseMeasurements(netIoJob);
                 doMaintenance(milliClock.getTicks());
-                return parseResult;
+                return isModeTransitionDisconnect ? IOContextResult.NEEDS_DISCONNECT : parseResult;
             } finally {
                 netIoJob.releaseWalTableDetails();
             }
@@ -430,6 +443,13 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     }
                 }
             } catch (CairoException ex) {
+                if (ex.isTableModeTransition()) {
+                    LOG.info()
+                            .$('[').$(getFd()).$("] disconnecting ILP/TCP client during Delta table switch [table=").$safe(parser.getMeasurementName())
+                            .$(", msg=").$safe(ex.getFlyweightMessage())
+                            .I$();
+                    return IOContextResult.NEEDS_DISCONNECT;
+                }
                 LogRecord error = ex.isCritical() ? LOG.critical() : LOG.error();
                 error
                         .$('[').$(getFd()).$("] could not process line data 1 [table=").$safe(parser.getMeasurementName())
@@ -484,6 +504,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
 
     long getTableBusyRetryAfterMillis() {
         return tableBusyRetryAfterMillis;
+    }
+
+    boolean isModeTransitionDisconnect() {
+        return isModeTransitionDisconnect;
     }
 
     TableUpdateDetails removeTableUpdateDetails(Utf8Sequence tableNameUtf8) {

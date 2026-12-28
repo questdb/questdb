@@ -75,6 +75,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -327,8 +328,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         if (deltaCheckpoint.supportsDeltaTables()) {
             return;
         }
-        final TableToken current = engine.getUpdatedTableToken(tableToken);
-        if (isDeltaReader || tableToken.isDelta() || (current != null && !engine.isTableDropped(current) && current.isDelta())) {
+        if (isDeltaReader || engine.getTableModeState(tableToken).isDeltaOrSwitchPending()) {
             throw CairoException.nonCritical().put("checkpoint and backup are not supported for Delta tables [table=").put(tableToken).put(']');
         }
     }
@@ -336,8 +336,15 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     private void checkpointCreate(SqlExecutionCircuitBreaker circuitBreaker, CharSequence checkpointRoot, boolean isIncrementalBackup) throws SqlException {
         try {
             final long startedAt = microClock.getTicks();
-            if (!startedAtTimestamp.compareAndSet(Numbers.LONG_NULL, startedAt)) {
-                throw SqlException.position(0).put("Waiting for CHECKPOINT RELEASE to be called");
+            final Lock ddlGate = engine.getDeltaTableCoordinator().getDdlGateLock();
+            ddlGate.lock();
+            try {
+                TableModeGate.checkNoSwitchPendingForCheckpoint(engine);
+                if (!startedAtTimestamp.compareAndSet(Numbers.LONG_NULL, startedAt)) {
+                    throw SqlException.position(0).put("Waiting for CHECKPOINT RELEASE to be called");
+                }
+            } finally {
+                ddlGate.unlock();
             }
 
             try {
@@ -403,6 +410,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                     LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
                                     continue;
                                 }
+                                TableModeGate.checkNotSwitchPending(engine, tableToken, "create checkpoint");
                                 checkDeltaTableSupported(tableToken, false);
 
                                 boolean isWalTable = engine.isWalTable(tableToken);
@@ -706,30 +714,57 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 // effect, so a table that changed after this reader is captured again.
                                                 metadata.clear();
                                                 lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
-                                                // A Delta capture also needs the sequencer at the reader's structure version.
-                                                if (isDeltaTable && metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
-                                                    if (engine.getTableSequencerAPI().isSuspended(tableToken) || engine.isWalApplySuspended(tableToken)) {
-                                                        throw CairoException.nonCritical()
-                                                                .put("cannot create checkpoint, delta table is suspended with pending schema changes [table=")
-                                                                .put(tableToken)
-                                                                .put(", sequencerMetadataVersion=").put(metadata.getMetadataVersion())
-                                                                .put(", readerStructureVersion=").put(reader.getTxFile().getColumnStructureVersion())
-                                                                .put(']');
-                                                    }
-                                                    if (deltaMetadataRetries == 0 || (deltaMetadataRetries % 100) == 0) {
-                                                        LOG.info().$("retrying, table changed during capture [table=").$(tableToken)
-                                                                .$(", attempt=").$(deltaMetadataRetries + 1)
-                                                                .I$();
-                                                    }
-                                                    deltaMetadataRetries++;
-                                                    circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
-                                                    reader = Misc.free(reader);
-                                                    Os.sleep(10);
-                                                    continue;
-                                                }
                                                 if (isDeltaTable) {
+                                                    // A Delta capture also needs the sequencer at the reader's structure version.
+                                                    if (metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
+                                                        if (engine.getTableSequencerAPI().isSuspended(tableToken) || engine.isWalApplySuspended(tableToken)) {
+                                                            throw CairoException.nonCritical()
+                                                                    .put("cannot create checkpoint, delta table is suspended with pending schema changes [table=")
+                                                                    .put(tableToken)
+                                                                    .put(", sequencerMetadataVersion=").put(metadata.getMetadataVersion())
+                                                                    .put(", readerStructureVersion=").put(reader.getTxFile().getColumnStructureVersion())
+                                                                    .put(']');
+                                                        }
+                                                        if (deltaMetadataRetries == 0 || (deltaMetadataRetries % 100) == 0) {
+                                                            LOG.info().$("retrying, table changed during capture [table=").$(tableToken)
+                                                                    .$(", attempt=").$(deltaMetadataRetries + 1)
+                                                                    .I$();
+                                                        }
+                                                        deltaMetadataRetries++;
+                                                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                        reader = Misc.free(reader);
+                                                        Os.sleep(10);
+                                                        continue;
+                                                    }
                                                     // The captured catalogs hold no Runs for transactions accepted after this reader.
                                                     lastTxn = reader.getSeqTxn();
+                                                } else {
+                                                    if (engine.isTableDropped(tableToken)) {
+                                                        LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
+                                                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).$();
+                                                        if (!ff.rmdir(path)) {
+                                                            throw CairoException.critical(ff.errno())
+                                                                    .put("could not remove skipped checkpoint table [path=").put(path).put(']');
+                                                        }
+                                                        break;
+                                                    }
+                                                    TableModeState modeState = engine.getTableModeState(tableToken);
+                                                    if (modeState.isDelta()) {
+                                                        LOG.info().$("retrying, table switched to Delta during capture [table=").$(tableToken).I$();
+                                                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                        continue;
+                                                    }
+                                                    if (modeState.isSwitchPending() || engine.getTableSequencerAPI().getPackStartTxn(tableToken) > 0) {
+                                                        // Re-read mode in case the switch completed between the two reads.
+                                                        if (engine.getTableModeState(tableToken).isDelta()) {
+                                                            LOG.info().$("retrying, table switched to Delta during capture [table=").$(tableToken).I$();
+                                                            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                            continue;
+                                                        }
+                                                        throw CairoException.tableModeTransition()
+                                                                .put("cannot create checkpoint while Delta table switch is pending [table=")
+                                                                .put(tableToken).put(']');
+                                                    }
                                                 }
                                             }
                                             // restore the path
@@ -797,7 +832,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
                                             if (isWalTable) {
                                                 // Add entry to table name registry copy.
-                                                tableNameRegistryStore.logAddTable(tableToken);
+                                                tableNameRegistryStore.logAddTable(tableToken, isDeltaTable);
 
                                                 // Record the seqTxn for this table (may be a base table for mat views)
                                                 baseTableSeqTxns.put(tableToken.getTableName(), seqTxn);
@@ -1012,7 +1047,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
     private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
         final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
-        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView()) {
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || engine.getTableModeState(baseTableToken).isDeltaOrSwitchPending() || baseTableToken.isView()) {
             return false;
         }
         if (remainingTables.contains(baseTableToken)) {
@@ -1141,7 +1176,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 continue;
             }
 
-            if (isBacklog && !MatViewBacklog.isSameBaseTable(matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
+            if (isBacklog && !MatViewBacklog.isSameBaseTable(engine, matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
                 // The backlog belongs to one base table. A table under the base's name with another id replaced it, and
                 // the backlog's transaction numbers are not that table's: the backlog is lost, also when the view's
                 // position is not behind the replacing table's last transaction.
@@ -1253,6 +1288,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
 
         // Refuse before replacing either an existing checkpoint or a legacy snapshot.
+        TableModeGate.checkNoSwitchPendingForCheckpoint(engine);
         final ObjHashSet<TableToken> tables = new ObjHashSet<>();
         engine.getTableTokens(tables, false);
         for (int i = 0, n = tables.size(); i < n; i++) {

@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.ReverseTableMapItem;
 import io.questdb.cairo.TableFlagResolverImpl;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableNameRegistryRO;
 import io.questdb.cairo.TableNameRegistryRW;
@@ -942,10 +943,10 @@ public class TableNameRegistryTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 try (TableNameRegistryRW rw = new TableNameRegistryRW(engine, flagResolver)) {
                     rw.reload();
-                    final TableToken deltaToken = rw.lockTableName("delta_t", "delta_t~1", 1, false, false, true).withDelta();
+                    final TableToken deltaToken = rw.lockTableName("delta_t", "delta_t~1", 1, false, false, true);
                     TestUtils.createTable(tm, configuration, ColumnType.VERSION, 1, deltaToken);
                     writeTxnLogPackStart(ff, path, deltaToken.getDirName(), 1L);
-                    rw.registerName(deltaToken);
+                    rw.registerName(deltaToken, TableModeState.DeltaRuns.INSTANCE);
                     rw.dropTable(deltaToken);
 
                     // Simulate ApplyWal2TableJob.cleanDroppedTableDirectory deleting _meta and _txn while txn_seq survives.
@@ -970,16 +971,16 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     final ReverseTableMapItem rwDropped = rw.getReverseMapItemByDirName("delta_t~1");
                     Assert.assertNotNull(rwDropped);
                     Assert.assertTrue(rwDropped.isDropped());
-                    Assert.assertTrue("dropped Delta token must retain isDelta across reload", rwDropped.getToken().isDelta());
+                    Assert.assertTrue("dropped Delta token must retain isDelta across reload", rw.getTableModeState(rwDropped.getToken()).isDelta());
 
                     final ReverseTableMapItem roDropped = ro.getReverseMapItemByDirName("delta_t~1");
                     Assert.assertNotNull(roDropped);
                     Assert.assertTrue(roDropped.isDropped());
-                    Assert.assertTrue("RO registry must retain isDelta on dropped Delta token", roDropped.getToken().isDelta());
+                    Assert.assertTrue("RO registry must retain isDelta on dropped Delta token", ro.getTableModeState(roDropped.getToken()).isDelta());
 
                     final TableToken live = rw.getTableToken("delta_t");
                     Assert.assertEquals("delta_t~2", live.getDirName());
-                    Assert.assertFalse("recreated non-Delta table must not inherit isDelta", live.isDelta());
+                    Assert.assertFalse("recreated non-Delta table must not inherit isDelta", rw.getTableModeState(live).isDelta());
                 }
 
                 // Delete txn_seq/_txnlog on delta_t~1 and reload from compacted tables.d.1 to prove
@@ -989,11 +990,12 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     store.lock();
                     final ConcurrentHashMap<TableToken> forward = new ConcurrentHashMap<>();
                     final ConcurrentHashMap<ReverseTableMapItem> reverse = new ConcurrentHashMap<>();
-                    store.reload(forward, reverse, null);
+                    final ConcurrentHashMap<TableModeState> modes = new ConcurrentHashMap<>();
+                    store.reload(forward, reverse, modes, null);
                     final ReverseTableMapItem item = reverse.get("delta_t~1");
                     Assert.assertNotNull(item);
                     Assert.assertTrue(item.isDropped());
-                    Assert.assertTrue("compacted tables.d.1 must preserve isDelta without _txnlog", item.getToken().isDelta());
+                    Assert.assertTrue("compacted tables.d.1 must preserve isDelta without _txnlog", modes.get("delta_t~1").isDelta());
                 }
 
                 // 2. Legacy flags==0 OPERATION_ADD -> OPERATION_REMOVE (both with _meta intact and with _meta deleted),
@@ -1045,13 +1047,13 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     Assert.assertTrue("Part 2 reload must compact tables.d.0 into tables.d.1",
                             ff.exists(path.of(configuration.getDbRoot()).concat(TABLE_REGISTRY_NAME_FILE).put(".1").$()));
                     Assert.assertTrue("legacy flags==0 drop with _meta intact must recover isDelta",
-                            rw.getReverseMapItemByDirName(legacyWithMeta).getToken().isDelta());
+                            isDroppedDelta(rw, legacyWithMeta));
                     Assert.assertTrue("legacy flags==0 drop without _meta must recover isDelta",
-                            rw.getReverseMapItemByDirName(legacyNoMeta).getToken().isDelta());
+                            isDroppedDelta(rw, legacyNoMeta));
                     Assert.assertTrue("remove-only Delta dir must recover isDelta from _txnlog",
-                            rw.getReverseMapItemByDirName(orphanDelta).getToken().isDelta());
+                            isDroppedDelta(rw, orphanDelta));
                     Assert.assertFalse("remove-only non-Delta WAL dir must stay isDelta=false",
-                            rw.getReverseMapItemByDirName(orphanWal).getToken().isDelta());
+                            isDroppedDelta(rw, orphanWal));
                 }
 
                 // Remove _txnlog from legacyNoMeta and orphanDelta before reloading from compacted tables.d.1
@@ -1060,10 +1062,10 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(orphanDelta).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$()));
                 try (TableNameRegistryRW rw = new TableNameRegistryRW(engine, flagResolver)) {
                     rw.reload();
-                    Assert.assertTrue(rw.getReverseMapItemByDirName(legacyWithMeta).getToken().isDelta());
-                    Assert.assertTrue(rw.getReverseMapItemByDirName(legacyNoMeta).getToken().isDelta());
-                    Assert.assertTrue(rw.getReverseMapItemByDirName(orphanDelta).getToken().isDelta());
-                    Assert.assertFalse(rw.getReverseMapItemByDirName(orphanWal).getToken().isDelta());
+                    Assert.assertTrue(isDroppedDelta(rw, legacyWithMeta));
+                    Assert.assertTrue(isDroppedDelta(rw, legacyNoMeta));
+                    Assert.assertTrue(isDroppedDelta(rw, orphanDelta));
+                    Assert.assertFalse(isDroppedDelta(rw, orphanWal));
                 }
             }
         });
@@ -1129,7 +1131,7 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString())
             )) {
                 store.lock();
-                store.reload(new ConcurrentHashMap<>(1), new ConcurrentHashMap<>(1), null);
+                store.reload(new ConcurrentHashMap<>(1), new ConcurrentHashMap<>(1), null, null);
                 store.writeEntry(new TableToken("tab1", "tab1~1", null, 1, true, false, false), OPERATION_ADD);
             }
 
@@ -1334,6 +1336,12 @@ public class TableNameRegistryTest extends AbstractCairoTest {
             Assert.assertFalse(tt3.isWal());
             Assert.assertTrue(engine.verifyTableName("tab3").isWal());
         });
+    }
+
+    private static boolean isDroppedDelta(TableNameRegistry registry, CharSequence dirName) {
+        final ReverseTableMapItem item = registry.getReverseMapItemByDirName(dirName);
+        Assert.assertTrue(item.isDropped());
+        return registry.getTableModeState(item.getToken()).isDelta();
     }
 
     private static void writeRawRegistryEntry(

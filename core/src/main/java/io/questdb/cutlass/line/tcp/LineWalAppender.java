@@ -90,7 +90,7 @@ public class LineWalAppender implements QuietCloseable {
                 return;
             } catch (MetadataChangedException e) {
                 // Each retry finds at least one more of the line's new columns in a Delta table that others also change.
-                if (retryCount == maxMetadataChangeRetries + (tud.getWriter().getTableToken().isDelta() ? parser.getEntityCount() : 0)) {
+                if (retryCount == maxMetadataChangeRetries + (tud.isDeltaWriter() ? parser.getEntityCount() : 0)) {
                     throw CairoException.nonCritical().put("metadata changed too many times during WAL append");
                 }
             } catch (CairoException e) {

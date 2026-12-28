@@ -116,7 +116,7 @@ public class RecoveryCoordinator {
                 if (!token.isWal() || token.isView()) {
                     continue;
                 }
-                if (token.isDelta()) {
+                if (engine.getTableModeState(token).isDelta()) {
                     repairDeltaMetadata(token, src, dst);
                 }
                 if (!hasAnchor(token, dir)) {
@@ -127,6 +127,21 @@ public class RecoveryCoordinator {
                     // Before anything below reads _meta, finish the _todo_ repair of a metadata swap that a
                     // crash interrupted. TableWriter performs it on open, which comes after this pass.
                     repairInterruptedMetaSwap(token, src, dst);
+                    // If a crash landed after _meta swapped to DELTA_RUNS while a pre-switch WAL save
+                    // point was still on disk, strip ONLY the pre-switch WAL manifests so recovery never
+                    // rewinds _meta/_txn back to WAL mode. Valid post-switch DELTA_RUNS save points remain
+                    // intact so adaptive recovery replays Delta operations cleanly.
+                    if (engine.getTableModeState(token).isDelta() || isDeltaTableMeta(token, src)) {
+                        tablePath(dir, token);
+                        final int rootLen = dir.size();
+                        if (DurableEpochManifest.removePreSwitchWalManifests(configuration, dir, rootLen, token.getTableId())) {
+                            LOG.info().$("table is in Delta mode, removed leftover pre-switch WAL adaptive save point [table=").$(token).I$();
+                        }
+                        if (!DurableEpochManifest.exists(ff, dir, rootLen)) {
+                            unpinEpoch(engine, token);
+                            continue;
+                        }
+                    }
                     // A table converting to non-WAL keeps its save point: the conversion replays its WAL
                     // from it first.
                     if (recoverTable(token, src, dir) && !adaptiveInstance && !isConversionToNonWalPending(token, dir)) {
@@ -247,6 +262,24 @@ public class RecoveryCoordinator {
         } catch (CairoException e) {
             return false;
         }
+    }
+
+    private boolean isDeltaMetaFile(Path metaPath) {
+        final long fd = ff.openRO(metaPath.$());
+        if (fd < 0) {
+            return false;
+        }
+        try {
+            return ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_VERSION) == TableUtils.META_FORMAT_VERSION_DELTA
+                    && ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_WRITE_MODE) == TableWriteMode.DELTA_RUNS;
+        } finally {
+            ff.close(fd);
+        }
+    }
+
+    private boolean isDeltaTableMeta(TableToken token, Path scratch) {
+        tablePath(scratch, token).concat(TableUtils.META_FILE_NAME);
+        return isDeltaMetaFile(scratch);
     }
 
     private boolean isLiveTxnSavedByOtherGeneration(
@@ -519,7 +552,7 @@ public class RecoveryCoordinator {
                     if (i > 0) {
                         src.trimTo(prevLen).put('.').put(i);
                     }
-                    if (readMetadataVersion(src) == metadataVersion) {
+                    if (readMetadataVersion(src) == metadataVersion && isDeltaMetaFile(src)) {
                         restorePreviousMeta(token, src, dst);
                         break;
                     }

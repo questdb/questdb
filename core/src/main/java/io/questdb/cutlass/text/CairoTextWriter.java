@@ -36,6 +36,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -409,7 +410,7 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     // Only a Delta table limits the bytes of a transaction. That limit says nothing about the value or row that met it.
     private boolean isDeltaOutOfMemory(Exception e) {
-        return writer.getTableToken().isDelta() && CairoException.isCairoOomError(e);
+        return writer.getWriteMode() == TableWriteMode.DELTA_RUNS && CairoException.isCairoOomError(e);
     }
 
     private void logError(long line, int i, DirectUtf8Sequence dus) {
