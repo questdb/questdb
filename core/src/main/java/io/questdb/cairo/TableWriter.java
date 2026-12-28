@@ -8676,7 +8676,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             MemoryMA m = columns.getQuick(i);
             if (m != null) {
                 try {
-                    m.close(truncate);
+                    m.close(truncate && !engine.isDurabilityFailed());
                 } catch (Throwable th) {
                     closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
                 }
@@ -11204,7 +11204,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         assert !truncate || distressed || assertColumnPositionIncludeWalLag();
         Throwable closeError = deferredFatal;
         try {
-            freeColumns(truncate & !distressed & !engine.isDurabilityFailed());
+            freeColumns(truncate & !distressed);
         } catch (Throwable th) {
             if (engine.isDataSyncFailureFatal(th)) {
                 distressed = true;

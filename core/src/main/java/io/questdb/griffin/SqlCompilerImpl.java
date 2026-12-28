@@ -7219,12 +7219,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    try {
-                                        if (!engine.isDurabilityFailed()) {
-                                            engine.dropTableOrViewOrMatView(path, tableToken);
-                                        }
-                                    } finally {
-                                        engine.unlockTableName(tableToken);
+                                    if (!engine.isDurabilityFailed()) {
+                                        engine.dropTableOrViewOrMatView(path, tableToken);
                                     }
                                     if (engine.isDurabilityFailed() && !(e instanceof CairoError)) {
                                         engine.throwIfDurabilityFailed();
