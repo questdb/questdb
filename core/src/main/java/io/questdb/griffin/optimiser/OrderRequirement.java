@@ -224,13 +224,6 @@ final class OrderRequirement implements Mutable {
     }
 
     /**
-     * True when an aggregate without keys reads the plan through projections and filters.
-     */
-    boolean isSingleGroupInput() {
-        return isSingleGroupInput;
-    }
-
-    /**
      * Marks the plan as the input of a join step after the first, which reads it by random access when
      * {@code isRandomAccessRequired}.
      */

@@ -541,13 +541,18 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     public QueryEngine getRequestQueryEngine(CairoEngine engine) throws SqlException {
         if (requestQueryEngine == null) {
-            DirectUtf8Sequence name = getRequestHeader().getUrlParam(HttpConstants.URL_PARAM_QUERY_ENGINE);
-            requestQueryEngine = name == null || name.size() == 0
-                    ? engine.getConfiguration().getSqlQueryEngine()
-                    : QueryEngine.of(name.asAsciiCharSequence());
-            if (requestQueryEngine == null) {
+            final DirectUtf8Sequence name = getRequestHeader().getUrlParam(HttpConstants.URL_PARAM_QUERY_ENGINE);
+            final boolean isExplicit = name != null && name.size() > 0;
+            final QueryEngine parsed = isExplicit
+                    ? QueryEngine.of(name.asAsciiCharSequence())
+                    : engine.getConfiguration().getSqlQueryEngine();
+            if (parsed == null) {
                 throw SqlException.$(0, "invalid query_engine, expected legacy or batch");
             }
+            if (isExplicit && parsed == QueryEngine.BATCH && engine.getConfiguration().isSqlLegacyPlannerEnabled()) {
+                throw SqlException.$(0, "query_engine=batch is not supported while cairo.sql.legacy.planner.enabled=true");
+            }
+            requestQueryEngine = parsed;
         }
         return requestQueryEngine;
     }

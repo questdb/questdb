@@ -63,10 +63,6 @@ public final class NativeBindings {
         return fieldColumns.size();
     }
 
-    public int getSlotCount() {
-        return slots.size();
-    }
-
     public boolean isRandom() {
         return isRandom;
     }

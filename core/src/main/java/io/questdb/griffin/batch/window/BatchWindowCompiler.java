@@ -93,6 +93,14 @@ public final class BatchWindowCompiler {
     }
 
     /**
+     * Whether {@code call}'s frame ends before it starts (e.g. {@code ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING}),
+     * so every row sees an empty frame and evaluates to a constant without invoking a window kernel.
+     */
+    public static boolean isEmptyFrame(FunctionExpression call, WindowSpec spec, int timestampType) {
+        return WindowFrame.of(call, spec, timestampType).isEmpty();
+    }
+
+    /**
      * Whether rows leave the frame of a call again, one of more than a row.
      */
     public static boolean hasSlidingFrame(WindowPlan plan) {

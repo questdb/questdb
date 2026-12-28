@@ -47,6 +47,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -2077,19 +2078,30 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             final int castFromType = args != null ? args.getQuick(0).getDataType() : ColumnType.UNDEFINED;
             final FunctionExpression symbolText = symbolText(args);
             final BoundExpression symbol = symbolText != null ? symbolText.argumentAt(0) : null;
-            resolver.resolveCastOrOverloadBound(
-                    resolution,
-                    name,
-                    position,
-                    args,
-                    positions,
-                    literal,
-                    literalPosition,
-                    symbol,
-                    symbol != null && isSymbolTableStatic(symbol),
-                    ctx.planNodes,
-                    frame.executionContext
-            );
+            final boolean isBatch = frame.executionContext.getQueryEngine() == QueryEngine.BATCH;
+            if (isBatch && args != null && positions != null) {
+                checkBatchUnsupportedSubqueryCall(name, position, args, positions);
+            }
+            try {
+                resolver.resolveCastOrOverloadBound(
+                        resolution,
+                        name,
+                        position,
+                        args,
+                        positions,
+                        literal,
+                        literalPosition,
+                        symbol,
+                        symbol != null && isSymbolTableStatic(symbol),
+                        ctx.planNodes,
+                        frame.executionContext
+                );
+            } catch (SqlException ex) {
+                if (isBatch && args != null && positions != null) {
+                    throwBatchSubqueryDiagnosticIfApplicable(name, position, args, positions);
+                }
+                throw ex;
+            }
             final BoundExpression cast = resolution.getBoundCast();
             if (cast != null) {
                 assert args != null : "a CAST resolves with its arguments";
@@ -2104,6 +2116,60 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         resolver.coerceArgumentsBound(resolution, overload, position, name, args, positions, this, ctx.planNodes, frame.executionContext);
         captureImplicitConversionsBound(positions);
         return createBoundCall(overload, name, position, role, isSetOperation, positions);
+    }
+
+    private void checkBatchUnsupportedSubqueryCall(
+            CharSequence name,
+            int position,
+            ObjList<BoundExpression> args,
+            IntList positions
+    ) throws SqlException {
+        final int count = args.size();
+        if (SqlKeywords.isExistsKeyword(name) && count == 1 && args.getQuick(0) instanceof CursorExpression) {
+            throw SqlException.$(position, "EXISTS sub-query is not supported in this context");
+        }
+        if (SqlKeywords.isInKeyword(name) && count >= 2) {
+            for (int i = 1; i < count; i++) {
+                if (args.getQuick(i) instanceof CursorExpression cursor) {
+                    if (count == 2 && ColumnType.isSymbol(args.getQuick(0).getDataType())) {
+                        return;
+                    }
+                    if (count > 2) {
+                        throw SqlException.$(positions.getQuick(i), "scalar sub-query is not supported inside an IN list");
+                    }
+                    final OutputSchema cursorOutput = cursor.getPlan().getOutput();
+                    int visibleCount = 0;
+                    for (int j = 0, m = cursorOutput.getColumnCount(); j < m; j++) {
+                        if (cursorOutput.isVisible(j)) {
+                            visibleCount++;
+                        }
+                    }
+                    if (visibleCount != 1) {
+                        throw SqlException.$(positions.getQuick(1), "select must provide exactly one column");
+                    }
+                    throw SqlException.$(positions.getQuick(1), "IN (sub-query) is not supported in this context");
+                }
+            }
+        }
+    }
+
+    private void throwBatchSubqueryDiagnosticIfApplicable(
+            CharSequence name,
+            int position,
+            ObjList<BoundExpression> args,
+            IntList positions
+    ) throws SqlException {
+        final int count = args.size();
+        if ((SqlKeywords.isCastKeyword(name) || Chars.equals(name, "::")) && count == 2
+                && args.getQuick(0) instanceof CursorExpression) {
+            throw SqlException.$(positions.getQuick(0), "scalar sub-query is not supported inside CAST");
+        }
+        final boolean isAgg = isGroupBy(name);
+        for (int i = 0; i < count; i++) {
+            if (isAgg && args.getQuick(i) instanceof CursorExpression) {
+                throw SqlException.$(positions.getQuick(i), "scalar sub-query is not supported as an aggregate argument");
+            }
+        }
     }
 
     private BoundExpression createFilteredAggregate(

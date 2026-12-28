@@ -147,7 +147,6 @@ public final class BatchPlanGenerator {
     final IntervalAnalysis intervalAnalysis;
     final InstantiatedIntervalBounds intervalBounds;
     final IntervalExtractor intervals;
-    final CairoConfiguration mapConfiguration;
     final PlanTables planTables;
     public final LogicalPlanPrinter printer = new LogicalPlanPrinter();
     final StringSink sink = new StringSink();
@@ -229,13 +228,6 @@ public final class BatchPlanGenerator {
             @Nullable PlanHints planHints
     ) {
         this.configuration = configuration;
-        // legacy structure caps are not carried: the query memory limit bounds the maps of the batch engine
-        this.mapConfiguration = new CairoConfigurationWrapper(configuration) {
-            @Override
-            public int getSqlMapMaxResizes() {
-                return Integer.MAX_VALUE;
-            }
-        };
         this.functionInstantiator = functionInstantiator;
         this.functionSources = functionSources;
         this.expressionRewriter = expressionRewriter;
@@ -349,15 +341,7 @@ public final class BatchPlanGenerator {
      * The sub-query {@code subquery} of the plan whose execution {@code parent} builds, which shares the parent's
      * artifact cache, or of the live view input stages {@code parent} compiles: each consumer instantiates the plan the
      * parent's generation prepared for it, see {@link #prepareSubquery}, and a sub-query of the stages, which belong to
-     * no plan, generates whole.
-     */
-    public RecordCursorFactory generate(Subquery subquery, SqlExecutionContext executionContext, BatchPlanGenerator parent) throws SqlException {
-        return generate(subquery, executionContext, parent, false);
-    }
-
-    /**
-     * The sub-query {@code subquery}, as {@link #generate(Subquery, SqlExecutionContext, BatchPlanGenerator)} generates
-     * it. With {@code isPageFrameRead}, its consumer reads the page frames of its scan, see
+     * no plan, generates whole. With {@code isPageFrameRead}, its consumer reads the page frames of its scan, see
      * {@link SqlExecutionContext#isPageFrameRead()}, which the sub-query then reads through mapped pages rather than
      * explicit reads, see {@link ReadPathPolicy}.
      */

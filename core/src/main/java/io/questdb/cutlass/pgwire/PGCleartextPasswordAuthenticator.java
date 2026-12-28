@@ -295,7 +295,7 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
         responseSink.putInt(circuitBreaker.getSecret());
     }
 
-    private boolean parseOptions(String options) {
+    private @Nullable String parseOptions(String options) {
         boolean expectSetting = false;
         StringBuilder word = new StringBuilder();
         for (int i = 0, n = options.length(); i < n; ) {
@@ -325,11 +325,14 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
             if (option.startsWith("query_engine=")) {
                 QueryEngine engine = QueryEngine.of(option.substring("query_engine=".length()));
                 if (engine == null) {
-                    return false;
+                    return "invalid query_engine, expected legacy or batch";
+                }
+                if (engine == QueryEngine.BATCH && optionsListener.isLegacyPlannerEnabled()) {
+                    return "query_engine=batch is not supported while cairo.sql.legacy.planner.enabled=true";
                 }
                 optionsListener.setQueryEngine(engine);
             } else if (option.equals("query_engine")) {
-                return false;
+                return "invalid query_engine, expected legacy or batch";
             } else if (option.startsWith("statement_timeout=")) {
                 try {
                     optionsListener.setSqlTimeout(Numbers.parseLong(option.substring("statement_timeout=".length())));
@@ -338,7 +341,7 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
                 }
             }
         }
-        return true;
+        return null;
     }
 
     private void prepareErrorResponse(CharSequence errorMessage) {
@@ -516,10 +519,13 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
                 e.put(dus.of(valueLo, valueHi, false));
                 this.username = e.toImmutable();
             }
-            if (PGKeywords.isOptions(nameLo, nameHi - nameLo) && !parseOptions(dus.of(valueLo, valueHi, false).toString())) {
-                prepareErrorResponse("invalid query_engine, expected legacy or batch");
-                state = State.WRITE_AND_AUTH_FAILURE;
-                return;
+            if (PGKeywords.isOptions(nameLo, nameHi - nameLo)) {
+                final String optionsError = parseOptions(dus.of(valueLo, valueHi, false).toString());
+                if (optionsError != null) {
+                    prepareErrorResponse(optionsError);
+                    state = State.WRITE_AND_AUTH_FAILURE;
+                    return;
+                }
             }
             LOG.debug().$("property [name=").$(dus.of(nameLo, nameHi, false))
                     .$(", value=").$(dus.of(valueLo, valueHi, false))

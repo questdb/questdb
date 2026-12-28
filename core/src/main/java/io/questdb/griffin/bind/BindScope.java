@@ -167,10 +167,6 @@ final class BindScope implements Mutable {
         return aggregate;
     }
 
-    AggregateScope aggregateOrNull() {
-        return aggregate;
-    }
-
     /**
      * The largest room, in values, that a list, set or map of the scope or of one of its nested scopes has, which
      * {@link BindScopeStack#clear()} trims the scope by. The schemas trim themselves, see
@@ -216,32 +212,8 @@ final class BindScope implements Mutable {
         return cursor;
     }
 
-    boolean hasAggregateScope() {
-        return aggregate != null;
-    }
-
     boolean hasCursorNodes() {
         return cursor != null && cursor.nodes.size() > 0;
-    }
-
-    boolean hasCursorScope() {
-        return cursor != null;
-    }
-
-    boolean hasJoinScope() {
-        return join != null;
-    }
-
-    boolean hasNonTimestampReferenceIds() {
-        return nonTimestampReferenceIds != null;
-    }
-
-    boolean hasOrderOutputIndexes() {
-        return orderOutputIndexes != null;
-    }
-
-    boolean hasOuterScope() {
-        return outer != null;
     }
 
     /**
@@ -253,40 +225,8 @@ final class BindScope implements Mutable {
         return outer != null && outer.scopes.size() > outer.correlationScopeCount;
     }
 
-    boolean hasPivotScope() {
-        return pivot != null;
-    }
-
-    boolean hasReferenceScope() {
-        return referenceScope != null;
-    }
-
     boolean hasReferenceScopeColumns() {
         return referenceScope != null && referenceScope.getColumnCount() > 0;
-    }
-
-    boolean hasSampleByScope() {
-        return sampleBy != null;
-    }
-
-    boolean hasSelectAliasIndexes() {
-        return selectAliasIndexes != null;
-    }
-
-    boolean hasSubstitutionScope() {
-        return substitution != null;
-    }
-
-    boolean hasTranslatingAliases() {
-        return translatingAliases != null;
-    }
-
-    boolean hasTranslatingCopyIds() {
-        return translatingCopyIds != null;
-    }
-
-    boolean hasWindowScope() {
-        return window != null;
     }
 
     boolean isNonTimestampReference(int columnId) {
@@ -301,10 +241,6 @@ final class BindScope implements Mutable {
         if (join == null) {
             join = new JoinScope();
         }
-        return join;
-    }
-
-    JoinScope joinOrNull() {
         return join;
     }
 
@@ -334,10 +270,6 @@ final class BindScope implements Mutable {
         if (pivot == null) {
             pivot = new PivotScope();
         }
-        return pivot;
-    }
-
-    PivotScope pivotOrNull() {
         return pivot;
     }
 
@@ -391,10 +323,6 @@ final class BindScope implements Mutable {
         return substitution;
     }
 
-    SubstitutionScope substitutionOrNull() {
-        return substitution;
-    }
-
     /**
      * The most values that a list, set or map of the scope or of one of its nested scopes held at once since the
      * previous call, see {@link Trimmable#takePeakSize()}, which {@link BindScopeStack#clear()} trims
@@ -415,10 +343,6 @@ final class BindScope implements Mutable {
         if (window == null) {
             window = new WindowScope();
         }
-        return window;
-    }
-
-    WindowScope windowOrNull() {
         return window;
     }
 

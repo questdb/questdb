@@ -64,8 +64,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.IdentityHashMap;
-
 /**
  * Decomposes mixed master+slave aggregates in a {@link WindowJoinPlan} into pure-slave aggregates
  * plus a post-join {@link ProjectPlan} computing the algebraic reconstruction, unlocking dense
@@ -101,7 +99,6 @@ import java.util.IdentityHashMap;
  * subquery-free, and infallible.
  */
 final class WindowJoinDecomposition implements OptimiserPass {
-    private static final int MAX_CACHED_FILTERED_DESCRIPTORS = 64;
     private static final int MAX_CASE_BRANCHES = 4;
     private static final int MAX_DEPTH = 6;
     private static final int MAX_RECONSTRUCTED_NODES = 256;
@@ -114,7 +111,6 @@ final class WindowJoinDecomposition implements OptimiserPass {
     private final CharacterStore characterStore;
     private final CairoConfiguration configuration;
     private final OptimiserContext context;
-    private final IdentityHashMap<FunctionFactoryDescriptor, FunctionFactoryDescriptor> filteredDescriptors = new IdentityHashMap<>();
     private final ObjList<BoundExpression> filterConjuncts = new ObjList<>();
     private final ObjList<BoundExpression> masterFilterConjuncts = new ObjList<>();
     private final OutputSchema origOutput = new OutputSchema();
@@ -397,24 +393,6 @@ final class WindowJoinDecomposition implements OptimiserPass {
 
     private static boolean hasSubquery(@Nullable BoundExpression expression) {
         return expression != null && !expression.walk(NO_SUBQUERY);
-    }
-
-    private static FunctionFactoryDescriptor unwrapBaseOverload(FunctionExpression call) {
-        FunctionFactoryDescriptor overload = call.getOverload();
-        while (overload.getImplementation() instanceof FilteredAggregateFactory filter) {
-            overload = filter.getBase();
-        }
-        return overload;
-    }
-
-    private static int filterLayerCount(FunctionExpression call) {
-        int count = 0;
-        FunctionFactoryDescriptor overload = call.getOverload();
-        while (overload.getImplementation() instanceof FilteredAggregateFactory filter) {
-            overload = filter.getBase();
-            count++;
-        }
-        return count;
     }
 
     private @Nullable BoundExpression bindAdditiveAvg(
@@ -879,12 +857,12 @@ final class WindowJoinDecomposition implements OptimiserPass {
     private @Nullable BoundExpression decomposeAggregate(FunctionExpression agg) throws SqlException {
         final int pos = agg.getPosition();
         final int targetType = agg.getDataType();
-        final FunctionFactoryDescriptor baseOverload = unwrapBaseOverload(agg);
+        final FunctionFactoryDescriptor baseOverload = OptimiserContext.baseAggregateOverload(agg);
         final AggregateLowering.Family family = baseOverload.getAggregateLowering();
         if (family == null || agg.isVolatile() || SqlExecutionRequirements.isObserved(agg) || hasSubquery(agg)) {
             return null;
         }
-        final int filterLayers = filterLayerCount(agg);
+        final int filterLayers = OptimiserContext.aggregateFilterCount(agg);
         final int baseArgCount = agg.getArgumentCount() - filterLayers;
 
         // Rule 1: FILTER (WHERE cond) splitting into pure-master L and pure-slave R.
@@ -1413,14 +1391,14 @@ final class WindowJoinDecomposition implements OptimiserPass {
             return null;
         }
         if (scalarOp == ScalarLowering.Operation.CASE) {
-            final FunctionFactoryDescriptor overload = baseRef != null ? unwrapBaseOverload(baseRef) : aggOverloadPlaceholder(family, expr.getDataType(), pos);
+            final FunctionFactoryDescriptor overload = baseRef != null ? OptimiserContext.baseAggregateOverload(baseRef) : aggOverloadPlaceholder(family, expr.getDataType(), pos);
             if (overload == null) {
                 return null;
             }
             return decomposeCase(baseRef != null ? baseRef : op, overload, family, baseArgCount, op, slaveFilter, targetType, pos, depth);
         }
         if (scalarOp == ScalarLowering.Operation.SWITCH) {
-            final FunctionFactoryDescriptor overload = baseRef != null ? unwrapBaseOverload(baseRef) : aggOverloadPlaceholder(family, expr.getDataType(), pos);
+            final FunctionFactoryDescriptor overload = baseRef != null ? OptimiserContext.baseAggregateOverload(baseRef) : aggOverloadPlaceholder(family, expr.getDataType(), pos);
             if (overload == null) {
                 return null;
             }
@@ -1825,7 +1803,7 @@ final class WindowJoinDecomposition implements OptimiserPass {
         if (ColumnType.isArray(agg.getDataType())) {
             return true;
         }
-        final FunctionFactoryDescriptor baseOverload = unwrapBaseOverload(agg);
+        final FunctionFactoryDescriptor baseOverload = OptimiserContext.baseAggregateOverload(agg);
         final AggregateLowering.Family family = baseOverload.getAggregateLowering();
         if (family == null) {
             return true;
@@ -1838,7 +1816,7 @@ final class WindowJoinDecomposition implements OptimiserPass {
                 // fall through to inspect base arguments
             }
         }
-        final int baseArgCount = agg.getArgumentCount() - filterLayerCount(agg);
+        final int baseArgCount = agg.getArgumentCount() - OptimiserContext.aggregateFilterCount(agg);
         for (int i = 0; i < baseArgCount; i++) {
             if (ColumnType.isArray(agg.argumentAt(i).getDataType())) {
                 return true;
@@ -2011,17 +1989,6 @@ final class WindowJoinDecomposition implements OptimiserPass {
         return probe != null && probe.isAggregate() ? probe.getOverload() : null;
     }
 
-    private FunctionFactoryDescriptor filteredDescriptor(FunctionFactoryDescriptor base) throws SqlException {
-        FunctionFactoryDescriptor descriptor = filteredDescriptors.get(base);
-        if (descriptor == null) {
-            descriptor = new FunctionFactoryDescriptor(new FilteredAggregateFactory(base));
-            if (filteredDescriptors.size() < MAX_CACHED_FILTERED_DESCRIPTORS) {
-                filteredDescriptors.put(base, descriptor);
-            }
-        }
-        return descriptor;
-    }
-
     private @Nullable BoundExpression finishConditionalResult(@Nullable BoundExpression result, int expectedType, int pos) throws SqlException {
         if (result == null) {
             return null;
@@ -2123,8 +2090,8 @@ final class WindowJoinDecomposition implements OptimiserPass {
                 || !SqlExecutionRequirements.isComputedAhead(call)) {
             return false;
         }
-        final int filterLayers = filterLayerCount(call);
-        final FunctionFactoryDescriptor baseOverload = unwrapBaseOverload(call);
+        final int filterLayers = OptimiserContext.aggregateFilterCount(call);
+        final FunctionFactoryDescriptor baseOverload = OptimiserContext.baseAggregateOverload(call);
         if (baseOverload.getAggregateLowering() == null) {
             return false;
         }
@@ -2513,7 +2480,7 @@ final class WindowJoinDecomposition implements OptimiserPass {
         }
         return planNodes.functions.next().ofFiltered(
                 baseAgg,
-                filteredDescriptor(baseAgg.getOverload()),
+                context.filteredDescriptor(baseAgg.getOverload()),
                 context.getRewriter().copy(slaveFilter)
         );
     }

@@ -70,13 +70,6 @@ public final class PhysicalScanInput extends PhysicalSegmentInput {
     private @Nullable Handle<TableScan> tableScanHandle;
 
     /**
-     * Every row of {@code scan}, which the drivers {@code choice} chose read. Takes {@code scan}.
-     */
-    public PhysicalScanInput(CairoConfiguration configuration, PhysicalTableScan scan, StageChoice choice) {
-        this(configuration, scan, null, BatchRuntime.BATCH_ROW_COUNT, choice);
-    }
-
-    /**
      * The rows of {@code scan} in batches of {@code batchRowCount} rows at most, which the drivers {@code choice} chose
      * read. {@code predicate}: the candidate predicate of a latest read through the index that the drivers' sources
      * evaluate, or null. Takes the physical nodes.
@@ -262,11 +255,5 @@ public final class PhysicalScanInput extends PhysicalSegmentInput {
     @Override
     protected void freeOwned() {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, predicate), scan));
-    }
-
-    @Override
-    public void requireFrames(ReadPathPolicy.Reason reason) {
-        checkDescribing();
-        scan.getReadPath().require(reason);
     }
 }

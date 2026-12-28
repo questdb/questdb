@@ -673,7 +673,7 @@ public class KeptTimeJoinsTest extends AbstractKeptMemoryTest {
 
     @Override
     void assertPlan(String sql, String plan) {
-        TestUtils.assertContains(plan, sql.contains("count() c") ? "FusedHorizonAggregate" : "Join");
+        TestUtils.assertContains(plan, sql.contains("count() c") && !sql.contains("GROUP BY a.k") ? "FusedHorizonAggregate" : "Join");
         if (sql.equals(BATCH_SPLICE_JOIN_SQL)) {
             Assert.assertFalse("expected BatchSpliceJoin without Splice Build:\n" + plan, plan.contains("Splice Build"));
         } else if (sql.equals(SUBQUERY_SPLICE_STORE_SQL)) {

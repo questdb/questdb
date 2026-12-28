@@ -293,12 +293,6 @@ public final class PlanToFactoryRules {
         return plan instanceof ProjectPlan project && projectionFactory(project) == ProjectionFactory.WINDOW ? (WindowPlan) project.getChild() : null;
     }
 
-    /** See {@link LogicalPlans#windowRecordSources}. */
-    public static void windowRecordSources(WindowPlan plan, @Nullable ProjectPlan projection, int inputCount,
-                                           IntList sources, IntList inputPositions, @Nullable IntList functionPositions) {
-        LogicalPlans.windowRecordSources(plan, projection, inputCount, sources, inputPositions, functionPositions);
-    }
-
     /**
      * The window join under a column-only projection of its output, which the window join factory builds; null
      * otherwise.
@@ -332,13 +326,6 @@ public final class PlanToFactoryRules {
             }
         }
         return true;
-    }
-
-    /**
-     * See {@link LogicalPlans#hasFilteredScanInput}.
-     */
-    public static boolean hasNativeFilterInput(LogicalPlan plan) {
-        return LogicalPlans.hasFilteredScanInput(plan);
     }
 
     /**

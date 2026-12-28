@@ -911,7 +911,6 @@ pub extern "C" fn qdb_time_create_horizon_agg_grouping(
     horizon_spec: *const Shared<HorizonSpec>,
     mode: i32,
     driver_count: i32,
-    expected_groups: i64,
     allocator: *const QdbAllocator,
 ) -> i64 {
     // SAFETY: Java passes live shared specs and allocator.
@@ -920,13 +919,11 @@ pub extern "C" fn qdb_time_create_horizon_agg_grouping(
             let horizon_spec = live(horizon_spec, "horizon spec")?;
             let mode = SinkMode::from_code(mode)?;
             let drivers = size(driver_count as i64, "driver count")?.max(1);
-            let expected = non_negative(expected_groups, "expected groups")? as u64;
             HorizonGrouping::new(
                 Arc::clone(&group_spec.value),
                 Arc::clone(&horizon_spec.value),
                 mode,
                 drivers,
-                expected,
                 allocator,
             )
         })

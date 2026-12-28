@@ -63,37 +63,12 @@ public final class PhysicalJoinBuild extends PhysicalNode<JoinBuild> {
     // a GROUP BY that may read the rows by their numbers, or null
     private @Nullable BuildRowNumbers numbers;
 
-    public PhysicalJoinBuild(Subplan input, @Nullable Handle<? extends SideChoice> sides, ObjList<JoinSpec> specs, boolean isGate) {
-        this(input, sides, specs, isGate, null);
-    }
-
     /**
      * The build of the rows of {@code input} for the join of {@code specs}, or of the side that {@code sides} gives it,
      * unless null, for the first or the second of them, see {@link JoinBuild}. {@code isGate}: the build is that of an
      * OUTER CROSS step, and no row passes the RIGHT or FULL step whose marks it reads while the build is empty, see
      * {@link io.questdb.griffin.plan.logical.JoinKind#OUTER_CROSS}. Takes {@code input}.
      */
-    public PhysicalJoinBuild(
-            Subplan input,
-            @Nullable Handle<? extends SideChoice> sides,
-            ObjList<JoinSpec> specs,
-            boolean isGate,
-            @Nullable ObjList<RuntimeFilterSpec> runtimeFilters
-    ) {
-        this(input, sides, specs, isGate, runtimeFilters, specs.getQuick(0).isMasterBuilt());
-    }
-
-    public PhysicalJoinBuild(
-            Subplan input,
-            @Nullable Handle<? extends SideChoice> sides,
-            ObjList<JoinSpec> specs,
-            boolean isGate,
-            @Nullable ObjList<RuntimeFilterSpec> runtimeFilters,
-            boolean isDefaultMasterBuilt
-    ) {
-        this(input, sides, specs, isGate, runtimeFilters, isDefaultMasterBuilt, false, false);
-    }
-
     public PhysicalJoinBuild(
             Subplan input,
             @Nullable Handle<? extends SideChoice> sides,

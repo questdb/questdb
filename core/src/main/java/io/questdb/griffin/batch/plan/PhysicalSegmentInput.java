@@ -31,7 +31,6 @@ import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.agg.GroupSpec;
 import io.questdb.griffin.batch.agg.PhysicalHashGroupsInput;
 import io.questdb.griffin.batch.scan.PhysicalScanInput;
-import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -76,12 +75,6 @@ public abstract class PhysicalSegmentInput extends PhysicalNode<SegmentInput> {
      * Tells the input the stages that the drivers of its segment run over its rows, once the plan describes them all.
      */
     public void feed(ObjList<PhysicalOperator<?>> stages) {
-    }
-
-    /**
-     * Keeps the scans of the input, if any, on the mapped frames of their tables, which {@code reason} requires.
-     */
-    public void requireFrames(ReadPathPolicy.Reason reason) {
     }
 
     /**

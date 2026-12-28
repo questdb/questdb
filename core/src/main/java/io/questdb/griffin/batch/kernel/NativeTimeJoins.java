@@ -113,7 +113,6 @@ public final class NativeTimeJoins {
     // fused HORIZON JOIN + GROUP BY sink modes
     public static final int HORIZON_AGG_MODE_DIRECT_SINGLE = 0;
     public static final int HORIZON_AGG_MODE_DIRECT_OFFSET = 1;
-    public static final int HORIZON_AGG_MODE_KEYED_HASH = 2;
     // fused HORIZON JOIN + GROUP BY stage description (HorizonAggStageDesc)
     public static final int HORIZON_AGG_STAGE_KIND_OFFSET = 0;
     public static final int HORIZON_AGG_STAGE_STATE_SLOT_OFFSET = 4;
@@ -192,7 +191,7 @@ public final class NativeTimeJoins {
     private static final MethodHandle CREATE_ASOF = NativeCalls.bind("qdb_time_create_asof", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_HORIZON = NativeCalls.bind("qdb_time_create_horizon", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_HORIZON_AGG_DRIVER = NativeCalls.bind("qdb_time_create_horizon_agg_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
-    private static final MethodHandle CREATE_HORIZON_AGG_GROUPING = NativeCalls.bind("qdb_time_create_horizon_agg_grouping", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_HORIZON_AGG_GROUPING = NativeCalls.bind("qdb_time_create_horizon_agg_grouping", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
     private static final MethodHandle CREATE_HORIZON_SPEC = NativeCalls.bind("qdb_time_create_horizon_spec", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_RIGHT = NativeCalls.bind("qdb_time_create_right", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_RIGHT_DRIVER = NativeCalls.bind("qdb_time_create_right_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
@@ -795,9 +794,9 @@ public final class NativeTimeJoins {
 
     // ---- Fused HORIZON JOIN + GROUP BY ----
 
-    public static long createHorizonAggGrouping(long groupSpec, long horizonSpec, int mode, int driverCount, long expectedGroups, long allocator) {
+    public static long createHorizonAggGrouping(long groupSpec, long horizonSpec, int mode, int driverCount, long allocator) {
         try {
-            return NativeCalls.check((long) CREATE_HORIZON_AGG_GROUPING.invokeExact(groupSpec, horizonSpec, mode, driverCount, expectedGroups, allocator));
+            return NativeCalls.check((long) CREATE_HORIZON_AGG_GROUPING.invokeExact(groupSpec, horizonSpec, mode, driverCount, allocator));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

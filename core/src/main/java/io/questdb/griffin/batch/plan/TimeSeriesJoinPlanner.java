@@ -43,15 +43,11 @@ import io.questdb.griffin.batch.expr.ExpressionPlanData;
 import io.questdb.griffin.batch.expr.InputProjection;
 import io.questdb.griffin.batch.expr.NativeExpression;
 import io.questdb.griffin.batch.join.FusedHorizonGroups;
-import io.questdb.griffin.batch.join.JoinKeyColumns;
-import io.questdb.griffin.batch.join.JoinScan;
 import io.questdb.griffin.batch.join.JoinStepRules;
 import io.questdb.griffin.batch.join.PhysicalFusedHorizonAggregate;
 import io.questdb.griffin.batch.join.PhysicalTimeBuild;
-import io.questdb.griffin.batch.join.TimeRight;
 import io.questdb.griffin.batch.join.TimeSide;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
-import io.questdb.griffin.codegen.ProjectionFactoryGenerator;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -59,16 +55,12 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
-import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
-import io.questdb.griffin.plan.logical.SetOperationKind;
-import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -159,57 +151,6 @@ final class TimeSeriesJoinPlanner {
         return generator.driven(rows, base, state.chain.size() - 1);
     }
 
-    private static @Nullable PhysicalTimeBuild.Bound bound(DriverRows rows, LogicalPlan left, int timeColumnId, LogicalPlan right, long lead) {
-        final int timestampIndex = PhysicalProperties.timestampIndex(right);
-        if (rows.isFannedOut() || rows.isShared()) {
-            return null;
-        }
-        final int leftTimeType = boundedTimeType(left, timeColumnId);
-        return leftTimeType >= 0 && PhysicalProperties.isOrdered(right, timestampIndex, PhysicalProperties.ScanDirection.FORWARD, OrderProof.NONE)
-                ? new PhysicalTimeBuild.Bound(lead, leftTimeType, right.getOutput().getColumnType(timestampIndex)) : null;
-    }
-
-    private static int boundedTimeType(LogicalPlan plan, int columnId) {
-        while (true) {
-            switch (plan) {
-                case FilterPlan filter -> plan = filter.getChild();
-                case ProjectPlan project -> {
-                    final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
-                    if (column == null || column.isCast()) {
-                        return -1;
-                    }
-                    plan = project.getChild();
-                    columnId = column.getColumnId();
-                }
-                case ScanPlan scan -> {
-                    final int timestampIndex = scan.getOutput().getTimestampIndex();
-                    return timestampIndex >= 0 && scan.getOutput().getColumnId(timestampIndex) == columnId
-                            && scan.getNativeTimestampColumnId() == columnId
-                            ? scan.getOutput().getColumnType(timestampIndex) : -1;
-                }
-                case SetOperationPlan union when union.getOperation() == SetOperationKind.UNION_ALL && !union.isMerged() -> {
-                    final int index = union.getOutput().getColumnIndexById(columnId);
-                    if (index < 0) {
-                        return -1;
-                    }
-                    final int leftType = boundedTimeType(union.getLeft(), union.getLeft().getOutput().getColumnId(index));
-                    if (leftType < 0) {
-                        return -1;
-                    }
-                    final int rightType = boundedTimeType(union.getRight(), union.getRight().getOutput().getColumnId(index));
-                    return rightType == leftType ? leftType : -1;
-                }
-                default -> {
-                    return -1;
-                }
-            }
-        }
-    }
-
-    private static int checkColumn(@Nullable BoundExpression check, @Nullable InputProjection left) {
-        return check != null && left != null ? left.add(check, ColumnType.BOOLEAN, "check") : -1;
-    }
-
     private static boolean guardsFilter(@Nullable BoundExpression condition, FunctionExpression call, int argumentCount) {
         if (condition != null) {
             for (int i = 0; i < argumentCount; i++) {
@@ -250,14 +191,6 @@ final class TimeSeriesJoinPlanner {
                 && !ColumnType.isSymbol(fn.argumentAt(0).getDataType());
     }
 
-    private static boolean isSelection(ProjectPlan project) {
-        final int timestampIndex = PhysicalProperties.timestampIndex(project);
-        final int inputTimestampIndex = PhysicalProperties.timestampIndex(project.getChild());
-        return timestampIndex >= 0 && inputTimestampIndex >= 0 && !LogicalPlans.isComputedProjection(project)
-                && project.getExpressions().getQuick(timestampIndex) instanceof ColumnExpression column
-                && column.getColumnId() == project.getChild().getOutput().getColumnId(inputTimestampIndex);
-    }
-
     /**
      * Whether the consumer of the rows of {@code join} joins them: a filter, a bound or an argument of an aggregate runs
      * on one thread, or waits.
@@ -280,19 +213,6 @@ final class TimeSeriesJoinPlanner {
         return false;
     }
 
-    private static IntList pick(IntList columns, IntList places) {
-        final int count = places.size();
-        final IntList picked = new IntList(count);
-        for (int i = 0; i < count; i++) {
-            picked.add(columns.getQuick(places.getQuick(i)));
-        }
-        return picked;
-    }
-
-    private static @Nullable ProjectPlan selection(LogicalPlan input) {
-        return PlanRules.joinInput(input) instanceof ProjectPlan project && isSelection(project) ? project : null;
-    }
-
     private static boolean tracesToHorizonOffset(HorizonJoinPlan horizon, ObjList<LogicalPlan> intermediates, BoundExpression key) {
         if (!(key instanceof ColumnExpression col) || col.isCast() || ColumnType.tagOf(key.getDataType()) != ColumnType.LONG) {
             return false;
@@ -310,50 +230,6 @@ final class TimeSeriesJoinPlanner {
         }
         final int offsetColumnId = horizon.getOutput().getColumnId(horizon.getMaster().getOutput().getColumnCount());
         return colId == offsetColumnId;
-    }
-
-    private TimeSide addSlave(DriverRows rows, LogicalPlan input, IntList outputColumns, ObjList<JoinKey> keys, @Nullable BoundExpression check,
-                              InputProjection left, OutputSchema leftOutput, @Nullable PhysicalTimeBuild.Bound bound) throws SqlException {
-        final int step = rows.addStep();
-        final ScanPlan scan = searchedTable(input);
-        if (scan != null) {
-            return tableSlave(scan, input, outputColumns, check, left, leftOutput, keys);
-        }
-        final DriverRows slaveRows = DriverRows.of(generator, generator.rowsInDrivers(input), input, state.parallelism().getDrivers());
-        final Subplan collected = Subplan.ofBuild(slaveRows);
-        final TimeRight right;
-        final PhysicalTimeBuild build;
-        try {
-            final RecordMetadata metadata = collected.metadata();
-            final JoinKeyColumns resolved = JoinKeyColumns.ofTime(keys, leftOutput, left, input.getOutput(), metadata, null);
-            right = TimeRight.of(metadata, resolved, checkColumn(check, left), outputColumns);
-            build = new PhysicalTimeBuild(collected, right, null, bound);
-        } catch (Throwable th) {
-            Misc.free(collected, th);
-            throw th;
-        }
-        rows.addBuild(step, build);
-        build.show(new ExplainNode("Ordered Build")
-                .workers(build.isParallel() ? state.parallelism().getDrivers() : 1)
-                .output(input.getOutput()));
-        return new TimeSide.Build(build, right);
-    }
-
-    private boolean hasRuntimeFilterTargetsUpTo(LogicalPlan top, ScanPlan scan) {
-        final RuntimeFilterRegistry rfs = state.runtimeFilters;
-        if (rfs == null) {
-            return false;
-        }
-        LogicalPlan cur = top;
-        while (true) {
-            if (rfs.hasTargets(cur)) {
-                return true;
-            }
-            if (cur == scan || cur.inputCount() != 1) {
-                return false;
-            }
-            cur = cur.inputAt(0);
-        }
     }
 
     private void horizonMetadata(HorizonJoinPlan horizon, RecordMetadata masterMetadata, GenericRecordMetadata metadata, ExplainNode node) {
@@ -374,53 +250,6 @@ final class TimeSeriesJoinPlanner {
         metadata.add(new TableColumnMetadata(horizon.getHorizonAlias() + ".offset", ColumnType.LONG));
         metadata.add(new TableColumnMetadata(horizon.getHorizonAlias() + ".timestamp", timestampType));
         metadata.setTimestampIndex(masterTimestamp);
-    }
-
-    private @Nullable ScanPlan searchedTable(LogicalPlan input) {
-        final ProjectPlan selection = selection(input);
-        final ScanPlan scan = JoinStepRules.scanUnderFilter(PlanRules.joinInput(selection != null ? selection.getChild() : input));
-        return scan != null && JoinStepRules.isAscendingProbeScan(scan) && scan.getOutput().getTimestampIndex() >= 0
-                && JoinStepRules.isReplayableExpression(scan.getResidual()) && !generator.planTables.of(scan).hasParquetConvertedColumns()
-                && !generator.sharedResults.isSharedUpTo(input, scan)
-                && !hasRuntimeFilterTargetsUpTo(input, scan) ? scan : null;
-    }
-
-    private TimeSide.Table tableSlave(
-            ScanPlan scan,
-            LogicalPlan input,
-            IntList outputColumns,
-            @Nullable BoundExpression check,
-            InputProjection left,
-            OutputSchema leftOutput,
-            ObjList<JoinKey> keys
-    ) throws SqlException {
-        final JoinScan table = generator.segments.scan(scan);
-        TimeSide.Table side = null;
-        try {
-            final RecordMetadata scanned = table.getMetadata();
-            final ProjectPlan selection = selection(input);
-            final GenericRecordMetadata selected = selection != null ? new GenericRecordMetadata() : null;
-            final IntList columns = selection != null ? new IntList() : null;
-            if (selection != null) {
-                ProjectionFactoryGenerator.selectColumns(selection, scanned, selected, columns);
-            }
-            final RecordMetadata metadata = selection != null ? selected : scanned;
-            final JoinKeyColumns resolved = JoinKeyColumns.ofTime(keys, leftOutput, left, input.getOutput(), scanned, columns);
-            final TimeRight right = TimeRight.of(scanned, resolved, checkColumn(check, left), columns != null ? pick(columns, outputColumns) : outputColumns);
-            final ExplainNode node = table.show(generator.explainer.explainScan(scan, scan.getResidual(), state.context().isOverriddenIntrinsics(scan.getTableToken())));
-            side = TimeSide.Table.of(generator.configuration, table, scan.getResidual(), scan.getOutput(), right, metadata, columns, state.scope());
-            if (side.getDictionaryConjuncts().size() > 0) {
-                node.predicate("dictionary filter", generator.printer.conjunctionText(side.getDictionaryConjuncts()));
-            }
-            return side;
-        } catch (Throwable th) {
-            if (side != null) {
-                Misc.free(side, th);
-            } else {
-                Misc.free(table, th);
-            }
-            throw th;
-        }
     }
 
     /**
@@ -521,12 +350,10 @@ final class TimeSeriesJoinPlanner {
         final int sinkMode;
         if (groupingExprs.size() == 0) {
             sinkMode = NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE;
-        } else if (hasMergesInOrder) {
-            return null;
-        } else if (groupingExprs.size() == 1 && tracesToHorizonOffset(horizon, intermediates, groupingExprs.getQuick(0))) {
+        } else if (!hasMergesInOrder && groupingExprs.size() == 1 && tracesToHorizonOffset(horizon, intermediates, groupingExprs.getQuick(0))) {
             sinkMode = NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_OFFSET;
         } else {
-            sinkMode = NativeTimeJoins.HORIZON_AGG_MODE_KEYED_HASH;
+            return null;
         }
 
         // 3. Build and validate all post-horizon native expression stages on OutputSchema BEFORE
@@ -569,7 +396,7 @@ final class TimeSeriesJoinPlanner {
             }
             if (!hasEarlyEnd) {
                 for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
-                    if (searchedTable(horizon.getSlaves().getQuick(i).getInput()) == null) {
+                    if (generator.timeSteps.searchedTable(horizon.getSlaves().getQuick(i).getInput()) == null) {
                         hasEarlyEnd = true;
                         break;
                     }
@@ -601,15 +428,15 @@ final class TimeSeriesJoinPlanner {
             final InputProjection left = new InputProjection(masterOutput, masterMetadata);
             final GenericRecordMetadata horizonMeta = new GenericRecordMetadata();
             final ExplainNode innerNode = new ExplainNode("FusedHorizonAggregate").output(horizon.getOutput());
-            innerNode.detail("mode", modeName(sinkMode));
+            innerNode.detail("mode", FusedHorizonGroups.FusedHorizonSpec.modeName(sinkMode));
             horizonMetadata(horizon, masterMetadata, horizonMeta, innerNode);
             final int timeColumnId = masterOutput.getColumnId(masterMetadata.getTimestampIndex());
             final IntList slaveColumnCounts = new IntList(horizon.getSlaves().size());
             for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
                 final HorizonJoinSlave step = horizon.getSlaves().getQuick(i);
-                final PhysicalTimeBuild.Bound bound = bound(rows, horizon.getMaster(), timeColumnId, step.getInput(), horizon.getOffsetValues().getLast());
+                final PhysicalTimeBuild.Bound bound = TimeStepPlanner.bound(rows, horizon.getMaster(), timeColumnId, step.getInput(), horizon.getOffsetValues().getLast());
                 final IntList columns = JoinStepLayout.outputColumns(step.getInput().getOutput(), horizon.getOutput());
-                final TimeSide slave = addSlave(rows, step.getInput(), columns, step.getKeys(), step.getKeyCheck(), left, masterOutput, bound);
+                final TimeSide slave = generator.timeSteps.addSlave(rows, step.getInput(), columns, step.getKeys(), step.getKeyCheck(), left, masterOutput, bound);
                 slaves.add(slave);
                 slaveColumnCounts.add(columns.size());
                 JoinStepLayout.addColumns(horizonMeta, slave.getMetadata(), columns, step.getAlias());
@@ -737,14 +564,6 @@ final class TimeSeriesJoinPlanner {
         final boolean isBoundedNative = scan != null && !generator.planTables.of(scan).hasParquetPartitions();
         final long perMorsel = isBoundedNative ? pageMax : Math.max(pageMax, PARALLEL_TOKEN_UNBOUNDED_FLOOR);
         return (1L << 32) / perMorsel;
-    }
-
-    private static String modeName(int sinkMode) {
-        return switch (sinkMode) {
-            case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE -> "direct-single";
-            case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_OFFSET -> "direct-offset";
-            default -> "hash";
-        };
     }
 
     /**

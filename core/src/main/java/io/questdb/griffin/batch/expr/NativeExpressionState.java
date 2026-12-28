@@ -170,11 +170,6 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         return expression.canDeferOpen();
     }
 
-    /** Whether a row can evaluate before its consumer reads it, see {@link NativeExpression#canReadAhead}. */
-    public boolean canReadAhead() {
-        return expression.canReadAhead();
-    }
-
     /**
      * Evaluates the expressions over the rows of {@code input}, at most {@code rowCount}, and returns the rows that
      * completed: a value that fails is an error of its cell, and any other failure ends the columns at its row and

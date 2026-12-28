@@ -30,9 +30,11 @@ import io.questdb.griffin.FilteredAggregateFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountLongGroupByFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -49,6 +51,7 @@ public final class AggregateFilters {
     private static final FunctionFactoryDescriptor CASE;
     private static final FunctionFactoryDescriptor CAST_STR_TO_SYMBOL;
     private static final FunctionFactoryDescriptor COUNT_LONG;
+    private static final FunctionFactoryDescriptor NE_TIMESTAMP;
 
     private AggregateFilters() {
     }
@@ -126,10 +129,23 @@ public final class AggregateFilters {
     }
 
     /**
+     * Predicate {@code timestamp IS NOT NULL} for a TIMESTAMP or TIMESTAMP_NS column expression.
+     */
+    public static FunctionExpression isTimestampNotNull(BoundExpression timestamp, int position) {
+        final ObjList<BoundExpression> arguments = new ObjList<>(2);
+        arguments.add(timestamp);
+        arguments.add(new ConstantExpression().ofNullOfType(timestamp.getDataType(), position));
+        final IntList positions = new IntList(2);
+        positions.add(position);
+        positions.add(position);
+        return new FunctionExpression().of(NE_TIMESTAMP, arguments, positions, ColumnType.BOOLEAN, 0, position);
+    }
+
+    /**
      * As {@link #where}, cast back to SYMBOL so the aggregate receives a SYMBOL column without evaluating {@code value}
      * on rows that {@code predicate} rejects.
      */
-    static FunctionExpression whereSymbol(BoundExpression predicate, BoundExpression value, int position) {
+    public static FunctionExpression whereSymbol(BoundExpression predicate, BoundExpression value, int position) {
         final FunctionExpression guarded = where(predicate, value, position);
         final ObjList<BoundExpression> arguments = new ObjList<>(2);
         arguments.add(guarded);
@@ -166,6 +182,7 @@ public final class AggregateFilters {
             CASE = new FunctionFactoryDescriptor(new CaseFunctionFactory());
             CAST_STR_TO_SYMBOL = new FunctionFactoryDescriptor(new CastStrToSymbolFunctionFactory());
             COUNT_LONG = new FunctionFactoryDescriptor(new CountLongGroupByFunctionFactory());
+            NE_TIMESTAMP = new FunctionFactoryDescriptor(new NegatingFunctionFactory("!=", new EqTimestampFunctionFactory()));
         } catch (SqlException e) {
             throw new ExceptionInInitializerError(e);
         }

@@ -103,6 +103,14 @@ final class LateralBinder implements Mutable {
                 scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
             }
         }
+        return bindSubqueryPredicate(query, scope, executionContext);
+    }
+
+    /**
+     * Binds the query of a joined sub-query predicate over {@code scope} as its outer correlation scope without
+     * registering it in the statement's uncorrelated sub-query list.
+     */
+    LogicalPlan bindSubqueryPredicate(QueryModel query, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<OutputSchema> outerScopes = ctx.scope().outer().scopes;
         outerScopes.add(scope);
         try {

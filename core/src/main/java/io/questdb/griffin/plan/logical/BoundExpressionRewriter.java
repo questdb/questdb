@@ -97,6 +97,28 @@ public final class BoundExpressionRewriter implements Mutable {
         }
     };
     private final ObjectPool<OuterColumnExpression> outerColumns;
+    private final ExpressionMap outerColumnsMap = new ExpressionMap() {
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (leaf instanceof ColumnExpression column) {
+                final int index = outerColumnScope.getColumnIndexById(column.getColumnId());
+                if (index >= 0) {
+                    hasOuterColumnMapped = true;
+                    final OuterColumnExpression mapped = outerColumns.next().of(
+                            column.getColumnId(),
+                            column.getDataType(),
+                            column.getPosition(),
+                            outerColumnScope.isSymbolTableStatic(index)
+                    );
+                    mapped.copyFoldedSubqueriesFrom(column);
+                    return mapped;
+                }
+            } else if (leaf instanceof OuterColumnExpression) {
+                hasOuterColumnMapped = true;
+            }
+            return copyLeaf(leaf);
+        }
+    };
     private final ObjectPool<BindVariableExpression> parameters;
     private final ExpressionMap projectedOffsetUnwrap = new ExpressionMap() {
         @Override
@@ -128,11 +150,13 @@ public final class BoundExpressionRewriter implements Mutable {
     // the conjuncts other than the one removeConjunct() drops
     private final ConjunctTest otherConjuncts = this::isOtherConjunct;
     private BoundExpression foldedSubqueryTarget;
+    private boolean hasOuterColumnMapped;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
     // clear() leaves this unchanged; the caller that sets it resets it.
     private boolean isPreservingViewSubqueries;
     private boolean isReplacementPlaced;
+    private OutputSchema outerColumnScope;
     private BoundExpression removedConjunct;
 
     /**
@@ -200,7 +224,9 @@ public final class BoundExpressionRewriter implements Mutable {
         substitutedValue.clear();
         foldedSubqueryTarget = null;
         guardedFilterProbe.clear();
+        hasOuterColumnMapped = false;
         isReplacementPlaced = false;
+        outerColumnScope = null;
         removedConjunct = null;
     }
 
@@ -369,10 +395,6 @@ public final class BoundExpressionRewriter implements Mutable {
     public BoundExpression moveToColumnChecked(BoundExpression expression, int columnId, BoundExpression value) throws SqlException {
         isReplacementPlaced = false;
         return checkDepth(expression, substituteColumn0(expression, columnId, value), value.getPosition());
-    }
-
-    public BoundExpression newBooleanConstant(boolean value, int position) {
-        return constants.next().ofBoolean(value, position);
     }
 
     public ConstantExpression newBooleanConstant(boolean value, int position, @Nullable RequirementFact fact) {
@@ -651,6 +673,27 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public BoundExpression substituteProjection(BoundExpression expression, ProjectPlan projection) {
         return map(expression, projectionSubstitution.of(projection), true);
+    }
+
+    /**
+     * Whether the most recent {@link #toOuterColumns} call mapped any column of its scope or saw an existing outer column.
+     */
+    public boolean hasOuterColumnMapped() {
+        return hasOuterColumnMapped;
+    }
+
+    /**
+     * Copies {@code expression}, converting every {@link ColumnExpression} whose id belongs to {@code scope} into an
+     * {@link OuterColumnExpression} so the expression can evaluate inside a correlated sub-query over {@code scope}.
+     */
+    public BoundExpression toOuterColumns(BoundExpression expression, OutputSchema scope) {
+        hasOuterColumnMapped = false;
+        outerColumnScope = scope;
+        try {
+            return map(expression, outerColumnsMap, false);
+        } finally {
+            outerColumnScope = null;
+        }
     }
 
     /**

@@ -681,19 +681,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertQuery(q1)
                 .noLeakCheck()
                 .withBatchPlan("""
-                        ----------------------------------------------
-                        | Id | Operation          | Table  | Workers |
-                        ----------------------------------------------
-                        |  0 | Projection         |        |       1 |
-                        |* 1 | └─Filter           |        |       1 |
-                        |  2 |   └─Cross Join     |        |       1 |
-                        |  3 |     ├─Table Scan   | cpu_ts |       1 |
-                        |  4 |     └─Build        |        |       1 |
-                        |  5 |       └─Table Scan | cpu_ts |       1 |
-                        ----------------------------------------------
+                        --------------------------------------------------
+                        | Id | Operation              | Table  | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection             |        |       1 |
+                        |  1 | └─Window               |        |       1 |
+                        |  2 |   └─Projection         |        |       1 |
+                        |* 3 |     └─Filter           |        |       1 |
+                        |  4 |       └─Cross Join     |        |       1 |
+                        |  5 |         ├─Table Scan   | cpu_ts |       1 |
+                        |  6 |         └─Build        |        |       1 |
+                        |  7 |           └─Table Scan | cpu_ts |       1 |
+                        --------------------------------------------------
 
-                          0 - columns: [1 AS rank, t1.usage_system, t1.usage_system AS usage_system1]
-                          1 - filter: t1.ts > t2.ts
+                          0 - columns: [rank, t1.usage_system, t1.usage_system AS usage_system1]
+                          1 - functions: [rank()]
+                              frame: range between unbounded preceding and current row
+                          2 - columns: [t1.usage_system]
+                          3 - filter: t1.ts > t2.ts
                         """)
                 .assertsPlan("""
                         Window
@@ -10989,11 +10994,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY timestamp DESC""")
                     .fails(56, "Invalid column");
 
-            assertQuery("""
+            final String castSubquerySql = """
                     SELECT * FROM trades
                     WHERE timestamp = CAST((SELECT max(timestamp) FROM "trades") AS LONG)
-                    ORDER BY timestamp DESC;""")
-                    .fails(39, "there is no matching function");
+                    ORDER BY timestamp DESC;""";
+            if (isBatchEngine()) {
+                assertQuery(castSubquerySql)
+                        .fails(45, "scalar sub-query is not supported inside CAST");
+            } else {
+                assertQuery(castSubquerySql)
+                        .fails(39, "there is no matching function");
+            }
         });
     }
 

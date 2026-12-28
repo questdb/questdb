@@ -425,13 +425,6 @@ final class BatchLazyProjection implements BatchView.DeferredProjection {
         }
     }
 
-    /**
-     * The symbol tables of the output columns, once open.
-     */
-    SymbolTableSource getSymbolTableSource() {
-        return top;
-    }
-
     @Override
     public boolean hasFilters() {
         return predicates.size() > 0;

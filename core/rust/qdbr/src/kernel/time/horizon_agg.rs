@@ -35,11 +35,8 @@
 //!   for `K == 1`, `Target::Numbered` for `K > 1`). Emits only seen offsets in deterministic
 //!   ascending `h.offset` order with 0 merge tasks on 1 thread and parallel chunk/state merge on
 //!   multiple threads.
-//! - [`SinkMode::KeyedHash`]: general grouping keys (`t.sym, h.offset`, `p.venue, h.offset`,
-//!   `timestamp_floor(h.timestamp)`, etc.), feeding directly into [`GroupDriver::push`] +
-//!   [`Grouping`].
 //!
-//! All three modes share [`GroupReader`] verbatim via [`GroupPart`].
+//! Both modes share [`GroupReader`] verbatim via [`GroupPart`].
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
@@ -82,8 +79,6 @@ pub enum SinkMode {
     DirectSingle = 0,
     /// Single grouping key referencing `h.offset` directly.
     DirectOffset = 1,
-    /// General grouping keys backed by hash `Grouping`.
-    KeyedHash = 2,
 }
 
 impl SinkMode {
@@ -91,7 +86,6 @@ impl SinkMode {
         match code {
             0 => Ok(Self::DirectSingle),
             1 => Ok(Self::DirectOffset),
-            2 => Ok(Self::KeyedHash),
             _ => Err(KernelError::invalid(format!(
                 "invalid horizon aggregate sink mode: {code}"
             ))),
@@ -879,7 +873,6 @@ impl HorizonGrouping {
         horizon_spec: Arc<HorizonSpec, QdbAllocator>,
         mode: SinkMode,
         drivers: usize,
-        expected_groups: u64,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
         let inner = match mode {
@@ -893,20 +886,6 @@ impl HorizonGrouping {
             }
             SinkMode::DirectOffset => {
                 GroupingInner::Direct(DirectGrouping::new(group_spec, horizon_spec, allocator)?)
-            }
-            SinkMode::KeyedHash => {
-                if spec_merges_in_order(&group_spec) {
-                    return Err(KernelError::invalid(
-                        "KeyedHash fused mode does not support merges_in_order aggregates",
-                    ));
-                }
-                GroupingInner::Standard(Grouping::new(
-                    group_spec,
-                    drivers,
-                    expected_groups,
-                    0,
-                    allocator,
-                )?)
             }
         };
         Ok(Self { mode, inner })
@@ -1049,14 +1028,6 @@ impl HorizonAggDriver {
                     horizon_spec.offsets().len(),
                     allocator,
                 )?)
-            }
-            SinkMode::KeyedHash => {
-                if spec_merges_in_order(&group_spec) {
-                    return Err(KernelError::invalid(
-                        "KeyedHash driver does not support merges_in_order aggregates",
-                    ));
-                }
-                SinkDriver::Standard(GroupDriver::new(group_spec, allocator)?)
             }
         };
 
@@ -1734,7 +1705,6 @@ mod tests {
             Arc::clone(&h_spec),
             SinkMode::DirectSingle,
             1,
-            1,
             &alloc,
         )
         .unwrap();
@@ -1820,7 +1790,6 @@ mod tests {
                 Arc::clone(&h_spec),
                 SinkMode::DirectOffset,
                 2,
-                k as u64,
                 &alloc,
             )
             .unwrap();
@@ -2016,7 +1985,6 @@ mod tests {
             Arc::clone(&h_spec),
             SinkMode::DirectOffset,
             1,
-            2,
             &alloc,
         )
         .unwrap();
@@ -2062,7 +2030,6 @@ mod tests {
             Arc::clone(&h_spec),
             SinkMode::DirectOffset,
             1,
-            2,
             &alloc,
         )
         .unwrap();
@@ -2153,7 +2120,6 @@ mod tests {
             Arc::clone(&h_spec),
             SinkMode::DirectOffset,
             2,
-            2,
             &alloc,
         )
         .unwrap();
@@ -2226,7 +2192,9 @@ mod tests {
     }
 
     #[test]
-    fn yield_preemption_and_keyed_hash_mode() {
+    fn yield_preemption_and_rejects_removed_hash_mode() {
+        assert!(SinkMode::from_code(2).is_err());
+
         let tas = TestAllocatorState::new();
         let alloc = tas.allocator();
         let (r_spec, right) = build_collected_right(&[1, 2], &[100, 100], &[10.0, 20.0], &alloc);
@@ -2242,9 +2210,8 @@ mod tests {
             condition: None,
             position: 0,
         }];
-        // Mode B (KeyedHash): GROUP BY key (col 1), offset (col 2)
         let g_spec = Arc::try_new_in(
-            GroupSpec::new(&[(1, SqlType::INT), (2, SqlType::LONG)], &calls, &alloc).unwrap(),
+            GroupSpec::new(&[(2, SqlType::LONG)], &calls, &alloc).unwrap(),
             alloc.clone(),
         )
         .unwrap();
@@ -2252,16 +2219,15 @@ mod tests {
         let grouping = HorizonGrouping::new(
             Arc::clone(&g_spec),
             Arc::clone(&h_spec),
-            SinkMode::KeyedHash,
+            SinkMode::DirectOffset,
             1,
-            400,
             &alloc,
         )
         .unwrap();
         let mut driver = HorizonAggDriver::new(
             Arc::clone(&h_spec),
             Arc::clone(&g_spec),
-            SinkMode::KeyedHash,
+            SinkMode::DirectOffset,
             2,
             &[],
             &alloc,
@@ -2289,19 +2255,15 @@ mod tests {
         assert_eq!(driver.expanded_rows(), (n * 200) as u64);
         complete_grouping(&grouping, std::slice::from_mut(&mut driver));
         let rows = read_all_rows(&grouping, &alloc);
-        assert_eq!(rows.len(), 400);
+        assert_eq!(rows.len(), 200);
         for row in rows {
-            assert_eq!(row[2], (n / 2) as i64);
+            assert_eq!(row[1], n as i64);
         }
     }
 
     #[test]
     fn oom_breach_leaks_zero_bytes_all_modes() {
-        for mode in [
-            SinkMode::DirectSingle,
-            SinkMode::DirectOffset,
-            SinkMode::KeyedHash,
-        ] {
+        for mode in [SinkMode::DirectSingle, SinkMode::DirectOffset] {
             for limit in [256usize, 1_024, 4_096, 16_384, 65_536] {
                 let tas = TestAllocatorState::new();
                 tas.set_mem_rss_limit(limit);
@@ -2364,7 +2326,6 @@ mod tests {
                         let keys: &[(u32, SqlType)] = match mode {
                             SinkMode::DirectSingle => &[],
                             SinkMode::DirectOffset => &[(2, SqlType::LONG)],
-                            SinkMode::KeyedHash => &[(1, SqlType::INT), (2, SqlType::LONG)],
                         };
                         let g_spec =
                             Arc::try_new_in(GroupSpec::new(keys, &calls, &alloc)?, alloc.clone())?;
@@ -2373,7 +2334,6 @@ mod tests {
                             Arc::clone(&h_spec),
                             mode,
                             1,
-                            16,
                             &alloc,
                         )?;
                         let mut driver = HorizonAggDriver::new(
@@ -2505,7 +2465,6 @@ mod tests {
                 Arc::clone(&h_spec),
                 SinkMode::DirectOffset,
                 1,
-                2,
                 &alloc,
             )
             .unwrap();
@@ -2556,7 +2515,6 @@ mod tests {
                 Arc::clone(&g_spec_cross),
                 Arc::clone(&h_spec),
                 SinkMode::DirectOffset,
-                2,
                 2,
                 &alloc,
             )
@@ -2741,7 +2699,6 @@ mod tests {
                 Arc::clone(&h_spec),
                 SinkMode::DirectOffset,
                 1,
-                1,
                 &alloc,
             )
             .unwrap();
@@ -2892,7 +2849,6 @@ mod tests {
                 Arc::clone(&h_spec),
                 SinkMode::DirectOffset,
                 2,
-                offsets.len() as u64,
                 &alloc,
             )
             .unwrap();
@@ -3005,7 +2961,6 @@ mod tests {
                     std::ptr::null(),
                     0,
                     1,
-                    0,
                     alloc_ptr,
                 ) < 0
             );
@@ -3087,13 +3042,13 @@ mod tests {
             let shared_g0 = Held::new_for_test(Arc::clone(&g_spec_no_key), alloc.clone());
 
             assert!(
-                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 99, 1, 0, alloc_ptr) < 0
+                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 2, 1, alloc_ptr) < 0
             );
             assert!(
-                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 1, -1, 0, alloc_ptr) < 0
+                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 99, 1, alloc_ptr) < 0
             );
             assert!(
-                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 1, 1, -5, alloc_ptr) < 0
+                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 1, -1, alloc_ptr) < 0
             );
             assert!(
                 qdb_time_create_horizon_agg_driver(
@@ -3147,12 +3102,12 @@ mod tests {
                 .collect();
 
             let g_handle =
-                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 1, 1, 2, alloc_ptr);
+                qdb_time_create_horizon_agg_grouping(&shared_g, &shared_h, 1, 1, alloc_ptr);
             assert!(g_handle > 0);
             let g_ptr = g_handle as *mut Held<HorizonGrouping>;
 
             let g0_handle =
-                qdb_time_create_horizon_agg_grouping(&shared_g0, &shared_h, 0, 1, 1, alloc_ptr);
+                qdb_time_create_horizon_agg_grouping(&shared_g0, &shared_h, 0, 1, alloc_ptr);
             assert!(g0_handle > 0);
             let g0_ptr = g0_handle as *mut Held<HorizonGrouping>;
 

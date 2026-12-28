@@ -27,6 +27,10 @@ package io.questdb.cutlass.pgwire;
 import io.questdb.griffin.QueryEngine;
 
 public interface OptionsListener {
+    default boolean isLegacyPlannerEnabled() {
+        return false;
+    }
+
     void setQueryEngine(QueryEngine queryEngine);
 
     void setSqlTimeout(long sqlTimeout);

@@ -40,52 +40,44 @@ public final class BatchTraits {
     /**
      * Consumes its input before it emits, in an order of its own, or declares nothing more.
      */
-    public static final BatchTraits BLOCKING = new BatchTraits(Rows.BLOCKING, false, false, null, false, Evaluation.IN_ORDER, false, -1, false, false, false, false);
+    public static final BatchTraits BLOCKING = new BatchTraits(Rows.BLOCKING, 0, null, Evaluation.IN_ORDER, -1);
     public static final int COMPUTED = -1;
-    private static final BatchTraits EXPANDING_ROWS = new BatchTraits(Rows.EXPANDING, true, false, null, false, Evaluation.IN_ORDER, false, -1, false, false, false, false);
-    private static final BatchTraits SAME_ROWS = new BatchTraits(Rows.SAME, true, false, null, false, Evaluation.IN_ORDER, false, -1, false, false, false, false);
-    private static final BatchTraits SUBSET_ROWS = new BatchTraits(Rows.SUBSET, true, false, null, false, Evaluation.IN_ORDER, false, -1, false, false, false, false);
+    // the output rows keep the order of the input rows they come from
+    private static final int ORDER_PRESERVING = 1;
+    // every output column is an input column: the operator selects rows or columns and computes no value
+    private static final int SELECTION = 1 << 1;
+    // the operator reads rows of an input other than the one it executes over
+    private static final int SECOND_INPUT = 1 << 2;
     // a second run over the same input gives the same output, computes no column and has no observable effect
-    private final boolean canReplay;
+    private static final int REPLAY = 1 << 3;
+    // the operator passes its consumer's demand on to its input, see BatchOperator#demand
+    private static final int DEMAND_TRANSPARENT = 1 << 4;
+    // the operator may end its output before its input ends, see BatchOperator#execute and BatchOperator#prepareInput
+    private static final int EARLY_END = 1 << 5;
+    // the second input has the columns of the input rows, whose ids the operator passes on
+    private static final int FETCH = 1 << 6;
+    // the operator writes arrays, of which a few may take megabytes
+    private static final int WRITING_ARRAYS = 1 << 7;
+    private static final BatchTraits EXPANDING_ROWS = new BatchTraits(Rows.EXPANDING, ORDER_PRESERVING, null, Evaluation.IN_ORDER, -1);
+    private static final BatchTraits SAME_ROWS = new BatchTraits(Rows.SAME, ORDER_PRESERVING, null, Evaluation.IN_ORDER, -1);
+    private static final BatchTraits SUBSET_ROWS = new BatchTraits(Rows.SUBSET, ORDER_PRESERVING, null, Evaluation.IN_ORDER, -1);
     // which rows the operator may evaluate before others
     private final Evaluation evaluation;
-    // the operator may end its output before its input ends, see BatchOperator#execute and BatchOperator#prepareInput
-    private final boolean hasEarlyEnd;
-    // the operator reads rows of an input other than the one it executes over
-    private final boolean hasSecondInput;
-    // per output column, the input column it carries unchanged, or COMPUTED; null when isSelection keeps every input
+    private final int flags;
+    // per output column, the input column it carries unchanged, or COMPUTED; null when SELECTION keeps every input
     // column at its index, or no output column is an input column
     private final @Nullable IntList inputColumns;
-    // the operator passes its consumer's demand on to its input, see BatchOperator#demand
-    private final boolean isDemandTransparent;
-    // the second input has the columns of the input rows, whose ids the operator passes on
-    private final boolean isFetch;
-    // the output rows keep the order of the input rows they come from
-    private final boolean isOrderPreserving;
-    // every output column is an input column: the operator selects rows or columns and computes no value
-    private final boolean isSelection;
-    // the operator writes arrays, of which a few may take megabytes
-    private final boolean isWritingArrays;
     // the bytes the operator writes per output row, -1 when it cannot tell
     private final long ownedRowBytes;
     // how the output rows map to the input rows
     private final Rows rows;
 
-    private BatchTraits(Rows rows, boolean isOrderPreserving, boolean isSelection, @Nullable IntList inputColumns, boolean hasSecondInput,
-                        Evaluation evaluation, boolean canReplay, long ownedRowBytes, boolean isDemandTransparent, boolean hasEarlyEnd,
-                        boolean isFetch, boolean isWritingArrays) {
+    private BatchTraits(Rows rows, int flags, @Nullable IntList inputColumns, Evaluation evaluation, long ownedRowBytes) {
         this.rows = rows;
-        this.isOrderPreserving = isOrderPreserving;
-        this.isSelection = isSelection;
+        this.flags = flags;
         this.inputColumns = inputColumns != null ? new IntList(inputColumns) : null;
-        this.hasSecondInput = hasSecondInput;
         this.evaluation = evaluation;
-        this.canReplay = canReplay;
         this.ownedRowBytes = ownedRowBytes;
-        this.isDemandTransparent = isDemandTransparent;
-        this.hasEarlyEnd = hasEarlyEnd;
-        this.isFetch = isFetch;
-        this.isWritingArrays = isWritingArrays;
     }
 
     /**
@@ -114,15 +106,14 @@ public final class BatchTraits {
     }
 
     public boolean canReplay() {
-        return canReplay;
+        return hasFlag(REPLAY);
     }
 
     /**
      * These traits, and the operator passes its consumer's demand on to its input, see {@link BatchOperator#demand}.
      */
     public BatchTraits demandTransparent() {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes, true,
-                hasEarlyEnd, isFetch, isWritingArrays);
+        return withFlag(DEMAND_TRANSPARENT, true);
     }
 
     /**
@@ -130,24 +121,21 @@ public final class BatchTraits {
      * {@code FINISHED} or {@code INPUT_DONE}, or {@link BatchOperator#prepareInput} returns false.
      */
     public BatchTraits earlyEnd() {
-        return earlyEnd(true);
+        return withFlag(EARLY_END, true);
     }
 
     /**
      * These traits, and with {@code hasEarlyEnd} the early end of {@link #earlyEnd()}.
      */
     public BatchTraits earlyEnd(boolean hasEarlyEnd) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return withFlag(EARLY_END, hasEarlyEnd);
     }
 
     @Override
     public boolean equals(Object o) {
-        return this == o || o instanceof BatchTraits that && rows == that.rows && isOrderPreserving == that.isOrderPreserving
-                && isSelection == that.isSelection && Objects.equals(inputColumns, that.inputColumns) && hasSecondInput == that.hasSecondInput
-                && evaluation == that.evaluation && canReplay == that.canReplay && ownedRowBytes == that.ownedRowBytes
-                && isDemandTransparent == that.isDemandTransparent && hasEarlyEnd == that.hasEarlyEnd && isFetch == that.isFetch
-                && isWritingArrays == that.isWritingArrays;
+        return this == o || o instanceof BatchTraits that && rows == that.rows && flags == that.flags
+                && Objects.equals(inputColumns, that.inputColumns) && evaluation == that.evaluation
+                && ownedRowBytes == that.ownedRowBytes;
     }
 
     public Evaluation evaluation() {
@@ -158,33 +146,30 @@ public final class BatchTraits {
      * These traits, and the operator may evaluate its rows as {@code evaluation} tells.
      */
     public BatchTraits evaluation(Evaluation evaluation) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return evaluation == this.evaluation ? this : new BatchTraits(rows, flags, inputColumns, evaluation, ownedRowBytes);
     }
 
     /**
      * These traits, and the operator reads the columns of its input rows elsewhere, by the ids of the rows, which it passes on.
      */
     public BatchTraits fetch() {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, true, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, true, isWritingArrays);
+        return withFlag(SECOND_INPUT | FETCH, true);
     }
 
     public boolean hasEarlyEnd() {
-        return hasEarlyEnd;
+        return hasFlag(EARLY_END);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return Objects.hash(rows, flags, inputColumns, evaluation, ownedRowBytes);
     }
 
     /**
      * Whether the operator reads rows of an input other than the one it executes over, see {@link #secondInput()}.
      */
     boolean hasSecondInput() {
-        return hasSecondInput;
+        return hasFlag(SECOND_INPUT);
     }
 
     /**
@@ -194,7 +179,7 @@ public final class BatchTraits {
         if (inputColumns != null) {
             return column >= 0 && column < inputColumns.size() ? inputColumns.getQuick(column) : COMPUTED;
         }
-        return isSelection ? column : COMPUTED;
+        return hasFlag(SELECTION) ? column : COMPUTED;
     }
 
     /**
@@ -202,23 +187,22 @@ public final class BatchTraits {
      * selection keeps every input column at its index, or no output column is an input column.
      */
     public BatchTraits inputColumns(@Nullable IntList inputColumns) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return new BatchTraits(rows, flags, inputColumns, evaluation, ownedRowBytes);
     }
 
     public boolean isDemandTransparent() {
-        return isDemandTransparent;
+        return hasFlag(DEMAND_TRANSPARENT);
     }
 
     /**
      * Whether the output rows are input rows in input order, with the ids that these have: a stream, or a fetch of their columns.
      */
     public boolean isKeepingRowIds() {
-        return isStream() || isFetch && isOrderPreserving;
+        return isStream() || hasFlag(FETCH | ORDER_PRESERVING);
     }
 
     public boolean isSelection() {
-        return isSelection;
+        return hasFlag(SELECTION);
     }
 
     /**
@@ -226,7 +210,21 @@ public final class BatchTraits {
      * or a limit. Such an operator passes on the ids of its input rows and the native pages their columns read.
      */
     public boolean isStream() {
-        return (rows == Rows.SAME || rows == Rows.SUBSET) && isOrderPreserving && !hasSecondInput;
+        return (rows == Rows.SAME || rows == Rows.SUBSET) && hasFlag(ORDER_PRESERVING) && !hasFlag(SECOND_INPUT);
+    }
+
+    /**
+     * Whether the operator writes values for the rows of a batch as it reads them, so what it writes grows with the batch.
+     */
+    boolean isWriting() {
+        return rows != Rows.BLOCKING && !hasFlag(SELECTION) && ownedRowBytes != 0;
+    }
+
+    /**
+     * Whether the operator writes arrays, see {@link #writingArrays}.
+     */
+    boolean isWritingArrays() {
+        return hasFlag(WRITING_ARRAYS);
     }
 
     public long ownedRowBytes() {
@@ -238,37 +236,21 @@ public final class BatchTraits {
      * observable effect but the error of a row that fails.
      */
     public BatchTraits replay() {
-        return replay(true);
+        return withFlag(REPLAY, true);
     }
 
     /**
      * These traits, and with {@code canReplay} the replay of {@link #replay()}.
      */
     public BatchTraits replay(boolean canReplay) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
-    }
-
-    /**
-     * Whether the operator writes values for the rows of a batch as it reads them, so what it writes grows with the batch.
-     */
-    boolean isWriting() {
-        return rows != Rows.BLOCKING && !isSelection && ownedRowBytes != 0;
-    }
-
-    /**
-     * Whether the operator writes arrays, see {@link #writingArrays}.
-     */
-    boolean isWritingArrays() {
-        return isWritingArrays;
+        return withFlag(REPLAY, canReplay);
     }
 
     /**
      * These traits, and the operator writes {@code ownedRowBytes} bytes per output row, -1 when it cannot tell.
      */
     public BatchTraits rowBytes(long ownedRowBytes) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return ownedRowBytes == this.ownedRowBytes ? this : new BatchTraits(rows, flags, inputColumns, evaluation, ownedRowBytes);
     }
 
     public Rows rows() {
@@ -280,8 +262,7 @@ public final class BatchTraits {
      * join.
      */
     public BatchTraits secondInput() {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, true, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return withFlag(SECOND_INPUT, true);
     }
 
     /**
@@ -289,15 +270,14 @@ public final class BatchTraits {
      * value.
      */
     public BatchTraits selection() {
-        return selection(true);
+        return withFlag(SELECTION, true);
     }
 
     /**
      * These traits, and with {@code isSelection} the selection of {@link #selection()}.
      */
     public BatchTraits selection(boolean isSelection) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return withFlag(SELECTION, isSelection);
     }
 
     /**
@@ -305,8 +285,16 @@ public final class BatchTraits {
      * query without a memory limit, too.
      */
     public BatchTraits writingArrays(boolean isWritingArrays) {
-        return new BatchTraits(rows, isOrderPreserving, isSelection, inputColumns, hasSecondInput, evaluation, canReplay, ownedRowBytes,
-                isDemandTransparent, hasEarlyEnd, isFetch, isWritingArrays);
+        return withFlag(WRITING_ARRAYS, isWritingArrays);
+    }
+
+    private boolean hasFlag(int bit) {
+        return (flags & bit) == bit;
+    }
+
+    private BatchTraits withFlag(int bit, boolean on) {
+        final int updated = on ? flags | bit : flags & ~bit;
+        return updated == flags ? this : new BatchTraits(rows, updated, inputColumns, evaluation, ownedRowBytes);
     }
 
     /**

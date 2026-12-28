@@ -6994,6 +6994,11 @@ public class SqlParser {
             return parseWith(lexer, executionContext, sqlParserCallback);
         }
 
+        if (io.questdb.griffin.SqlKeywords.isAnalyzeKeyword(tok)
+                && isExplainAnalyzeStatementAhead(lexer, lexer.lastTokenPosition() + tok.length(), false)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "EXPLAIN ANALYZE needs the batch query engine; disable cairo.sql.legacy.planner.enabled");
+        }
+
         if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok)) {
             throw SqlException.position(lexer.lastTokenPosition()).put(
                     "'create', 'format', 'insert', 'update', 'select' or 'with'"
@@ -7009,11 +7014,25 @@ public class SqlParser {
         CharSequence tok = tok(lexer, "'create', 'insert', 'update', 'select', 'with' or '('");
         if (Chars.equals(tok, '(')) {
             tok = tok(lexer, "'format'");
+            if (io.questdb.griffin.SqlKeywords.isAnalyzeKeyword(tok)) {
+                if (isExplainAnalyzeStatementAhead(lexer, lexer.lastTokenPosition() + tok.length(), true)) {
+                    throw SqlException.$(lexer.lastTokenPosition(), "EXPLAIN ANALYZE needs the batch query engine; disable cairo.sql.legacy.planner.enabled");
+                }
+                lexer.backTo(parenthesisPos, explainTok);
+                return ExplainModel.FORMAT_TEXT;
+            }
             if (isFormatKeyword(tok)) {
                 tok = tok(lexer, "'text' or 'json'");
                 if (isTextKeyword(tok) || isJsonKeyword(tok)) {
                     int format = isJsonKeyword(tok) ? ExplainModel.FORMAT_JSON : ExplainModel.FORMAT_TEXT;
                     tok = tok(lexer, "')'");
+                    if (Chars.equals(tok, ',')) {
+                        tok = tok(lexer, "explain option");
+                        if (io.questdb.griffin.SqlKeywords.isAnalyzeKeyword(tok)) {
+                            throw SqlException.$(lexer.lastTokenPosition(), "EXPLAIN ANALYZE needs the batch query engine; disable cairo.sql.legacy.planner.enabled");
+                        }
+                        throw SqlException.$((lexer.lastTokenPosition()), "unexpected explain option found");
+                    }
                     if (!Chars.equals(tok, ')')) {
                         throw SqlException.$((lexer.lastTokenPosition()), "unexpected explain option found");
                     }
@@ -7028,6 +7047,34 @@ public class SqlParser {
         } else {
             lexer.unparseLast();
             return ExplainModel.FORMAT_TEXT;
+        }
+    }
+
+    private boolean isExplainAnalyzeStatementAhead(GenericLexer lexer, int from, boolean isParenthesized) throws SqlException {
+        if (getVisibleTableTokenIfExists("analyze") == null) {
+            return true;
+        }
+        final GenericLexer lookahead = borrowLookaheadLexer(lexer.getContent(), from);
+        try {
+            if (isParenthesized) {
+                final CharSequence afterAnalyze = SqlUtil.fetchNext(lookahead);
+                if (afterAnalyze == null || !Chars.equals(afterAnalyze, ')')) {
+                    return true;
+                }
+            }
+            final CharSequence next = SqlUtil.fetchNext(lookahead);
+            return next != null && (isSelectKeyword(next)
+                    || isWithKeyword(next)
+                    || isCreateKeyword(next)
+                    || isInsertKeyword(next)
+                    || isUpdateKeyword(next)
+                    || isDropKeyword(next)
+                    || isAlterKeyword(next)
+                    || isRefreshKeyword(next)
+                    || Chars.equals(next, '(')
+                    || isDeclareKeyword(next) && isMarkedDeclarationAhead(lexer.getContent(), lookahead.lastTokenPosition() + next.length()));
+        } finally {
+            viewLexers.release(lookahead);
         }
     }
 

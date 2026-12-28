@@ -509,6 +509,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     @Override
+    public boolean isLegacyPlannerEnabled() {
+        return engine.getConfiguration().isSqlLegacyPlannerEnabled();
+    }
+
+    @Override
     public void setQueryEngine(QueryEngine queryEngine) {
         sqlExecutionContext.setQueryEngine(queryEngine);
     }

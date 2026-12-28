@@ -33,12 +33,15 @@ import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinGraph;
@@ -1415,6 +1418,113 @@ final class JoinBinder implements Mutable {
     }
 
     /**
+     * Resolves a nested {@code value IN (query)} below OR, NOT, or CASE over the block's bound source {@code scope}.
+     * Keeps uncorrelated SYMBOL column and explicit {@code ::SYMBOL} casts on the native {@code InSymbolCursorFunctionFactory}
+     * path (preserving SubqueryMerge and zero-copy TextSet). For all other cases, binds the inner query once and builds
+     * the logical mark-join aggregate directly over its bound plan.
+     */
+    private void resolveNestedIn(int index, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+        final ExpressionNode inNode = joinedSubqueries.getNode(index);
+        final ExpressionNode lhsNode = inNode.lhs;
+        final ExpressionNode queryNode = inNode.rhs;
+        final int pos = inNode.position;
+        final BoundExpression boundLhs = ctx.functionBinder.bindValue(lhsNode, scope, null, executionContext);
+        final boolean isSymbolCandidate = ColumnType.isSymbol(boundLhs.getDataType())
+                && (lhsNode.type == ExpressionNode.LITERAL || JoinedSubqueries.isExplicitSymbolCast(lhsNode));
+
+        final Subquery boundSubquery;
+        final LogicalPlan innerRoot;
+        final boolean isInnerCorrelated;
+        if (isSymbolCandidate) {
+            boundSubquery = ctx.functionBinder.bindValueSubquery(queryNode, scope, executionContext);
+            if (!boundSubquery.isCorrelated()) {
+                ctx.functionBinder.addValueSubquery(queryNode.queryModel, boundSubquery, -1);
+                joinedSubqueries.resolveKept(index);
+                return;
+            }
+            innerRoot = boundSubquery.getRoot();
+            isInnerCorrelated = true;
+        } else {
+            boundSubquery = null;
+            innerRoot = null;
+            isInnerCorrelated = false;
+        }
+
+        if (boundLhs.isVolatile() || LogicalPlans.isUnstableWithinExecution(boundLhs)) {
+            throw SqlException.$(lhsNode.position, "non-deterministic value is not supported in IN (query)");
+        }
+        if (SqlExecutionRequirements.isObserved(boundLhs)) {
+            throw SqlException.$(lhsNode.position, "side-effecting value is not supported in IN (query)");
+        }
+
+        final BoundExpression outerLhs = ctx.expressionRewriter.toOuterColumns(boundLhs, scope);
+        final boolean hasOuterLhs = ctx.expressionRewriter.hasOuterColumnMapped();
+
+        final Subquery reusableUncorrelated;
+        final LogicalPlan resolvedInnerRoot;
+        final boolean isMarkCorrelated;
+        final int markDepth;
+        if (innerRoot != null) {
+            reusableUncorrelated = null;
+            resolvedInnerRoot = innerRoot;
+            isMarkCorrelated = isInnerCorrelated;
+            markDepth = boundSubquery.getDepth();
+        } else if (hasOuterLhs || LogicalPlans.hasSubquery(outerLhs)) {
+            reusableUncorrelated = null;
+            final int outerColumnBase = ctx.scope().outerColumnCount();
+            try {
+                resolvedInnerRoot = lateralBinder.bindSubqueryPredicate(queryNode.queryModel, scope, executionContext);
+            } finally {
+                if (ctx.scope().outerOrNull() != null) {
+                    ctx.scope().outer().columnIds.setPos(outerColumnBase);
+                }
+            }
+            isMarkCorrelated = true;
+            markDepth = ctx.scopeDepth() + 1;
+        } else {
+            final Subquery sub = ctx.functionBinder.bindValueSubquery(queryNode, scope, executionContext);
+            resolvedInnerRoot = sub.getRoot();
+            isMarkCorrelated = sub.isCorrelated();
+            reusableUncorrelated = isMarkCorrelated ? null : sub;
+            markDepth = sub.getDepth();
+        }
+
+        final OutputSchema innerOutput = resolvedInnerRoot.getOutput();
+        final int innerColIndex = firstVisibleColumnIndex(innerOutput);
+        if (innerColIndex < 0) {
+            throw SqlException.$(queryNode.position, "select must provide exactly one column");
+        }
+        final ColumnExpression innerColExpr = ctx.planNodes.columns.next().of(
+                innerOutput.getColumnId(innerColIndex),
+                innerOutput.getColumnType(innerColIndex),
+                queryNode.position
+        );
+        final BoundExpression eq = ctx.functionBinder.bindCall("=", pos, outerLhs, innerColExpr, innerOutput, executionContext);
+        final FilterPlan filter = ctx.planNodes.filters.next().of(resolvedInnerRoot, eq, pos);
+        final FunctionExpression count = (FunctionExpression) ctx.functionBinder.bindCall(
+                "count",
+                pos,
+                ctx.functionBinder.getCallArguments().size(),
+                filter.getOutput(),
+                executionContext
+        );
+        final AggregatePlan agg = ctx.planNodes.aggregates.next().of(filter, pos);
+        agg.getAggregates().add(count);
+        agg.getOutput().add(ctx.planNodes.nextColumnId(), "__qdb_mark", count.getDataType(), true);
+
+        final QueryModel markModel = joinedSubqueries.nextMarkModel(pos);
+        final Subquery markSub;
+        if (isMarkCorrelated) {
+            markSub = ctx.planNodes.subqueries.next().ofCorrelated(agg, markDepth, markModel);
+        } else {
+            assert reusableUncorrelated != null;
+            markSub = reusableUncorrelated.of(agg, markDepth, reusableUncorrelated.isStable(), markModel);
+            ctx.functionBinder.addValueSubquery(markModel, markSub, -1);
+        }
+        joinedSubqueries.resolveNestedValue(index, markSub, markModel);
+    }
+
+    /**
      * Binds the value sub-query at {@code value} in {@link #joinedSubqueries} over {@code correlationScope}, the
      * block's sources, see {@link FunctionBinder#bindValueSubquery}. WHERE reads one that is not correlated as its
      * cursor, see {@link FunctionBinder#addValueSubquery}.
@@ -2679,12 +2789,16 @@ final class JoinBinder implements Mutable {
         boolean isCorrelated = false;
         for (int i = joinedMark, n = joinedSubqueries.size(); i < n; i++) {
             if (joinedSubqueries.isValue(i)) {
-                if (joinedSubqueries.isFirstOfConjunct(i, joinedMark)) {
-                    ctx.scope().joinNativeTimestampIds.clear();
-                    ctx.copyTimestampScope(input.getOutput());
-                    beginValueConjunct(i, correlationScope, alias);
+                Subquery subquery = joinedSubqueries.getSubquery(i);
+                if (subquery == null) {
+                    if (joinedSubqueries.isFirstOfConjunct(i, joinedMark)) {
+                        ctx.scope().joinNativeTimestampIds.clear();
+                        ctx.copyTimestampScope(input.getOutput());
+                        beginValueConjunct(i, correlationScope, alias);
+                    }
+                    subquery = bindValueSubquery(i, correlationScope, executionContext);
                 }
-                isCorrelated |= bindValueSubquery(i, correlationScope, executionContext).isCorrelated();
+                isCorrelated |= subquery.isCorrelated();
             }
         }
         return isCorrelated;
@@ -2704,8 +2818,8 @@ final class JoinBinder implements Mutable {
      * {@link JoinedSubqueries#extract}, after the mark {@link #joinedSubqueryMark} returns.
      */
     @Nullable
-    ExpressionNode extractSubqueryPredicates(@Nullable ExpressionNode where) {
-        return joinedSubqueries.extract(where);
+    ExpressionNode extractSubqueryPredicates(@Nullable ExpressionNode where, boolean isNestedJoined) {
+        return joinedSubqueries.extract(where, isNestedJoined);
     }
 
     /**
@@ -2751,8 +2865,10 @@ final class JoinBinder implements Mutable {
      */
     void resolveSetFilters(OutputSchema scope, int joinedMark, SqlExecutionContext executionContext) throws SqlException {
         for (int i = joinedMark, n = joinedSubqueries.size(); i < n; i++) {
-            if (joinedSubqueries.isPending(i)) {
+            if (joinedSubqueries.isPendingTopLevel(i)) {
                 joinedSubqueries.resolve(i, isSetFilter(i, scope, executionContext));
+            } else if (joinedSubqueries.isPendingNested(i)) {
+                resolveNestedIn(i, scope, executionContext);
             }
         }
     }

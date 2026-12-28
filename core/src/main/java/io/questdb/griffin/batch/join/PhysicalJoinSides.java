@@ -47,10 +47,6 @@ public final class PhysicalJoinSides extends PhysicalEitherInput {
     /**
      * Takes {@code master} and {@code slave}, which as many drivers put out.
      */
-    public PhysicalJoinSides(PhysicalSegmentRows master, PhysicalSegmentRows slave) {
-        this(master, slave, false);
-    }
-
     public PhysicalJoinSides(PhysicalSegmentRows master, PhysicalSegmentRows slave, boolean isExplainMasterBuilt) {
         super(master, slave);
         this.isExplainMasterBuilt = isExplainMasterBuilt;

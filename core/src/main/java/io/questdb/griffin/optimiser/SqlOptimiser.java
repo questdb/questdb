@@ -196,7 +196,6 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new JoinNesting(context, planNodes.joins, planNodes.joinInputs, filters));
         // The steps before the one that gets a key nest, in the order that every pass before this one gave them.
         passes.add(new StepKeyProjection(context, joinRegrouping, keyColumns));
-        passes.add(new WindowCallReduction(context, planNodes, tmpIndexes));
         // Window calls merge before pruning drops the columns a merge leaves unread.
         windowCallMerge = new WindowCallMerge(context, tmpPlans, tmpPlanPath, tmpIndexes, substitution, tmpOrder, tmpPairs, tmpColumnMap);
         passes.add(windowCallMerge);

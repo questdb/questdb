@@ -760,6 +760,417 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExistsBelowOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE w (k INT, tag VARCHAR)");
+            execute("INSERT INTO w VALUES (2, 'hit'), (99, 'other')");
+
+            // Correlated EXISTS below OR
+            assertRows("SELECT id FROM t WHERE id = 2 OR EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.b > 50) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
+            // Multiple correlated EXISTS under OR (TPC-DS q10 / q35 shape)
+            assertRows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.b = 10) "
+                    + "OR EXISTS (SELECT 1 FROM w WHERE w.k = t.a) ORDER BY id", """
+                    id
+                    1
+                    2
+                    5
+                    """);
+            // Correlated NOT EXISTS below OR (NULL matches NULL in QuestDB)
+            assertRows("SELECT id FROM t WHERE id = 3 OR NOT EXISTS (SELECT * FROM u WHERE u.a = t.a) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
+            // Uncorrelated EXISTS / NOT EXISTS below OR (non-empty and empty subqueries)
+            assertRows("SELECT id FROM t WHERE id = 2 OR EXISTS (SELECT 1 FROM u WHERE b > 100) ORDER BY id", """
+                    id
+                    2
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR EXISTS (SELECT 1 FROM u WHERE b = 99) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR NOT EXISTS (SELECT 1 FROM u WHERE b > 100) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            // EXISTS inside CASE and negated conjunction
+            assertRows("SELECT id FROM t WHERE CASE WHEN EXISTS (SELECT 1 FROM w WHERE w.k = t.a) THEN true ELSE id = 4 END ORDER BY id", """
+                    id
+                    2
+                    4
+                    """);
+            assertRows("SELECT id FROM t WHERE NOT (id > 1 AND EXISTS (SELECT 1 FROM u WHERE u.a = t.a)) ORDER BY id", """
+                    id
+                    1
+                    2
+                    """);
+            // With CTE and GROUP BY inside EXISTS below OR
+            assertRows("WITH cw AS (SELECT k FROM w) "
+                    + "SELECT id FROM t WHERE id = 3 OR EXISTS (SELECT k FROM cw WHERE cw.k = t.a GROUP BY k HAVING count() > 0) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
+            // Nested EXISTS below OR inside EXISTS
+            assertRows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND (u.b = 99 OR EXISTS (SELECT 1 FROM w WHERE w.k = u.a + 1))) ORDER BY id", """
+                    id
+                    1
+                    3
+                    5
+                    """);
+        });
+    }
+
+    @Test
+    public void testInSubqueryBelowOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE w (k INT, l LONG, d DOUBLE, v VARCHAR)");
+            execute("INSERT INTO w VALUES (2, 20L, 2.5, 'q'), (3, 30L, 3.5, NULL)");
+
+            // Numeric IN / NOT IN below OR (with same unqualified column name `a`, proving no shadowing)
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT a FROM u WHERE b = 99) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 1 OR a NOT IN (SELECT a FROM u) ORDER BY id", """
+                    id
+                    1
+                    2
+                    """);
+            // NULL matches NULL in QuestDB IN / NOT IN
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT a FROM u WHERE b = 0) ORDER BY id", """
+                    id
+                    2
+                    4
+                    """);
+            // Empty subquery under OR
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT a FROM u WHERE b > 100) ORDER BY id", """
+                    id
+                    2
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR a NOT IN (SELECT a FROM u WHERE b > 100) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            // Correlated IN below OR
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT a FROM u WHERE u.b > t.id * 10) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    """);
+            // Computed LHS expression and cross-type numeric widening (INT vs LONG)
+            assertRows("SELECT id FROM t WHERE id = 4 OR a + 1 IN (SELECT k FROM w) ORDER BY id", """
+                    id
+                    1
+                    2
+                    4
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 4 OR (a * 10)::LONG IN (SELECT l FROM w) ORDER BY id", """
+                    id
+                    2
+                    3
+                    4
+                    """);
+            // VARCHAR and UNION inside IN below OR
+            assertRows("SELECT id FROM t WHERE id = 4 OR v IN (SELECT v FROM w WHERE k = 2 UNION SELECT v FROM u WHERE b = 10) ORDER BY id", """
+                    id
+                    1
+                    2
+                    4
+                    5
+                    """);
+            // Combined EXISTS and IN under OR
+            assertRows("SELECT id FROM t WHERE a IN (SELECT k FROM w WHERE k = 2) OR EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.b = 99) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
+            // Uncorrelated and correlated SYMBOL IN below OR (verifies PENDING_NESTED kept vs mark-join paths)
+            assertRows("SELECT id FROM t WHERE id = 2 OR s IN (SELECT s FROM u WHERE b = 10) ORDER BY id", """
+                    id
+                    1
+                    2
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR s IN (SELECT s FROM u WHERE u.b > t.id * 10) ORDER BY id", """
+                    id
+                    1
+                    2
+                    """);
+            // Multi-source join with non-SYMBOL IN below OR
+            assertRows("SELECT t.id FROM t JOIN w ON t.a = w.k WHERE w.d > 3.0 OR t.a IN (SELECT a FROM u WHERE b = 10) ORDER BY t.id", """
+                    id
+                    3
+                    """);
+            // H1: explicit ::SYMBOL cast with unqualified outer col, quoted "t"."id", HAVING, and JOIN ON correlations
+            execute("CREATE TABLE w_sym (k INT, v VARCHAR)");
+            execute("INSERT INTO w_sym VALUES (1, 'p'), (4, 'r')");
+            final String expectedH1 = """
+                    id
+                    1
+                    2
+                    4
+                    """;
+            assertRows("SELECT id FROM t WHERE id = 2 OR v::SYMBOL IN (SELECT v FROM u WHERE b > id * 10) ORDER BY id", expectedH1);
+            assertRows("SELECT id FROM t WHERE id = 2 OR v::SYMBOL IN (SELECT v FROM u WHERE u.b > \"t\".\"id\" * 10) ORDER BY id", expectedH1);
+            assertRows("SELECT id FROM t WHERE id = 2 OR v::SYMBOL IN (SELECT v FROM u GROUP BY v HAVING max(b) > t.id * 10) ORDER BY id", expectedH1);
+            assertRows("SELECT id FROM t WHERE id = 2 OR v::SYMBOL IN (SELECT u.v FROM u JOIN w_sym ON u.v = w_sym.v AND w_sym.k = t.id) ORDER BY id", expectedH1);
+
+            // L1: SELECT * on single-column table, bare table name, hidden ORDER BY column, and constant LHS
+            execute("CREATE TABLE one_col (k INT)");
+            execute("INSERT INTO one_col VALUES (1), (3)");
+            final String expectedOneCol = """
+                    id
+                    1
+                    2
+                    3
+                    5
+                    """;
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT * FROM one_col) ORDER BY id", expectedOneCol);
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT * FROM (one_col WHERE k > 0)) ORDER BY id", expectedOneCol);
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT a, b FROM u WHERE b = 99) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
+            execute("CREATE TABLE no_col_or (x INT)");
+            execute("ALTER TABLE no_col_or DROP COLUMN x");
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR a IN (SELECT * FROM no_col_or)",
+                    39,
+                    "select must provide exactly one column"
+            );
+            assertRows("SELECT id FROM t WHERE id = 2 OR a IN (SELECT a FROM u ORDER BY b) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR 1 IN (SELECT a FROM u) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR 999 IN (SELECT a FROM u) ORDER BY id", """
+                    id
+                    2
+                    """);
+
+            // H4: volatile and side-effecting LHS expressions are rejected rather than pushed per inner row
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR rnd_int(1, 5, 0) IN (SELECT a FROM u)",
+                    33,
+                    "non-deterministic value is not supported in IN (query)"
+            );
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR rnd_int(1, 5, 0) NOT IN (SELECT a FROM u)",
+                    33,
+                    "non-deterministic value is not supported in IN (query)"
+            );
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR test_latched_counter() IN (SELECT a > 0 FROM u)",
+                    33,
+                    "side-effecting value is not supported in IN (query)"
+            );
+
+            // R2-H1: subqueries inside LHS of nested IN below OR
+            // 1. Nested IN inside IN LHS fails cleanly instead of rewriting LHS
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR (CASE WHEN t.a IN (SELECT a FROM u) THEN 1 ELSE 2 END) IN (SELECT k FROM w)",
+                    52,
+                    "IN (sub-query) is not supported in this context"
+            );
+            // 2. Uncorrelated and correlated EXISTS inside IN LHS fail cleanly with SqlException
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR (CASE WHEN EXISTS (SELECT 1 FROM u) THEN 1 ELSE 2 END) IN (SELECT k FROM w)",
+                    44,
+                    "EXISTS sub-query is not supported in this context"
+            );
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR (CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.a = t.a) THEN 1 ELSE 2 END) IN (SELECT k FROM w)",
+                    80,
+                    "Invalid table name or alias"
+            );
+            // 3. Uncorrelated scalar subquery inside IN LHS returns exact rows and binds strictly once
+            assertRows("SELECT id FROM t WHERE id = 2 OR (SELECT max(a) FROM u) IN (SELECT k FROM w) ORDER BY id", """
+                    id
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE id = 2 OR (SELECT min(a) FROM u) IN (SELECT k FROM w) ORDER BY id", """
+                    id
+                    2
+                    """);
+            final AtomicInteger lhsBindings = new AtomicInteger();
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            factories.put("binding_probe", new ObjList<>(new FunctionFactoryDescriptor(new BindingProbe(lhsBindings))));
+            try {
+                lhsBindings.set(0);
+                select("SELECT max(a) FROM u WHERE binding_probe(a) > 0").close();
+                final int singleBindCount = lhsBindings.get();
+                Assert.assertTrue(singleBindCount > 0);
+
+                lhsBindings.set(0);
+                select("SELECT id FROM t WHERE id = 2 OR (SELECT max(a) FROM u WHERE binding_probe(a) > 0) IN (SELECT k FROM w) ORDER BY id").close();
+                Assert.assertEquals(singleBindCount, lhsBindings.get());
+            } finally {
+                factories.remove("binding_probe");
+            }
+            // 4. Unstable scalar subquery inside IN LHS is rejected cleanly
+            assertException(
+                    "SELECT id FROM t WHERE id = 2 OR (SELECT rnd_int(1, 5, 0) FROM long_sequence(1)) IN (SELECT k FROM w)",
+                    34,
+                    "non-deterministic value is not supported in IN (query)"
+            );
+        });
+    }
+
+    @Test
+    public void testNestedSymbolSubqueriesBelowOrBindOnce() throws Exception {
+        // H2: correlated SYMBOL IN / NOT IN / ::SYMBOL IN below OR binds its inner query once at any nesting depth
+        assertMemoryLeak(() -> {
+            createTables();
+            final AtomicInteger bindings = new AtomicInteger();
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            factories.put("binding_probe", new ObjList<>(new FunctionFactoryDescriptor(new BindingProbe(bindings))));
+            try {
+                for (String expr : new String[]{"t%d.s IN", "t%d.s NOT IN", "t%d.v::SYMBOL IN"}) {
+                    int expected = 0;
+                    for (int depth : new int[]{1, 2, 3, 6, 24}) {
+                        String sql = "SELECT t0.s FROM t t0 WHERE binding_probe(t0.id) > 0";
+                        for (int i = 1; i <= depth; i++) {
+                            sql = "SELECT t" + i + ".s FROM t t" + i + " WHERE (t" + i + ".id = -1 OR "
+                                    + String.format(expr, i) + " (" + sql + " AND t" + (i - 1) + ".id = t" + i + ".id))";
+                        }
+                        bindings.set(0);
+                        select(sql).close();
+                        if (depth == 1) {
+                            expected = bindings.get();
+                            Assert.assertTrue(expected > 0);
+                        }
+                        Assert.assertEquals(expr + " depth=" + depth, expected, bindings.get());
+                    }
+                }
+            } finally {
+                factories.remove("binding_probe");
+            }
+        });
+    }
+
+    @Test
+    public void testSubsampleSkipsNestedSubqueryPredicateRewrite() throws Exception {
+        // H3: SUBSAMPLE disables value-subquery joining so nested EXISTS / IN below OR must not violate the invariant
+        assertMemoryLeak(() -> {
+            createTables();
+            assertException(
+                    "SELECT ts, id FROM t WHERE id = 2 OR EXISTS (SELECT 1 FROM u) SUBSAMPLE uniform(2)",
+                    37,
+                    "EXISTS sub-query is not supported in this context"
+            );
+            assertException(
+                    "SELECT ts, id FROM t WHERE id = 2 OR a IN (SELECT a FROM u) SUBSAMPLE uniform(2)",
+                    43,
+                    "IN (sub-query) is not supported in this context"
+            );
+        });
+    }
+
+    @Test
+    public void testParallelMarkJoinBelowOrParity() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool("mark-join", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE mt AS (SELECT x id, (x % 500)::INT k, (x % 7)::INT g, timestamp_sequence('2024-01-01', 60_000_000) ts "
+                    + "FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("CREATE TABLE mu AS (SELECT (x * 3)::INT k, (x % 5)::INT g FROM long_sequence(200))", context);
+            engine.execute("CREATE TABLE mv AS (SELECT (x * 5)::INT k FROM long_sequence(100))", context);
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.assertSqlCursors(compiler, context,
+                    "SELECT mt.id FROM mt LEFT JOIN (SELECT DISTINCT k, 1 m FROM mu) d ON mt.k = d.k WHERE mt.g = 0 OR d.m IS NOT NULL ORDER BY mt.id",
+                    "SELECT id FROM mt WHERE g = 0 OR k IN (SELECT k FROM mu) ORDER BY id", LOG);
+            TestUtils.assertSqlCursors(compiler, context,
+                    "SELECT mt.id FROM mt LEFT JOIN (SELECT DISTINCT k, 1 m FROM mu) d ON mt.k = d.k "
+                            + "LEFT JOIN (SELECT DISTINCT k, 1 m FROM mv) e ON mt.k = e.k "
+                            + "WHERE d.m IS NOT NULL OR e.m IS NOT NULL ORDER BY mt.id",
+                    "SELECT id FROM mt WHERE EXISTS (SELECT 1 FROM mu WHERE mu.k = mt.k) OR EXISTS (SELECT 1 FROM mv WHERE mv.k = mt.k) ORDER BY id", LOG);
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testUnsupportedSubqueryPositionsHaveClearDiagnostics() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertException(
+                    "SELECT a FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM u)",
+                    34,
+                    "EXISTS sub-query is not supported in this context"
+            );
+            assertException(
+                    "SELECT id FROM t WHERE a IN (1, (SELECT max(a) FROM u))",
+                    33,
+                    "scalar sub-query is not supported inside an IN list"
+            );
+            assertException(
+                    "SELECT id FROM t WHERE (SELECT max(a) FROM u)::INT = 1",
+                    24,
+                    "scalar sub-query is not supported inside CAST"
+            );
+            assertException(
+                    "SELECT sum((SELECT max(a) FROM u)) FROM t",
+                    12,
+                    "scalar sub-query is not supported as an aggregate argument"
+            );
+            assertException(
+                    "SELECT a FROM t GROUP BY a HAVING sum(a) IN (SELECT a FROM u)",
+                    45,
+                    "IN (sub-query) is not supported in this context"
+            );
+            // M2: hidden ORDER BY column must not cause a spurious "select must provide exactly one column" error
+            assertException(
+                    "SELECT a FROM t GROUP BY a HAVING sum(a) IN (SELECT a FROM u ORDER BY b)",
+                    45,
+                    "IN (sub-query) is not supported in this context"
+            );
+            // L2: malformed multi-arg EXISTS keeps the standard arity/signature error instead of hijacking it
+            assertException(
+                    "SELECT id FROM t WHERE EXISTS ((SELECT 1 FROM u), 2)",
+                    23,
+                    "unknown function name: EXISTS(CURSOR,INT)"
+            );
+        });
+    }
+
+    @Test
     public void testNotIn() throws Exception {
         // DuckDB keeps no row, as u yields a NULL, and keeps 2 without it, where NULL is not IN {1, 3} here
         assertMemoryLeak(() -> {

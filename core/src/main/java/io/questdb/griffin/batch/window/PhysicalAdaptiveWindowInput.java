@@ -35,7 +35,6 @@ import io.questdb.griffin.batch.plan.PhysicalNode;
 import io.questdb.griffin.batch.plan.PhysicalSegmentInput;
 import io.questdb.griffin.batch.plan.PhysicalSegmentRows;
 import io.questdb.griffin.batch.plan.PipelineGraph;
-import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
@@ -126,11 +125,6 @@ public final class PhysicalAdaptiveWindowInput extends PhysicalSegmentInput {
     @Override
     protected void freeOwned() {
         Misc.free(upstream);
-    }
-
-    @Override
-    public void requireFrames(ReadPathPolicy.Reason reason) {
-        upstream.getInput().requireFrames(reason);
     }
 
     public void shownBy(PhysicalNode<?> stage) {

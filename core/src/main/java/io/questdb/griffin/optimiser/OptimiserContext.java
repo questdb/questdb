@@ -29,7 +29,9 @@ import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
+import io.questdb.griffin.FilteredAggregateFactory;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -67,6 +69,7 @@ import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -76,8 +79,10 @@ import org.jetbrains.annotations.Nullable;
  * the whole statement, see {@link #hasSharedSources()}, which {@link #clear()} forgets when the statement starts.
  */
 final class OptimiserContext implements Mutable {
+    private static final int MAX_CACHED_FILTERED_DESCRIPTORS = 64;
     private final CallBinder callBinder;
     private final CharacterStore characterStore;
+    private final ObjObjHashMap<FunctionFactoryDescriptor, FunctionFactoryDescriptor> filteredDescriptors = new ObjObjHashMap<>();
     private final TableFunctionSources functionSources;
     private final PlanHints planHints;
     private final BoundExpressionRewriter rewriter;
@@ -110,6 +115,44 @@ final class OptimiserContext implements Mutable {
         this.callBinder = callBinder;
         this.functionSources = functionSources;
         this.planHints = planHints;
+    }
+
+    /**
+     * Number of {@link FilteredAggregateFactory} layers wrapping {@code aggregate}.
+     */
+    static int aggregateFilterCount(FunctionExpression aggregate) {
+        int count = 0;
+        FunctionFactoryDescriptor desc = aggregate.getOverload();
+        while (desc.getImplementation() instanceof FilteredAggregateFactory filtered) {
+            desc = filtered.getBase();
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * Base aggregate descriptor underneath any {@link FilteredAggregateFactory} wrappers.
+     */
+    static FunctionFactoryDescriptor baseAggregateOverload(FunctionExpression aggregate) {
+        FunctionFactoryDescriptor desc = aggregate.getOverload();
+        while (desc.getImplementation() instanceof FilteredAggregateFactory filtered) {
+            desc = filtered.getBase();
+        }
+        return desc;
+    }
+
+    /**
+     * Cached {@link FilteredAggregateFactory} descriptor wrapping {@code base}.
+     */
+    FunctionFactoryDescriptor filteredDescriptor(FunctionFactoryDescriptor base) throws SqlException {
+        FunctionFactoryDescriptor descriptor = filteredDescriptors.get(base);
+        if (descriptor == null) {
+            descriptor = new FunctionFactoryDescriptor(new FilteredAggregateFactory(base));
+            if (filteredDescriptors.size() < MAX_CACHED_FILTERED_DESCRIPTORS) {
+                filteredDescriptors.put(base, descriptor);
+            }
+        }
+        return descriptor;
     }
 
     /**

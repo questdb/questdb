@@ -27,7 +27,6 @@ package io.questdb.griffin.batch;
 import io.questdb.griffin.batch.plan.PhysicalSegmentInput;
 import io.questdb.griffin.batch.plan.PhysicalSegmentRows;
 import io.questdb.griffin.batch.plan.PipelineGraph;
-import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Misc;
@@ -74,11 +73,5 @@ public abstract class PhysicalEitherInput extends PhysicalSegmentInput {
     @Override
     protected final void freeOwned() {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, first), second));
-    }
-
-    @Override
-    public final void requireFrames(ReadPathPolicy.Reason reason) {
-        first.getInput().requireFrames(reason);
-        second.getInput().requireFrames(reason);
     }
 }

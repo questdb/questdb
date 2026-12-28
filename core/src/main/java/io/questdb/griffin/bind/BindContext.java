@@ -684,6 +684,10 @@ final class BindContext implements Mutable {
         return scopes.depth() == 0;
     }
 
+    int scopeDepth() {
+        return scopes.depth();
+    }
+
     /**
      * Keeps the rows of the input whose last column, a boolean the input computes to decide it, is true, and drops that
      * column.

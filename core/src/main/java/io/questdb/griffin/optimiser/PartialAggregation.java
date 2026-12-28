@@ -28,7 +28,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.FilteredAggregateFactory;
 import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlHints;
@@ -56,7 +55,6 @@ import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjObjHashMap;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -81,7 +79,6 @@ import org.jetbrains.annotations.Nullable;
  * {@link JoinShaping}, which joins the tables that the hint names into one input.
  */
 final class PartialAggregation implements OptimiserPass {
-    private static final int MAX_CACHED_FILTERED_DESCRIPTORS = 64;
     private static final String CONSTANT_KEY = "the joins and the GROUP BY read no column of its tables";
     private static final String FALLIBLE_AGGREGATE = "an aggregate may fail on rows that the joins drop";
     private static final String NO_GROUP_BY = "no GROUP BY reads the rows of the join directly";
@@ -93,7 +90,6 @@ final class PartialAggregation implements OptimiserPass {
     private static final String UNSPLIT_AGGREGATE = "an aggregate does not split in two";
     private final CharacterStore characterStore;
     private final OptimiserContext context;
-    private final ObjObjHashMap<FunctionFactoryDescriptor, FunctionFactoryDescriptor> filteredDescriptors = new ObjObjHashMap<>();
     private final PlanRewriter groupings = this::place;
     /**
      * Per aggregate of the GROUP BY, the aggregate that merges the partial counts of an average, null for any other.
@@ -273,21 +269,10 @@ final class PartialAggregation implements OptimiserPass {
     private FunctionExpression filtered(FunctionExpression aggregate, FunctionExpression call, int argumentCount) throws SqlException {
         FunctionExpression filtered = aggregate;
         for (int i = argumentCount, n = call.getArgumentCount(); i < n; i++) {
-            filtered = planNodes.functions.next().ofFiltered(filtered, filteredDescriptor(filtered.getOverload()),
+            filtered = planNodes.functions.next().ofFiltered(filtered, context.filteredDescriptor(filtered.getOverload()),
                     context.getRewriter().copy(call.argumentAt(i)));
         }
         return filtered;
-    }
-
-    private FunctionFactoryDescriptor filteredDescriptor(FunctionFactoryDescriptor base) throws SqlException {
-        FunctionFactoryDescriptor descriptor = filteredDescriptors.get(base);
-        if (descriptor == null) {
-            descriptor = new FunctionFactoryDescriptor(new FilteredAggregateFactory(base));
-            if (filteredDescriptors.size() < MAX_CACHED_FILTERED_DESCRIPTORS) {
-                filteredDescriptors.put(base, descriptor);
-            }
-        }
-        return descriptor;
     }
 
     /**

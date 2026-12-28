@@ -24,10 +24,10 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalNode;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.MemoryTracker;
@@ -36,8 +36,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
-
-import java.util.Arrays;
 
 /**
  * What EXPLAIN ANALYZE measures of one run of a plan: the rows that each step of the plan puts out, and the time that the
@@ -61,45 +59,30 @@ public final class PlanAnalysis {
     // the thread works for no step of the execution
     private static final int NO_STEP = -1;
     private static final FiberLocal<Worker> WORKER = new FiberLocal<>(Worker::new);
-    // lazily allocated per-step runtime frame-scan reason for adaptive index scans
-    private @Nullable ObjList<String> adaptiveIndexReasons;
     private final ObjList<Clock> clocks = new ObjList<>();
-    // what the run decided, by step: the name of a detail and its value, or null for a step without a choice
-    private final ObjList<String> factNames = new ObjList<>();
-    private final ObjList<String> factValues = new ObjList<>();
-    // lazily allocated overflow facts for steps that record more than one runtime fact
-    private @Nullable ObjList<ObjList<String>> extraFactNames;
-    private @Nullable ObjList<ObjList<String>> extraFactValues;
     // the clocks no thread uses
     private final ObjList<Clock> idleClocks = new ObjList<>();
     private final ObjList<StageMeter> meters = new ObjList<>();
-    // by step: how it ran, where the run decided that
-    private final ObjList<String> notes = new ObjList<>();
-    // lazily allocated runtime filter build and consumer stats per step
-    private @Nullable ObjList<ObjList<RuntimeFilter>> rfBuildStats;
-    private @Nullable ObjList<ObjList<RuntimeFilter.ConsumerStats>> rfConsumerStats;
-    // the rows of each step, -1 for a step whose rows nothing counted
-    private final long[] rows;
     // the step whose rows an object of the execution puts out, by object
     private final ObjIntHashMap<Object> rowSteps = new ObjIntHashMap<>();
-    // per-step scan runtime metrics, null for non-scan steps or scans that did not open
-    private final ObjList<ScanStats> scanStats = new ObjList<>();
+    private final int stepCount;
+    // lazily populated per-step runtime metrics, facts, notes, and stats
+    private final ObjList<StepData> stepData;
     private final ObjIntHashMap<ExplainNode> steps = new ObjIntHashMap<>();
     // the step an object of the execution works for, by object
     private final ObjIntHashMap<Object> workSteps = new ObjIntHashMap<>();
     private volatile long baselineMemoryBytes;
     private boolean hasMemoryTracker;
+    private boolean hasRuntimeFilterStats;
     private volatile @Nullable MemoryTracker memoryTracker;
     private long ownerPeakMemoryBytes;
     private long totalNanos;
 
     public PlanAnalysis(ExplainNode root) {
         addSteps(root);
-        rows = new long[steps.size()];
-        Arrays.fill(rows, -1);
-        factNames.setPos(rows.length);
-        factValues.setPos(rows.length);
-        scanStats.setPos(rows.length);
+        stepCount = steps.size();
+        stepData = new ObjList<>(stepCount);
+        stepData.setPos(stepCount);
     }
 
     /**
@@ -150,91 +133,9 @@ public final class PlanAnalysis {
      */
     public synchronized void addFact(Object object, String name, String value) {
         final int step = resolveStep(object);
-        if (step == NO_STEP) {
-            return;
+        if (step != NO_STEP) {
+            getOrCreateStepData(step).addFact(name, value);
         }
-        final String first = factNames.getQuick(step);
-        if (first == null || first.equals(name)) {
-            factNames.setQuick(step, name);
-            factValues.setQuick(step, value);
-            return;
-        }
-        if (extraFactNames == null) {
-            extraFactNames = new ObjList<>(rows.length);
-            extraFactNames.setPos(rows.length);
-            extraFactValues = new ObjList<>(rows.length);
-            extraFactValues.setPos(rows.length);
-        }
-        ObjList<String> names = extraFactNames.getQuick(step);
-        ObjList<String> values = extraFactValues.getQuick(step);
-        if (names == null) {
-            names = new ObjList<>(2);
-            values = new ObjList<>(2);
-            extraFactNames.setQuick(step, names);
-            extraFactValues.setQuick(step, values);
-        }
-        for (int i = 0, n = names.size(); i < n; i++) {
-            if (names.getQuick(i).equals(name)) {
-                values.setQuick(i, value);
-                return;
-            }
-        }
-        names.add(name);
-        values.add(value);
-    }
-
-    /**
-     * Registers {@code filter} so EXPLAIN ANALYZE emits {@code dynamic filter build stats} on {@code stepObject}'s node.
-     */
-    public synchronized void addRuntimeFilterBuildStats(Object stepObject, RuntimeFilter filter) {
-        final int step = resolveStep(stepObject);
-        if (step == NO_STEP) {
-            return;
-        }
-        if (rfBuildStats == null) {
-            rfBuildStats = new ObjList<>(rows.length);
-            rfBuildStats.setPos(rows.length);
-        }
-        ObjList<RuntimeFilter> list = rfBuildStats.getQuick(step);
-        if (list == null) {
-            list = new ObjList<>(2);
-            rfBuildStats.setQuick(step, list);
-        }
-        for (int i = 0, n = list.size(); i < n; i++) {
-            if (list.getQuick(i) == filter) {
-                return;
-            }
-        }
-        list.add(filter);
-    }
-
-    /**
-     * Registers {@code stats} so EXPLAIN ANALYZE emits {@code dynamic filter stats} on {@code stepObject}'s node.
-     */
-    public synchronized void addRuntimeFilterConsumerStats(Object stepObject, RuntimeFilter.ConsumerStats stats) {
-        final int step = resolveStep(stepObject);
-        if (step == NO_STEP) {
-            return;
-        }
-        if (rfConsumerStats == null) {
-            rfConsumerStats = new ObjList<>(rows.length);
-            rfConsumerStats.setPos(rows.length);
-        }
-        ObjList<RuntimeFilter.ConsumerStats> list = rfConsumerStats.getQuick(step);
-        if (list == null) {
-            list = new ObjList<>(2);
-            rfConsumerStats.setQuick(step, list);
-        }
-        for (int i = 0, n = list.size(); i < n; i++) {
-            if (list.getQuick(i) == stats) {
-                return;
-            }
-        }
-        list.add(stats);
-    }
-
-    synchronized void addMeter(StageMeter meter) {
-        meters.add(meter);
     }
 
     /**
@@ -246,8 +147,35 @@ public final class PlanAnalysis {
 
     public synchronized void addRows(int step, long count) {
         if (step != NO_STEP) {
-            rows[step] = Math.max(rows[step], 0) + count;
+            final StepData data = getOrCreateStepData(step);
+            data.rows = Math.max(data.rows, 0) + count;
         }
+    }
+
+    /**
+     * Registers {@code filter} so EXPLAIN ANALYZE emits {@code dynamic filter build stats} on {@code stepObject}'s node.
+     */
+    public synchronized void addRuntimeFilterBuildStats(Object stepObject, RuntimeFilter filter) {
+        final int step = resolveStep(stepObject);
+        if (step != NO_STEP) {
+            getOrCreateStepData(step).addRfBuildStat(filter);
+            hasRuntimeFilterStats = true;
+        }
+    }
+
+    /**
+     * Registers {@code stats} so EXPLAIN ANALYZE emits {@code dynamic filter stats} on {@code stepObject}'s node.
+     */
+    public synchronized void addRuntimeFilterConsumerStats(Object stepObject, RuntimeFilter.ConsumerStats stats) {
+        final int step = resolveStep(stepObject);
+        if (step != NO_STEP) {
+            getOrCreateStepData(step).addRfConsumerStat(stats);
+            hasRuntimeFilterStats = true;
+        }
+    }
+
+    public void clearMemoryTracker() {
+        memoryTracker = null;
     }
 
     /**
@@ -286,11 +214,10 @@ public final class PlanAnalysis {
         return enter(stepOf(object));
     }
 
-    /**
-     * As {@link #enter(int)}, for a wait, whose time counts for no step.
-     */
-    int enterWait() {
-        return enter(rows.length);
+    public synchronized @Nullable String getAdaptiveIndexReason(ExplainNode originalNode) {
+        final int step = steps.get(originalNode);
+        final StepData data = step != NO_STEP ? stepData.getQuick(step) : null;
+        return data != null ? data.adaptiveIndexReason : null;
     }
 
     /**
@@ -312,40 +239,8 @@ public final class PlanAnalysis {
     public synchronized void note(Object object, String note) {
         final int step = stepOf(object);
         if (step != NO_STEP) {
-            final String existing = notes.getQuiet(step);
-            if (existing == null) {
-                notes.extendAndSet(step, note);
-            } else if (!containsNoteSegment(existing, note)) {
-                notes.extendAndSet(step, existing + "; " + note);
-            }
+            getOrCreateStepData(step).addNote(note);
         }
-    }
-
-    /**
-     * Records the runtime adaptive-index fallback reason for {@code scan}, or null when the scan used its index.
-     */
-    public synchronized void recordAdaptiveIndexReason(Object scan, @Nullable String reason) {
-        final int step = stepOf(scan);
-        if (step == NO_STEP) {
-            return;
-        }
-        if (reason != null) {
-            if (adaptiveIndexReasons == null) {
-                adaptiveIndexReasons = new ObjList<>(rows.length);
-                adaptiveIndexReasons.setPos(rows.length);
-            }
-            adaptiveIndexReasons.setQuick(step, reason);
-        } else if (adaptiveIndexReasons != null) {
-            adaptiveIndexReasons.setQuick(step, null);
-        }
-    }
-
-    public synchronized @Nullable String getAdaptiveIndexReason(ExplainNode originalNode) {
-        if (adaptiveIndexReasons == null) {
-            return null;
-        }
-        final int step = steps.get(originalNode);
-        return step != NO_STEP ? adaptiveIndexReasons.getQuick(step) : null;
     }
 
     /**
@@ -367,15 +262,20 @@ public final class PlanAnalysis {
     }
 
     /**
-     * Records rows dropped by Parquet dictionary filtering for the scan {@code scan}.
+     * Records the runtime adaptive-index fallback reason for {@code scan}, or null when the scan used its index.
      */
-    synchronized void addScanDictionaryDroppedRows(Object scan, long droppedRows) {
-        if (droppedRows <= 0) {
+    public synchronized void recordAdaptiveIndexReason(Object scan, @Nullable String reason) {
+        final int step = stepOf(scan);
+        if (step == NO_STEP) {
             return;
         }
-        final int step = stepOf(scan);
-        if (step != NO_STEP) {
-            getOrCreateScanStats(step).dictionaryDroppedRows += droppedRows;
+        if (reason != null) {
+            getOrCreateStepData(step).adaptiveIndexReason = reason;
+        } else {
+            final StepData data = stepData.getQuick(step);
+            if (data != null) {
+                data.adaptiveIndexReason = null;
+            }
         }
     }
 
@@ -393,7 +293,7 @@ public final class PlanAnalysis {
     ) {
         final int step = stepOf(scan);
         if (step != NO_STEP) {
-            final ScanStats stats = getOrCreateScanStats(step);
+            final ScanStats stats = getOrCreateStepData(step).getOrCreateScanStats();
             stats.readMode = readMode;
             stats.hasNative |= hasNative;
             stats.hasParquet |= hasParquet || skippedRowGroups > 0;
@@ -405,40 +305,6 @@ public final class PlanAnalysis {
             stats.skippedPartitions += skippedPartitions;
             stats.skippedRowGroups += skippedRowGroups;
         }
-    }
-
-    /**
-     * The step whose rows {@code object} puts out, or {@link #NO_STEP}.
-     */
-    int rowStepOf(Object object) {
-        return rowSteps.get(object);
-    }
-
-    /**
-     * Samples the active memory tracker from the query-owning thread.
-     */
-    void sampleMemory() {
-        final MemoryTracker tracker = memoryTracker;
-        if (tracker != null) {
-            final long used = tracker.getUsed() - baselineMemoryBytes;
-            if (used > ownerPeakMemoryBytes) {
-                ownerPeakMemoryBytes = used;
-            }
-        }
-    }
-
-    /**
-     * Waits until every worker thread that entered this analysis has left it.
-     */
-    void awaitStopped() {
-        // a run that parked its task leaves its step a moment after another thread completed the task
-        while (!hasStopped()) {
-            Os.pause();
-        }
-    }
-
-    public void clearMemoryTracker() {
-        memoryTracker = null;
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
@@ -467,7 +333,7 @@ public final class PlanAnalysis {
         for (int i = 0, n = meters.size(); i < n; i++) {
             meters.getQuick(i).addRowsTo(this);
         }
-        final long[] nanos = new long[rows.length];
+        final long[] nanos = new long[stepCount];
         long cpuNanos = 0;
         long peakMem = hasMemoryTracker ? Math.max(0L, ownerPeakMemoryBytes) : -1L;
         for (int i = 0, n = clocks.size(); i < n; i++) {
@@ -481,34 +347,85 @@ public final class PlanAnalysis {
                 peakMem = clock.peakMemoryBytes;
             }
         }
-        final StringSink rfSink = rfBuildStats != null || rfConsumerStats != null ? new StringSink() : null;
+        final StringSink rfSink = hasRuntimeFilterStats ? new StringSink() : null;
         write(root, 0, -1, nanos, rfSink);
         root.setCpuNanos(cpuNanos);
         root.setTotalNanos(totalNanos);
         root.setPeakMemoryBytes(peakMem);
     }
 
-    private static boolean containsNoteSegment(String existing, String candidate) {
-        if (existing.equals(candidate)) {
-            return true;
+    synchronized void addMeter(StageMeter meter) {
+        meters.add(meter);
+    }
+
+    /**
+     * Records rows dropped by Parquet dictionary filtering for the scan {@code scan}.
+     */
+    synchronized void addScanDictionaryDroppedRows(Object scan, long droppedRows) {
+        if (droppedRows <= 0) {
+            return;
         }
-        final int candidateLen = candidate.length();
-        final int existingLen = existing.length();
-        int from = 0;
-        while (from <= existingLen - candidateLen) {
-            final int idx = existing.indexOf(candidate, from);
-            if (idx < 0) {
-                return false;
-            }
-            final boolean startOk = idx == 0 || (idx >= 2 && existing.charAt(idx - 2) == ';' && existing.charAt(idx - 1) == ' ');
-            final int end = idx + candidateLen;
-            final boolean endOk = end == existingLen || (end + 1 < existingLen && existing.charAt(end) == ';' && existing.charAt(end + 1) == ' ');
-            if (startOk && endOk) {
-                return true;
-            }
-            from = idx + 1;
+        final int step = stepOf(scan);
+        if (step != NO_STEP) {
+            getOrCreateStepData(step).getOrCreateScanStats().dictionaryDroppedRows += droppedRows;
         }
-        return false;
+    }
+
+    /**
+     * Waits until every worker thread that entered this analysis has left it.
+     */
+    void awaitStopped() {
+        // a run that parked its task leaves its step a moment after another thread completed the task
+        while (!hasStopped()) {
+            Os.pause();
+        }
+    }
+
+    /**
+     * As {@link #enter(int)}, for a wait, whose time counts for no step.
+     */
+    int enterWait() {
+        return enter(stepCount);
+    }
+
+    /**
+     * The step whose rows {@code object} puts out, or {@link #NO_STEP}.
+     */
+    int rowStepOf(Object object) {
+        return rowSteps.get(object);
+    }
+
+    /**
+     * Samples the active memory tracker from the query-owning thread.
+     */
+    void sampleMemory() {
+        final MemoryTracker tracker = memoryTracker;
+        if (tracker != null) {
+            final long used = tracker.getUsed() - baselineMemoryBytes;
+            if (used > ownerPeakMemoryBytes) {
+                ownerPeakMemoryBytes = used;
+            }
+        }
+    }
+
+    private void addSteps(ExplainNode node) {
+        steps.put(node, steps.size());
+        for (int i = 0, n = node.getChildCount(); i < n; i++) {
+            addSteps(node.getChild(i));
+        }
+    }
+
+    private StepData getOrCreateStepData(int step) {
+        StepData data = stepData.getQuick(step);
+        if (data == null) {
+            data = new StepData();
+            stepData.setQuick(step, data);
+        }
+        return data;
+    }
+
+    private synchronized boolean hasStopped() {
+        return idleClocks.size() == clocks.size();
     }
 
     private int resolveStep(Object object) {
@@ -519,26 +436,6 @@ public final class PlanAnalysis {
         return stepOf(object);
     }
 
-    private ScanStats getOrCreateScanStats(int step) {
-        ScanStats stats = scanStats.getQuick(step);
-        if (stats == null) {
-            stats = new ScanStats();
-            scanStats.setQuick(step, stats);
-        }
-        return stats;
-    }
-
-    private void addSteps(ExplainNode node) {
-        steps.put(node, steps.size());
-        for (int i = 0, n = node.getChildCount(); i < n; i++) {
-            addSteps(node.getChild(i));
-        }
-    }
-
-    private synchronized boolean hasStopped() {
-        return idleClocks.size() == clocks.size();
-    }
-
     private synchronized void returnClock(Clock clock) {
         idleClocks.add(clock);
     }
@@ -547,7 +444,7 @@ public final class PlanAnalysis {
         if (idleClocks.size() > 0) {
             return idleClocks.popLast();
         }
-        final Clock clock = new Clock(this, rows.length + 1);
+        final Clock clock = new Clock(this, stepCount + 1);
         clocks.add(clock);
         return clock;
     }
@@ -559,7 +456,9 @@ public final class PlanAnalysis {
      * rows of its inputs. Its time is in the time of the step above.
      */
     private int write(ExplainNode node, int step, long outputRows, long[] nanos, @Nullable StringSink rfSink) {
-        long count = rows[step] >= 0 ? rows[step] : outputRows;
+        final StepData data = stepData.getQuick(step);
+        final long stepRows = data != null ? data.rows : -1L;
+        long count = stepRows >= 0 ? stepRows : outputRows;
         final int inputCount = node.getInputCount();
         final long inputRows = node.isRowPreserving() && inputCount == 1 ? count : -1;
         long sum = 0;
@@ -574,60 +473,10 @@ public final class PlanAnalysis {
         if (count < 0 && node.isRowPreserving() && inputCount > 0) {
             count = sum;
         }
-        if (factNames.getQuick(step) != null) {
-            node.detail(factNames.getQuick(step), factValues.getQuick(step));
+        if (data != null) {
+            data.writeDetails(node, count, rfSink);
         }
-        if (extraFactNames != null) {
-            final ObjList<String> names = extraFactNames.getQuick(step);
-            if (names != null) {
-                final ObjList<String> values = extraFactValues.getQuick(step);
-                for (int i = 0, n = names.size(); i < n; i++) {
-                    node.detail(names.getQuick(i), values.getQuick(i));
-                }
-            }
-        }
-        if (rfBuildStats != null) {
-            final ObjList<RuntimeFilter> filters = rfBuildStats.getQuick(step);
-            if (filters != null && filters.size() > 0) {
-                rfSink.clear();
-                for (int i = 0, n = filters.size(); i < n; i++) {
-                    if (i > 0) {
-                        rfSink.put("; ");
-                    }
-                    filters.getQuick(i).formatBuildStats(rfSink);
-                }
-                node.detail("dynamic filter build stats", rfSink);
-            }
-        }
-        if (rfConsumerStats != null) {
-            final ObjList<RuntimeFilter.ConsumerStats> consumers = rfConsumerStats.getQuick(step);
-            if (consumers != null && consumers.size() > 0) {
-                rfSink.clear();
-                for (int i = 0, n = consumers.size(); i < n; i++) {
-                    if (i > 0) {
-                        rfSink.put("; ");
-                    }
-                    consumers.getQuick(i).formatStats(rfSink);
-                }
-                node.detail("dynamic filter stats", rfSink);
-            }
-        }
-        node.setNumbers(count, rows[step] >= 0 || nanos[step] > 0 ? nanos[step] : -1);
-        final ScanStats stats = scanStats.getQuick(step);
-        if (stats != null) {
-            final long resolvedBytes = stats.bytesRead == UNCLAIMED_BYTES ? (count == 0 ? 0L : -1L) : stats.bytesRead;
-            node.setScanStats(
-                    stats.readMode,
-                    stats.storageFormat(),
-                    resolvedBytes,
-                    stats.skippedPartitions,
-                    stats.skippedRowGroups,
-                    stats.dictionaryDroppedRows
-            );
-        }
-        if (notes.getQuiet(step) != null) {
-            node.appendNote(notes.getQuick(step));
-        }
+        node.setNumbers(count, stepRows >= 0 || nanos[step] > 0 ? nanos[step] : -1);
         return next;
     }
 
@@ -696,6 +545,137 @@ public final class PlanAnalysis {
                 return "native";
             }
             return null;
+        }
+    }
+
+    /**
+     * Runtime counters, facts, notes, and scan/filter stats recorded for a single explain step.
+     */
+    private static final class StepData {
+        private @Nullable String adaptiveIndexReason;
+        // paired [name0, value0, name1, value1, ...]
+        private @Nullable ObjList<String> facts;
+        private @Nullable ObjList<String> notes;
+        private @Nullable ObjList<RuntimeFilter> rfBuildStats;
+        private @Nullable ObjList<RuntimeFilter.ConsumerStats> rfConsumerStats;
+        private long rows = -1L;
+        private @Nullable ScanStats scanStats;
+
+        private void addFact(String name, String value) {
+            if (facts == null) {
+                facts = new ObjList<>(2);
+            } else {
+                for (int i = 0, n = facts.size(); i < n; i += 2) {
+                    if (facts.getQuick(i).equals(name)) {
+                        facts.setQuick(i + 1, value);
+                        return;
+                    }
+                }
+            }
+            facts.add(name);
+            facts.add(value);
+        }
+
+        private void addNote(String note) {
+            if (notes == null) {
+                notes = new ObjList<>(1);
+            } else {
+                for (int i = 0, n = notes.size(); i < n; i++) {
+                    if (notes.getQuick(i).equals(note)) {
+                        return;
+                    }
+                }
+            }
+            notes.add(note);
+        }
+
+        private void addRfBuildStat(RuntimeFilter filter) {
+            if (rfBuildStats == null) {
+                rfBuildStats = new ObjList<>(2);
+            } else {
+                for (int i = 0, n = rfBuildStats.size(); i < n; i++) {
+                    if (rfBuildStats.getQuick(i) == filter) {
+                        return;
+                    }
+                }
+            }
+            rfBuildStats.add(filter);
+        }
+
+        private void addRfConsumerStat(RuntimeFilter.ConsumerStats stats) {
+            if (rfConsumerStats == null) {
+                rfConsumerStats = new ObjList<>(2);
+            } else {
+                for (int i = 0, n = rfConsumerStats.size(); i < n; i++) {
+                    if (rfConsumerStats.getQuick(i) == stats) {
+                        return;
+                    }
+                }
+            }
+            rfConsumerStats.add(stats);
+        }
+
+        private ScanStats getOrCreateScanStats() {
+            if (scanStats == null) {
+                scanStats = new ScanStats();
+            }
+            return scanStats;
+        }
+
+        private void writeDetails(ExplainNode node, long count, @Nullable StringSink rfSink) {
+            if (facts != null) {
+                for (int i = 0, n = facts.size(); i < n; i += 2) {
+                    node.detail(facts.getQuick(i), facts.getQuick(i + 1));
+                }
+            }
+            if (rfBuildStats != null && rfBuildStats.size() > 0) {
+                assert rfSink != null;
+                rfSink.clear();
+                for (int i = 0, n = rfBuildStats.size(); i < n; i++) {
+                    if (i > 0) {
+                        rfSink.put("; ");
+                    }
+                    rfBuildStats.getQuick(i).formatBuildStats(rfSink);
+                }
+                node.detail("dynamic filter build stats", rfSink);
+            }
+            if (rfConsumerStats != null && rfConsumerStats.size() > 0) {
+                assert rfSink != null;
+                rfSink.clear();
+                for (int i = 0, n = rfConsumerStats.size(); i < n; i++) {
+                    if (i > 0) {
+                        rfSink.put("; ");
+                    }
+                    rfConsumerStats.getQuick(i).formatStats(rfSink);
+                }
+                node.detail("dynamic filter stats", rfSink);
+            }
+            if (scanStats != null) {
+                final long resolvedBytes = scanStats.bytesRead == UNCLAIMED_BYTES ? (count == 0 ? 0L : -1L) : scanStats.bytesRead;
+                node.setScanStats(
+                        scanStats.readMode,
+                        scanStats.storageFormat(),
+                        resolvedBytes,
+                        scanStats.skippedPartitions,
+                        scanStats.skippedRowGroups,
+                        scanStats.dictionaryDroppedRows
+                );
+            }
+            if (notes != null) {
+                if (notes.size() == 1) {
+                    node.appendNote(notes.getQuick(0));
+                } else {
+                    final StringSink noteSink = rfSink != null ? rfSink : new StringSink();
+                    noteSink.clear();
+                    for (int i = 0, n = notes.size(); i < n; i++) {
+                        if (i > 0) {
+                            noteSink.put("; ");
+                        }
+                        noteSink.put(notes.getQuick(i));
+                    }
+                    node.appendNote(noteSink.toString());
+                }
+            }
         }
     }
 

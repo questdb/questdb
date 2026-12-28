@@ -76,13 +76,6 @@ final class PreEvaluation extends PhysicalOperator<BatchLazyProjection> {
         metadata.add(column);
     }
 
-    /**
-     * The rows the operator reads: the input columns, then the computed ones.
-     */
-    RecordMetadata getMetadata() {
-        return metadata;
-    }
-
     @Override
     protected BatchLazyProjection build(ExecutionScope scope, int driver) throws SqlException {
         assert expressions.size() > 0;

@@ -422,10 +422,6 @@ final class DriverRows implements PlanRows {
      * turns, see {@code WindowStream}. Others keep the rows, and those of the rows this returns read them with the
      * results, see {@code WindowInput}. Takes the rows then, unless it fails.
      */
-    DriverRows addWindowStep(WindowStep step) throws SqlException {
-        return addWindowStep(step, false);
-    }
-
     DriverRows addWindowStep(WindowStep step, boolean isAdaptive) throws SqlException {
         final boolean isWithin = step.isWithin(partitioning);
         if (!isWithin && step.isStreamed() && isAdaptive && step.isUnpartitioned() && step.hasHeavyCalls()) {
@@ -472,7 +468,7 @@ final class DriverRows implements PlanRows {
      * The rows are those of {@code window} now, which went through its {@code steps}.
      */
     void endWindow(WindowPlan window, WindowSteps steps) {
-        ExplainNode node = generator.explainer.explainWindow(window, steps.getStep(0).isStreamed()).workers(drivers);
+        ExplainNode node = generator.explainer.explainWindow(window, steps.getStepCount() == 0 || steps.getStep(0).isStreamed()).workers(drivers);
         if (holdsPartitions(window)) {
             node = node.note("finds each partition in one part of its input");
         }
@@ -833,13 +829,6 @@ final class DriverRows implements PlanRows {
      */
     boolean isSerial() {
         return drivers == 1 && isFannedOut();
-    }
-
-    /**
-     * Keeps the scans the drivers read, if any, on the mapped frames of their tables, which {@code reason} requires.
-     */
-    void requireFrames(ReadPathPolicy.Reason reason) {
-        input.requireFrames(reason);
     }
 
     /**

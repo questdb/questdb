@@ -578,8 +578,10 @@ public class BatchEngineTest extends AbstractCairoTest {
             {"SELECT l.id, r.id, r.s FROM fl_l l LT JOIN fl_r r ON (vk) TOLERANCE 10m", "Lt Join Frame Lookup", "4"},
             {"SELECT l.id, r.id, r.s FROM fl_l l ASOF JOIN (fl_r WHERE s <> 'v3') r ON (k)", "Asof Join Frame Lookup", "4"},
             {"SELECT l.id, h.offset, r.id, r.s FROM fl_l l HORIZON JOIN fl_r r ON (sk) LIST (-30s, 0s, 30s) AS h", "Horizon Join", "4"},
-            {"SELECT h.offset, r.s, count() c, sum(r.id) t FROM fl_l l HORIZON JOIN fl_r r ON (k) LIST (-30s, 0s) AS h ORDER BY h.offset, r.s",
+            {"SELECT h.offset, count() c, sum(r.id) t FROM fl_l l HORIZON JOIN fl_r r ON (k) LIST (-30s, 0s) AS h ORDER BY h.offset",
                     "FusedHorizonAggregate", "4"},
+            {"SELECT h.offset, r.s, count() c, sum(r.id) t FROM fl_l l HORIZON JOIN fl_r r ON (k) LIST (-30s, 0s) AS h ORDER BY h.offset, r.s",
+                    "Horizon Join", "4"},
             {"SELECT l.id, h.offset, r.id, r.s FROM fl_l l HORIZON JOIN (fl_r WHERE s <> 'v5') r ON (vk) LIST (0s, 30s) AS h", "Horizon Join", "4"}
     };
 
@@ -12168,6 +12170,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                 // two slaves, the second filtered
                 "SELECT m.id, h.offset, s.v, f.v, f.id FROM (m WHERE id > 0) m HORIZON JOIN s ON (k) HORIZON JOIN (s WHERE id % 3 = 0) f ON (n)"
                         + " LIST (-15s, 0s, 45s) AS h",
+                "SELECT h.offset, count() c, max(s.d) d, min(s.id) i FROM (m WHERE id > 0) m HORIZON JOIN s ON (k) LIST (-5s, 5s) AS h"
+                        + " GROUP BY h.offset ORDER BY h.offset",
                 "SELECT m.k, h.offset, count() c, max(s.d) d, min(s.id) i FROM (m WHERE id > 0) m HORIZON JOIN s ON (k) LIST (-5s, 5s) AS h"
                         + " GROUP BY m.k, h.offset ORDER BY m.k, h.offset",
                 // two master keys read one slave column: a master row whose two keys differ matches nothing
@@ -12200,7 +12204,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             final int workers = context == sqlExecutionContext ? 1 : 4;
             for (int pass = 0; pass < 2; pass++) {
                 for (String sql : horizons) {
-                    assertPlanLine(compiler, context, sql, sql.contains(" GROUP BY ") ? "FusedHorizonAggregate" : "Horizon Join", workers);
+                    assertPlanLine(compiler, context, sql, sql.contains(" GROUP BY h.offset") ? "FusedHorizonAggregate" : "Horizon Join", workers);
                     assertParallelMatchesLegacy(compiler, context, sql);
                 }
                 for (String sql : asofs) {

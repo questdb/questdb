@@ -50,9 +50,6 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
-import org.jetbrains.annotations.Nullable;
-
-import java.util.function.IntPredicate;
 
 import static io.questdb.cairo.ColumnType.*;
 
@@ -119,35 +116,6 @@ public final class JoinKeyLayout implements Mutable {
         this.slaveSymbolColumns = slaveSymbolColumns;
     }
 
-    /**
-     * Lays out the keys of a join step that the join looks up, see {@link JoinKey#getLookupKeyIndex}, without converting
-     * SYMBOL keys to INT.
-     */
-    public static JoinKeyLayout of(OutputSchema masterOutput, OutputSchema slaveOutput, ObjList<JoinKey> keys, RecordMetadata masterMetadata,
-                                   RecordMetadata slaveMetadata, boolean isSelfJoin) {
-        return of(masterOutput, slaveOutput, keys, masterMetadata, slaveMetadata, isSelfJoin, null);
-    }
-
-    public static JoinKeyLayout of(OutputSchema masterOutput, OutputSchema slaveOutput, ObjList<JoinKey> keys, RecordMetadata masterMetadata,
-                                   RecordMetadata slaveMetadata, boolean isSelfJoin, @Nullable IntList slaveMapping) {
-        final JoinKeyLayout layout = new JoinKeyLayout(new IntList(), new IntList());
-        JoinFactoryGenerator.resolveKeys(masterOutput, slaveOutput, keys, layout);
-        if (!isSelfJoin) {
-            for (int i = 0, n = layout.mappings.size(); i < n; i++) {
-                if (layout.mappings.getQuick(i) == JoinKey.Mapping.SHARED_SYMBOL_TABLE) {
-                    layout.mappings.setQuick(i, JoinKey.Mapping.VALUE);
-                }
-            }
-        }
-        if (slaveMapping != null) {
-            for (int i = 0, n = layout.slaveIndexes.size(); i < n; i++) {
-                layout.slaveIndexes.setQuick(i, slaveMapping.getQuick(layout.slaveIndexes.getQuick(i)));
-            }
-        }
-        layout.of(masterMetadata, slaveMetadata);
-        return layout;
-    }
-
     @Override
     public void clear() {
         keyTypes.clear();
@@ -163,34 +131,6 @@ public final class JoinKeyLayout implements Mutable {
         slaveSymbolColumns.clear();
         slaveTimestampAsMixedKey.clear();
         clearSinks();
-    }
-
-    /**
-     * The column of {@code metadata}, the master's or the slave's, that holds the single key in the key's own type, which
-     * {@code isKeyType} accepts, or -1: its values are the bytes the record sink copies.
-     */
-    public int getSingleKeyColumn(RecordMetadata metadata, boolean master, IntPredicate isKeyType) {
-        if (keyTypes.getColumnCount() == 1 && isKeyType.test(keyTypes.getColumnType(0))) {
-            final int column = (master ? masterColumns : slaveColumns).getColumnIndexFactored(0);
-            if (metadata.getColumnType(column) == keyTypes.getColumnType(0)) {
-                return column;
-            }
-        }
-        return -1;
-    }
-
-    public int getSingleLongKeyColumn(RecordMetadata metadata, boolean master) {
-        if (keyTypes.getColumnCount() == 1 && keyTypes.getColumnType(0) == ColumnType.LONG) {
-            final int column = (master ? masterColumns : slaveColumns).getColumnIndexFactored(0);
-            if (metadata.getColumnType(column) == ColumnType.LONG) {
-                return column;
-            }
-        }
-        return -1;
-    }
-
-    public ArrayColumnTypes getKeyTypes() {
-        return keyTypes;
     }
 
     private static JoinKey.Mapping slaveSymbolKeyMapping(int masterType) {

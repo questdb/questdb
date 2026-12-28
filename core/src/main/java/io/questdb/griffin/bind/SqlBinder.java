@@ -813,7 +813,7 @@ public final class SqlBinder implements Mutable {
         } else {
             final int joinedMark = joinBinder.joinedSubqueryMark();
             if (isSubqueryPredicateJoined(source, executionContext)) {
-                where = joinBinder.extractSubqueryPredicates(where);
+                where = joinBinder.extractSubqueryPredicates(where, isValueSubqueryJoined(source));
             }
             if (isValueSubqueryJoined(source)) {
                 joinBinder.collectValueSubqueries(where);

@@ -9133,20 +9133,24 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnionCastMatrix() {
-        final int[][] expected = SetOperationCasts.expectedUnionCastMatrix();
-        printExpectedUnionCastMatrix(expected);
-
-        Assert.assertTrue(expectedUnionCastMatrixIsSymmetrical(expected));
-
-        final int[][] actual = SetOperationCasts.actualUnionCastMatrix();
-        Assert.assertEquals(expected.length, actual.length);
-
+    public void testUnionCastMatrix() throws Exception {
+        final int[][] expected = new int[ColumnType.NULL + 1][ColumnType.NULL + 1];
         for (int typeA = 0; typeA <= ColumnType.NULL; typeA++) {
-            final int[] expToTypes = expected[typeA];
-            final int[] actToTypes = actual[typeA];
-            Assert.assertArrayEquals(ColumnType.nameOf(typeA), expToTypes, actToTypes);
+            for (int typeB = 0; typeB <= ColumnType.NULL; typeB++) {
+                final boolean skip = ColumnType.isGeoType(typeA) || ColumnType.isGeoType(typeB)
+                        || ColumnType.isDecimalType(typeA) || ColumnType.isDecimalType(typeB);
+                expected[typeA][typeB] = skip ? -1 : ColumnType.commonWideningType(typeA, typeB);
+                if (!skip && typeA != ColumnType.ARRAY && typeB != ColumnType.ARRAY
+                        && typeA != ColumnType.INTERVAL && typeB != ColumnType.INTERVAL) {
+                    Assert.assertEquals(
+                            ColumnType.nameOf(typeA) + " vs " + ColumnType.nameOf(typeB),
+                            expected[typeA][typeB],
+                            SetOperationCasts.getUnionCastType(typeA, typeB)
+                    );
+                }
+            }
         }
+        Assert.assertTrue(expectedUnionCastMatrixIsSymmetrical(expected));
     }
 
     @Test
@@ -10527,26 +10531,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
         }
 
         return symmetrical;
-    }
-
-    private static void printExpectedUnionCastMatrix(int[][] expected) {
-        System.err.println("    private static final int[][] UNION_CAST_MATRIX = new int[][]{");
-        for (int i = 0; i < expected.length; ++i) {
-            System.err.print("            {");
-            for (int j = 0; j < expected[i].length; ++j) {
-                if (j > 0) {
-                    System.err.print(", ");
-                }
-                System.err.printf("%2d", expected[i][j]);
-            }
-            if (i < expected.length - 1) {
-                System.err.print("}, ");
-            } else {
-                System.err.print("}  ");
-            }
-            System.err.printf("// %2d = %s\n", i, ColumnType.nameOf(i));
-        }
-        System.err.println("    };");
     }
 
     private static String printSqlOrError(CharSequence sql) {

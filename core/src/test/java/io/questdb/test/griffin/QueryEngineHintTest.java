@@ -29,6 +29,7 @@ import io.questdb.ServerMain;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientFactory;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
@@ -44,6 +45,7 @@ import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.log.LogFactory;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.cutlass.http.TestHttpClient;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -392,6 +394,88 @@ public class QueryEngineHintTest extends AbstractBatchPlanTest {
             TestUtils.assertEquals(EXPECTED_JOIN_ROWS, rows(QueryEngine.LEGACY, "SELECT /*+ query_engine(batch) */" + JOIN_QUERY));
             TestUtils.assertEquals(EXPECTED_JOIN_ROWS, rows(QueryEngine.LEGACY, "SELECT /*+ query_engine(legacy) */" + JOIN_QUERY));
             TestUtils.assertEquals(EXPECTED_JOIN_ROWS, rows(QueryEngine.LEGACY, "SELECT /*+ query_engine(batch) read_mode(direct_io) */" + JOIN_QUERY));
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerRejectsExplainAnalyzeAndBatchEngineRequests() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            createTables();
+            final String expectedAnalyzeErr = "EXPLAIN ANALYZE needs the batch query engine; disable cairo.sql.legacy.planner.enabled";
+            assertException("EXPLAIN ANALYZE SELECT 1", 8, expectedAnalyzeErr);
+            assertException("EXPLAIN (ANALYZE) SELECT 1", 9, expectedAnalyzeErr);
+            assertException("EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1", 22, expectedAnalyzeErr);
+            assertException("EXPLAIN (FORMAT JSON, ", 21, "explain option expected");
+
+            // L3: table named "analyze" still works with EXPLAIN analyze / EXPLAIN (analyze)
+            execute("CREATE TABLE analyze (x INT)");
+            execute("INSERT INTO analyze VALUES (1)");
+            Assert.assertTrue(rows(QueryEngine.LEGACY, "EXPLAIN analyze").contains("analyze"));
+            Assert.assertTrue(rows(QueryEngine.LEGACY, "EXPLAIN (analyze)").contains("analyze"));
+            assertException("EXPLAIN ANALYZE SELECT 1", 8, expectedAnalyzeErr);
+            assertException("EXPLAIN (ANALYZE) SELECT 1", 9, expectedAnalyzeErr);
+
+            try (ServerMain server = ServerMain.create(
+                    root,
+                    Map.of(
+                            PropertyKey.HTTP_BIND_TO.getEnvVarName(), "127.0.0.1:0",
+                            PropertyKey.PG_NET_BIND_TO.getEnvVarName(), "127.0.0.1:0",
+                            PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED.getEnvVarName(), "true"
+                    )
+            )) {
+                server.start();
+                final int httpPort = server.getHttpServerPort();
+                final int pgPort = server.getPgWireServerPort();
+                final String expectedEngineErr = "query_engine=batch is not supported while cairo.sql.legacy.planner.enabled=true";
+
+                try (HttpClient http = HttpClientFactory.newPlainTextInstance()) {
+                    final Utf8StringSink body = new Utf8StringSink();
+                    final HttpClient.Request batchReq = http.newRequest("localhost", httpPort);
+                    batchReq.GET().url("/exec").query("query", "SELECT 1").query("query_engine", "batch");
+                    try (HttpClient.ResponseHeaders rsp = batchReq.send()) {
+                        rsp.await();
+                        rsp.getResponse().copyTextTo(body);
+                    }
+                    TestUtils.assertEquals(
+                            "{\"query\":\"SELECT 1\",\"error\":\"" + expectedEngineErr + "\",\"position\":0}",
+                            body
+                    );
+
+                    body.clear();
+                    final HttpClient.Request legacyReq = http.newRequest("localhost", httpPort);
+                    legacyReq.GET().url("/exec").query("query", "SELECT 1").query("query_engine", "legacy");
+                    try (HttpClient.ResponseHeaders rsp = legacyReq.send()) {
+                        rsp.await();
+                        rsp.getResponse().copyTextTo(body);
+                    }
+                    TestUtils.assertEquals(
+                            "{\"query\":\"SELECT 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                            body
+                    );
+                }
+
+                final Properties batchProps = new Properties();
+                batchProps.setProperty("user", "admin");
+                batchProps.setProperty("password", "quest");
+                batchProps.setProperty("options", "-c query_engine=batch");
+                final SQLException pgErr = Assert.assertThrows(
+                        SQLException.class,
+                        () -> DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + pgPort + "/qdb", batchProps)
+                );
+                TestUtils.assertContains(pgErr.getMessage(), expectedEngineErr);
+
+                final Properties legacyProps = new Properties();
+                legacyProps.setProperty("user", "admin");
+                legacyProps.setProperty("password", "quest");
+                legacyProps.setProperty("options", "-c query_engine=legacy");
+                try (Connection conn = DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + pgPort + "/qdb", legacyProps);
+                     Statement stmt = conn.createStatement();
+                     ResultSet rs = stmt.executeQuery("SELECT 1")) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertEquals(1, rs.getInt(1));
+                }
+            }
         });
     }
 

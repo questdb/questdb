@@ -30,8 +30,9 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.DecimalDigits;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
+import io.questdb.griffin.batch.agg.AggregateFilters;
 import io.questdb.griffin.batch.expr.InputProjection;
-import io.questdb.griffin.batch.expr.PhysicalMatchedProjection;
+import io.questdb.griffin.batch.expr.PhysicalProjection;
 import io.questdb.griffin.batch.join.AsofSide;
 import io.questdb.griffin.batch.join.JoinKeyColumns;
 import io.questdb.griffin.batch.join.JoinScan;
@@ -135,7 +136,7 @@ final class TimeStepPlanner {
      * whose timestamp is column {@code timeColumnId} of {@code left}, the input that the drivers of {@code rows} read. Null
      * when any row can match, as no input tells the last left time or the right rows are in no order.
      */
-    private static @Nullable PhysicalTimeBuild.Bound bound(DriverRows rows, LogicalPlan left, int timeColumnId, LogicalPlan right, long lead) {
+    static @Nullable PhysicalTimeBuild.Bound bound(DriverRows rows, LogicalPlan left, int timeColumnId, LogicalPlan right, long lead) {
         final int timestampIndex = PhysicalProperties.timestampIndex(right);
         if (rows.isFannedOut() || rows.isShared()) {
             return null;
@@ -972,8 +973,8 @@ final class TimeStepPlanner {
      * last row of the side that can match, or null when any can. The join puts out {@code outputColumns} of the input. The
      * caller owns the side.
      */
-    private TimeSide addSlave(DriverRows rows, LogicalPlan input, IntList outputColumns, ObjList<JoinKey> keys, @Nullable BoundExpression check, InputProjection left,
-                              OutputSchema leftOutput, @Nullable PhysicalTimeBuild.Bound bound) throws SqlException {
+    TimeSide addSlave(DriverRows rows, LogicalPlan input, IntList outputColumns, ObjList<JoinKey> keys, @Nullable BoundExpression check, InputProjection left,
+                      OutputSchema leftOutput, @Nullable PhysicalTimeBuild.Bound bound) throws SqlException {
         final int step = rows.addStep();
         final ScanPlan scan = searchedTable(input);
         if (scan != null) {
@@ -1049,7 +1050,7 @@ final class TimeStepPlanner {
         JoinScan joinScan = generator.segments.scan(scan);
         TimeSide.Table slave = null;
         PhysicalAsofJoin stage = null;
-        PhysicalMatchedProjection matched = null;
+        PhysicalProjection matched = null;
         try {
             final RecordMetadata scanned = joinScan.getMetadata();
             final IntList projToScan = new IntList(expressions.size());
@@ -1062,17 +1063,15 @@ final class TimeStepPlanner {
             }
             final IntList scanOutputColumns = new IntList();
             final IntList slavePassColumns = computedCount > 0 ? new IntList(slaveColumns.size()) : null;
-            final IntList computedExprIndex = computedCount > 0 ? new IntList(slaveColumns.size()) : null;
             final ObjList<BoundExpression> computedExprs = computedCount > 0 ? new ObjList<>(computedCount) : null;
-            final IntList computedTypes = computedCount > 0 ? new IntList(computedCount) : null;
             final int masterCount = masterColumns.size();
+            final int scanTsCol = scanOutput.getTimestampIndex();
             if (computedCount == 0) {
                 for (int j = 0, n = slaveColumns.size(); j < n; j++) {
                     scanOutputColumns.add(projToScan.getQuick(slaveColumns.getQuick(j)));
                 }
             } else {
                 // Slot 0 of scanOutputColumns is always the scan's designated timestamp column (non-NULL iff matched)
-                final int scanTsCol = scanOutput.getTimestampIndex();
                 scanOutputColumns.add(scanTsCol);
                 final IntIntHashMap scanColToLocal = new IntIntHashMap();
                 scanColToLocal.put(scanTsCol, 0);
@@ -1088,7 +1087,6 @@ final class TimeStepPlanner {
                             scanColToLocal.put(scanCol, localIdx);
                         }
                         slavePassColumns.add(masterCount + localIdx);
-                        computedExprIndex.add(-1);
                     } else {
                         final BoundExpression expr = expressions.getQuick(projCol);
                         tmpIds.clear();
@@ -1102,9 +1100,7 @@ final class TimeStepPlanner {
                             }
                         }
                         slavePassColumns.add(-1);
-                        computedExprIndex.add(computedExprs.size());
                         computedExprs.add(expr);
-                        computedTypes.add(slaveMetadata.getColumnType(projCol));
                     }
                 }
             }
@@ -1120,23 +1116,57 @@ final class TimeStepPlanner {
             }
             stage = PhysicalAsofJoin.of(asof(step, left, checkColumn), masterColumns, slave, generator.state.scope());
             slave = null;
+            final RecordMetadata joinedMetadata = JoinStepLayout.joined(join, position, masterMetadata, masterColumns, slaveMetadata, slaveColumns);
             if (computedCount > 0) {
-                final OutputSchema scanSchema = new OutputSchema();
+                int maxScanId = 0;
                 for (int i = 0, n = scanOutputColumns.size(); i < n; i++) {
-                    scanSchema.addColumnFrom(scanOutput, scanOutputColumns.getQuick(i));
+                    maxScanId = Math.max(maxScanId, scanOutput.getColumnId(scanOutputColumns.getQuick(i)));
                 }
-                scanSchema.freeze();
-                matched = PhysicalMatchedProjection.of(
-                        masterCount,
-                        scanOutputColumns.size(),
-                        masterCount,
-                        slavePassColumns,
-                        computedExprIndex,
-                        computedExprs,
-                        computedTypes,
-                        scanSchema,
-                        generator.state.scope()
+                final OutputSchema inputSchema = new OutputSchema();
+                for (int i = 0; i < masterCount; i++) {
+                    final int col = masterColumns.getQuick(i);
+                    inputSchema.add(maxScanId + 1 + i, "m_" + i, masterMetadata.getColumnType(col), true);
+                    inputSchema.setSymbolTableStatic(i, masterMetadata.isSymbolTableStatic(col));
+                }
+                for (int i = 0, n = scanOutputColumns.size(); i < n; i++) {
+                    inputSchema.addColumnFrom(scanOutput, scanOutputColumns.getQuick(i));
+                }
+                inputSchema.freeze();
+                final ColumnExpression rightTs = new ColumnExpression().of(
+                        scanOutput.getColumnId(scanTsCol),
+                        scanOutput.getColumnType(scanTsCol),
+                        0
                 );
+                final FunctionExpression isMatched = AggregateFilters.isTimestampNotNull(rightTs, 0);
+                final int outCount = masterCount + slaveColumns.size();
+                final ObjList<BoundExpression> projExprs = new ObjList<>(outCount);
+                final IntList projInputIndexes = new IntList(outCount);
+                for (int i = 0; i < masterCount; i++) {
+                    projExprs.add(null);
+                    projInputIndexes.add(i);
+                }
+                int computedIdx = 0;
+                for (int j = 0, n = slaveColumns.size(); j < n; j++) {
+                    final int passCol = slavePassColumns.getQuick(j);
+                    if (passCol >= 0) {
+                        projExprs.add(null);
+                        projInputIndexes.add(passCol);
+                    } else {
+                        final BoundExpression expr = computedExprs.getQuick(computedIdx++);
+                        final int type = joinedMetadata.getColumnType(masterCount + j);
+                        final BoundExpression guarded;
+                        if (ColumnType.isNull(type)) {
+                            guarded = expr;
+                        } else if (ColumnType.isSymbol(type)) {
+                            guarded = AggregateFilters.whereSymbol(isMatched, expr, expr.getPosition());
+                        } else {
+                            guarded = AggregateFilters.where(isMatched, expr, expr.getPosition());
+                        }
+                        projExprs.add(guarded);
+                        projInputIndexes.add(-1);
+                    }
+                }
+                matched = PhysicalProjection.of(projExprs, inputSchema, joinedMetadata, projInputIndexes, false, generator.state.scope());
             }
             final PhysicalAsofJoin ownedStage = stage;
             stage = null;
@@ -1150,7 +1180,7 @@ final class TimeStepPlanner {
                 rows.getStages().add(matched);
                 matched = null;
             }
-            rows.setRows(JoinStepLayout.joined(join, position, masterMetadata, masterColumns, slaveMetadata, slaveColumns), step.getOutput());
+            rows.setRows(joinedMetadata, step.getOutput());
         } catch (Throwable th) {
             Misc.free(matched, th);
             Misc.free(stage, th);
@@ -1225,7 +1255,7 @@ final class TimeStepPlanner {
      * Whether {@code value}, evaluated in its own declared output type over a table scan {@code input},
      * can fail on a column value. Unlike {@link BatchFallibility#canFail}, this allows non-fallible calls
      * returning variable-width or non-primitive types (VARCHAR, STRING, BINARY, SYMBOL, ARRAY, UUID, etc.)
-     * because {@code BatchMatchedProjection} stores the result directly without further type conversion.
+     * because the CASE-guarded projection stores the result directly without further type conversion.
      */
     private static boolean canProjectedExprFail(LogicalPlan input, BoundExpression value) {
         return canProjectedExprFail(input, value, false);
@@ -1257,7 +1287,7 @@ final class TimeStepPlanner {
                     final int srcType = arg.getDataType();
                     final int dstType = call.getDataType();
                     // A bind-variable cast inside a conditional branch (CASE / SWITCH / COALESCE / AND / OR)
-                    // executes only for matched rows that take that branch, so BatchMatchedProjection defers
+                    // executes only for matched rows that take that branch, so the CASE-guarded projection defers
                     // its cell error without swallowing unconditional constant/bind cast failures on 0 matches.
                     final boolean isConditionalBindCast = isConditional && arg instanceof BindVariableExpression;
                     if (!isConditionalBindCast
@@ -1336,7 +1366,7 @@ final class TimeStepPlanner {
      * collects them: a scan in timestamp order, with or without a filter that reads the same rows again and a projection
      * that selects columns, which no other part of the plan reads.
      */
-    private @Nullable ScanPlan searchedTable(LogicalPlan input) {
+    @Nullable ScanPlan searchedTable(LogicalPlan input) {
         final ProjectPlan selection = selection(input);
         final ScanPlan scan = JoinStepRules.scanUnderFilter(PlanRules.joinInput(selection != null ? selection.getChild() : input));
         return scan != null && JoinStepRules.isAscendingProbeScan(scan) && scan.getOutput().getTimestampIndex() >= 0

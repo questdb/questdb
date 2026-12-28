@@ -141,86 +141,6 @@ public final class BindScopeStack implements Mutable {
         return false;
     }
 
-    @TestOnly
-    public Mutable aggregateScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.aggregateOrNull();
-    }
-
-    @TestOnly
-    public Mutable cursorScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.cursorOrNull();
-    }
-
-    @TestOnly
-    public boolean hasAggregateScope(int depth) {
-        return scopes.getQuick(depth).scope.hasAggregateScope();
-    }
-
-    @TestOnly
-    public boolean hasCursorScope(int depth) {
-        return scopes.getQuick(depth).scope.hasCursorScope();
-    }
-
-    @TestOnly
-    public boolean hasJoinScope(int depth) {
-        return scopes.getQuick(depth).scope.hasJoinScope();
-    }
-
-    @TestOnly
-    public boolean hasNonTimestampReferenceIds(int depth) {
-        return scopes.getQuick(depth).scope.hasNonTimestampReferenceIds();
-    }
-
-    @TestOnly
-    public boolean hasOrderOutputIndexes(int depth) {
-        return scopes.getQuick(depth).scope.hasOrderOutputIndexes();
-    }
-
-    @TestOnly
-    public boolean hasOuterScope(int depth) {
-        return scopes.getQuick(depth).scope.hasOuterScope();
-    }
-
-    @TestOnly
-    public boolean hasPivotScope(int depth) {
-        return scopes.getQuick(depth).scope.hasPivotScope();
-    }
-
-    @TestOnly
-    public boolean hasReferenceScope(int depth) {
-        return scopes.getQuick(depth).scope.hasReferenceScope();
-    }
-
-    @TestOnly
-    public boolean hasSampleByScope(int depth) {
-        return scopes.getQuick(depth).scope.hasSampleByScope();
-    }
-
-    @TestOnly
-    public boolean hasSelectAliasIndexes(int depth) {
-        return scopes.getQuick(depth).scope.hasSelectAliasIndexes();
-    }
-
-    @TestOnly
-    public boolean hasSubstitutionScope(int depth) {
-        return scopes.getQuick(depth).scope.hasSubstitutionScope();
-    }
-
-    @TestOnly
-    public boolean hasTranslatingAliases(int depth) {
-        return scopes.getQuick(depth).scope.hasTranslatingAliases();
-    }
-
-    @TestOnly
-    public boolean hasTranslatingCopyIds(int depth) {
-        return scopes.getQuick(depth).scope.hasTranslatingCopyIds();
-    }
-
-    @TestOnly
-    public boolean hasWindowScope(int depth) {
-        return scopes.getQuick(depth).scope.hasWindowScope();
-    }
-
     /**
      * Returns the largest room, in values, that a list or set of a scope keeps, see {@link BindScope#capacity()}.
      */
@@ -234,38 +154,8 @@ public final class BindScopeStack implements Mutable {
     }
 
     @TestOnly
-    public Mutable joinScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.joinOrNull();
-    }
-
-    @TestOnly
-    public Mutable outerScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.outerOrNull();
-    }
-
-    @TestOnly
-    public Mutable pivotScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.pivotOrNull();
-    }
-
-    @TestOnly
-    public Mutable sampleByScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.sampleByOrNull();
-    }
-
-    @TestOnly
     public int scopeCount() {
         return scopes.size();
-    }
-
-    @TestOnly
-    public Mutable substitutionScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.substitutionOrNull();
-    }
-
-    @TestOnly
-    public Mutable windowScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.windowOrNull();
     }
 
     private BindScope scopeAt(int depth) {

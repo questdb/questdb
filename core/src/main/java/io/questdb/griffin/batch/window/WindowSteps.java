@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.window;
 
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.expr.InputProjection;
+import io.questdb.griffin.batch.expr.PhysicalColumnSelection;
 import io.questdb.griffin.batch.plan.BatchOperatorLowering;
 import io.questdb.griffin.batch.plan.PhysicalOperator;
 import io.questdb.griffin.batch.plan.PlanRules;
@@ -37,8 +38,10 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.WindowLowering;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -66,22 +69,33 @@ public final class WindowSteps {
     private final IntList latePlaces;
     private final RecordMetadata metadata;
     private final InputProjection projection;
+    // when every call in the window has an empty frame, selects the output columns from the projection directly
+    private final @Nullable IntList selection;
     private final ObjList<WindowStep> steps;
 
-    private WindowSteps(InputProjection projection, ObjList<WindowStep> steps, RecordMetadata metadata, @Nullable LateColumns late, IntList latePlaces) {
+    private WindowSteps(InputProjection projection, ObjList<WindowStep> steps, RecordMetadata metadata, @Nullable LateColumns late,
+                        IntList latePlaces, @Nullable IntList selection) {
         this.projection = projection;
         this.steps = steps;
         this.metadata = metadata;
         this.late = late;
         this.latePlaces = latePlaces;
+        this.selection = selection;
     }
 
     /**
      * Whether drivers can take the rows of {@code plan} together: any thread may compute its keys and its arguments.
      */
     public static boolean isParallel(WindowPlan plan) {
+        final OutputSchema input = plan.getChild().getOutput();
+        final int timestampType = input.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : input.getColumnType(input.getTimestampIndex());
         for (int i = 0, n = plan.getFunctions().size(); i < n; i++) {
-            if (PlanRules.isSerial(plan.getFunctions().getQuick(i).getArguments()) || PlanRules.isSerial(plan.getSpecs().getQuick(i).getPartitionBy())) {
+            final FunctionExpression call = plan.getFunctions().getQuick(i);
+            final WindowSpec spec = plan.getSpecs().getQuick(i);
+            if (WindowFrame.of(call, spec, timestampType).isEmpty()) {
+                continue;
+            }
+            if (PlanRules.isSerial(call.getArguments()) || PlanRules.isSerial(spec.getPartitionBy())) {
                 return false;
             }
         }
@@ -138,10 +152,13 @@ public final class WindowSteps {
     }
 
     /**
-     * Adds the stage that reads what the steps leave out, if there is any, to {@code operators}, behind them.
+     * Adds the stage that reads what the steps leave out, or selects the output columns directly when every call
+     * had an empty frame, to {@code operators}, behind them.
      */
     public void addLateRead(ObjList<PhysicalOperator<?>> operators) {
-        if (late != null) {
+        if (selection != null) {
+            operators.add(new PhysicalColumnSelection(metadata, selection));
+        } else if (late != null) {
             operators.add(new PhysicalLateRead(late, latePlaces));
         }
     }
@@ -208,20 +225,34 @@ public final class WindowSteps {
 
         private WindowSteps build(boolean canReadLate, @Nullable IntHashSet usedOutputs) {
             // in the order in which the query names the values
+            final int timestampType = base.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : base.getTimestampType();
             final ObjList<IntList> arguments = new ObjList<>(calls.size());
             final ObjList<IntList> keys = new ObjList<>(calls.size());
+            final IntList emptySlots = new IntList(calls.size());
             for (int i = 0, n = calls.size(); i < n; i++) {
-                arguments.add(argumentsOf(calls.getQuick(i)));
-                keys.add(isAnywhere(i) ? null : keysOf(BatchWindowCompiler.partitionInputs(calls.getQuick(i), plan.getSpecs().getQuick(i))));
+                final FunctionExpression call = calls.getQuick(i);
+                final WindowSpec spec = plan.getSpecs().getQuick(i);
+                if (WindowFrame.of(call, spec, timestampType).isEmpty()) {
+                    final ConstantExpression constant = call.getOverload().getWindowLowering() == WindowLowering.Family.COUNT
+                            ? new ConstantExpression().ofLong(0, call.getPosition())
+                            : new ConstantExpression().ofNullOfType(call.getDataType(), call.getPosition());
+                    emptySlots.add(projection.add(constant, call.getDataType(), "empty"));
+                    arguments.add(null);
+                    keys.add(null);
+                } else {
+                    emptySlots.add(-1);
+                    arguments.add(argumentsOf(call));
+                    keys.add(isAnywhere(i) ? null : keysOf(BatchWindowCompiler.partitionInputs(call, spec)));
+                }
             }
             // a call that no PARTITION BY changes goes with any other
             for (int i = 0, n = calls.size(); i < n; i++) {
-                if (keys.getQuick(i) != null) {
+                if (emptySlots.getQuick(i) < 0 && keys.getQuick(i) != null) {
                     addToStep(i, keys.getQuick(i), arguments.getQuick(i));
                 }
             }
             for (int i = 0, n = calls.size(); i < n; i++) {
-                if (keys.getQuick(i) == null) {
+                if (emptySlots.getQuick(i) < 0 && keys.getQuick(i) == null) {
                     addToStep(i, null, arguments.getQuick(i));
                 }
             }
@@ -234,9 +265,14 @@ public final class WindowSteps {
                 final int source = sources.getQuick(i);
                 final boolean isDead = usedOutputs != null && source >= 0 && !usedOutputs.contains(i);
                 deadOutputs.add(isDead);
-                sources.setQuick(i, source >= 0 ? source : rowColumns - source - 1);
+                if (source >= 0) {
+                    sources.setQuick(i, source);
+                } else {
+                    final int emptySlot = emptySlots.getQuick(-source - 1);
+                    sources.setQuick(i, emptySlot >= 0 ? emptySlot : rowColumns - source - 1);
+                }
             }
-            final LateColumns late = canReadLate ? lateColumns(sources, deadOutputs) : null;
+            final LateColumns late = canReadLate && steps.size() > 0 ? lateColumns(sources, deadOutputs) : null;
             final IntList latePlaces = new IntList(sources.size());
             RecordMetadata lastOutput = output;
             IntList stepSlots = identity(rowColumns);
@@ -261,7 +297,7 @@ public final class WindowSteps {
                 stepInput = stepMetadata;
                 stepSlots = stepOutput;
             }
-            return new WindowSteps(projection, built, output, late, latePlaces);
+            return new WindowSteps(projection, built, output, late, latePlaces, built.size() == 0 ? sources : null);
         }
 
         // adds call index to a step with the keys, or to any when they are null; a stream knows the peers of one order alone

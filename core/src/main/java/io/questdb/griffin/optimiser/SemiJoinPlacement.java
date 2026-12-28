@@ -35,7 +35,6 @@ import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -183,34 +182,5 @@ final class SemiJoinPlacement implements OptimiserPass {
             }
         }
         return plan;
-    }
-
-    private static final class ObservedFinder implements PlanExpressionVisitor, PlanVisitor {
-        private boolean hasObserved;
-
-        @Override
-        public TreeWalk visit(LogicalPlan plan) {
-            plan.visitReads(this);
-            return hasObserved ? TreeWalk.STOP : TreeWalk.CONTINUE;
-        }
-
-        @Override
-        public int visitColumnId(int columnId, int position) {
-            return columnId;
-        }
-
-        @Override
-        public BoundExpression visitExpression(BoundExpression expression) {
-            if (!hasObserved && SqlExecutionRequirements.isObserved(expression)) {
-                hasObserved = true;
-            }
-            return expression;
-        }
-
-        private boolean hasObserved(LogicalPlan plan) {
-            hasObserved = false;
-            plan.walkTopDown(this);
-            return hasObserved;
-        }
     }
 }

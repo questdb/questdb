@@ -84,11 +84,6 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
      * computes, so the projection writes the text and its dictionaries mint no key. {@code numbers}: those of build rows that
      * columns of {@code base} have, which pass behind the columns of the plan, or null.
      */
-    public static PhysicalProjection of(ProjectPlan project, RecordMetadata base, boolean isTextResult, @Nullable BuildRowNumbers numbers, ExecutionScope scope)
-            throws SqlException {
-        return of(project, base, isTextResult, numbers, null, scope);
-    }
-
     public static PhysicalProjection of(ProjectPlan project, RecordMetadata base, boolean isTextResult, @Nullable BuildRowNumbers numbers,
                                    @Nullable BitSet compactRoots, ExecutionScope scope) throws SqlException {
         assert !BatchOperatorLowering.isReferencing(project);

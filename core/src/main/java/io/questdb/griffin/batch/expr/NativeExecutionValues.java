@@ -285,12 +285,6 @@ public final class NativeExecutionValues implements QuietCloseable {
         return tracker != null && tracker.hasLimit() ? Math.max(tracker.getBudget().getBatchShare() / SCRATCH_PART, 1) : 0;
     }
 
-    /** Rewinds {@code state} and the functions of the server columns for another pass over the rows. */
-    public void toTop(long state) {
-        NativeExpressions.toTop(state);
-        serverColumns.toTop();
-    }
-
     /**
      * Gives {@code state} the random sequence of the execution and returns the address where the state keeps it, or 0
      * for a program that draws nothing.

@@ -47,10 +47,6 @@ public final class PhysicalSerialJoinSides extends PhysicalSource<BatchSource> {
     private final PhysicalPipeline master;
     private final PhysicalPipeline slave;
 
-    public PhysicalSerialJoinSides(PhysicalPipeline master, PhysicalPipeline slave) {
-        this(master, slave, false);
-    }
-
     public PhysicalSerialJoinSides(PhysicalPipeline master, PhysicalPipeline slave, boolean isExplainMasterBuilt) {
         this.master = master;
         this.slave = slave;

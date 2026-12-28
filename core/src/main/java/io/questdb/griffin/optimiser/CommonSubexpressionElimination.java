@@ -27,7 +27,6 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.CharacterStore;
-import io.questdb.griffin.FilteredAggregateFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.ScalarLowering;
@@ -176,24 +175,6 @@ final class CommonSubexpressionElimination implements OptimiserPass {
         return "common subexpression elimination";
     }
 
-    private static int aggregateFilterCount(FunctionExpression agg) {
-        int count = 0;
-        FunctionFactoryDescriptor desc = agg.getOverload();
-        while (desc.getImplementation() instanceof FilteredAggregateFactory filtered) {
-            desc = filtered.getBase();
-            count++;
-        }
-        return count;
-    }
-
-    private static FunctionFactoryDescriptor baseAggregateOverload(FunctionExpression agg) {
-        FunctionFactoryDescriptor desc = agg.getOverload();
-        while (desc.getImplementation() instanceof FilteredAggregateFactory filtered) {
-            desc = filtered.getBase();
-        }
-        return desc;
-    }
-
     private static boolean isCallLocallyFallible(FunctionExpression call) {
         final FunctionFactoryDescriptor overload = call.getOverload();
         if (!Fallibility.areArgumentsInfallible(call) || overload.getFactory().isFallible(call.getArguments())) {
@@ -327,7 +308,7 @@ final class CommonSubexpressionElimination implements OptimiserPass {
     }
 
     private static boolean isGroupingCall(FunctionExpression call) {
-        return baseAggregateOverload(call).getAggregateLowering() == AggregateLowering.Family.GROUPING;
+        return OptimiserContext.baseAggregateOverload(call).getAggregateLowering() == AggregateLowering.Family.GROUPING;
     }
 
     private static boolean isGuardedArgument(FunctionExpression call, int argIndex) {
@@ -610,7 +591,7 @@ final class CommonSubexpressionElimination implements OptimiserPass {
                 continue;
             }
             final int totalArgCount = agg.getArgumentCount();
-            final int filterCount = aggregateFilterCount(agg);
+            final int filterCount = OptimiserContext.aggregateFilterCount(agg);
             final int baseArgCount = totalArgCount - filterCount;
             final boolean hasFilter = filterCount > 0;
             // Filter conditions evaluate unconditionally; aggregate arguments are guarded by them.
@@ -681,7 +662,7 @@ final class CommonSubexpressionElimination implements OptimiserPass {
                 continue;
             }
             final int totalArgCount = agg.getArgumentCount();
-            final int filterCount = aggregateFilterCount(agg);
+            final int filterCount = OptimiserContext.aggregateFilterCount(agg);
             final int baseArgCount = totalArgCount - filterCount;
             final boolean hasFilter = filterCount > 0;
             for (int j = baseArgCount; j < totalArgCount; j++) {

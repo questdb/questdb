@@ -26,12 +26,15 @@ package io.questdb.griffin.bind;
 
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.Subquery;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -59,6 +62,9 @@ final class JoinedSubqueries implements Mutable {
     private static final int KEPT = 3;
     // states: a set filter candidate the clause holds until resolve() decides it
     private static final int PENDING = 1;
+    private static final int PENDING_NESTED = 4;
+    // states: a nested IN (query) resolved into a pre-bound mark-join VALUE sub-query
+    private static final int RESOLVED_NESTED = 5;
     // kinds
     private static final int SEMI = 0;
     private static final int VALUE = 2;
@@ -68,6 +74,8 @@ final class JoinedSubqueries implements Mutable {
     private final ObjList<BoundExpression> boundInValues = new ObjList<>();
     private final BindContext ctx;
     private final IntList kinds = new IntList();
+    private final ObjectPool<QueryColumn> markColumns = new ObjectPool<>(QueryColumn.FACTORY, 4);
+    private final ObjectPool<QueryModel> markModels = new ObjectPool<>(QueryModel.FACTORY, 4);
     // the predicate, or the query node of a value sub-query
     private final ObjList<ExpressionNode> nodes = new ObjList<>();
     // the predicate's state: DETACHED, PENDING, JOINED or KEPT
@@ -85,6 +93,8 @@ final class JoinedSubqueries implements Mutable {
         boundInValues.clear();
         conjuncts.clear();
         kinds.clear();
+        markColumns.clear();
+        markModels.clear();
         nodes.clear();
         states.clear();
         subqueries.clear();
@@ -135,16 +145,18 @@ final class JoinedSubqueries implements Mutable {
     /**
      * Detaches the sub-query predicates among the conjuncts of the clause, in their written order, and returns the
      * clause the other conjuncts make, null when none is left. It records each, and leaves the set filter candidates
-     * in the clause, see {@link #isPending}. The clause is the binder's copy of the model's, which it may restructure.
+     * in the clause, see {@link #isPending}. When {@code isNestedJoined} is true, predicates nested below OR, NOT, or
+     * CASE are also collected for mark-join lowering. The clause is the binder's copy of the model's, which it may
+     * restructure.
      */
     @Nullable
-    ExpressionNode extract(@Nullable ExpressionNode where) {
+    ExpressionNode extract(@Nullable ExpressionNode where, boolean isNestedJoined) {
         if (where == null) {
             return null;
         }
         if (ctx.functionBinder.isIntrinsicConjunction(where)) {
-            final ExpressionNode left = extract(where.lhs);
-            final ExpressionNode right = extract(where.rhs);
+            final ExpressionNode left = extract(where.lhs, isNestedJoined);
+            final ExpressionNode right = extract(where.rhs, isNestedJoined);
             if (left == null || right == null) {
                 return left == null ? right : left;
             }
@@ -159,7 +171,7 @@ final class JoinedSubqueries implements Mutable {
                 && where.rhs != null && isPredicate(where.rhs)) {
             return addPredicate(where.rhs, where, ANTI);
         }
-        return where;
+        return isNestedJoined ? rewriteNestedPredicates(where, where) : where;
     }
 
     /**
@@ -185,6 +197,10 @@ final class JoinedSubqueries implements Mutable {
     ExpressionNode getInValue(int index) {
         final ExpressionNode predicate = nodes.getQuick(index);
         return predicate.paramCount == 2 ? predicate.lhs : null;
+    }
+
+    ExpressionNode getNode(int index) {
+        return nodes.getQuick(index);
     }
 
     int getPosition(int index) {
@@ -229,7 +245,8 @@ final class JoinedSubqueries implements Mutable {
      */
     boolean hasPending(int mark) {
         for (int i = mark, n = states.size(); i < n; i++) {
-            if (states.getQuick(i) == PENDING) {
+            final int state = states.getQuick(i);
+            if (state == PENDING || state == PENDING_NESTED) {
                 return true;
             }
         }
@@ -259,7 +276,10 @@ final class JoinedSubqueries implements Mutable {
      * Whether the value sub-query at {@code index} is the first of those from {@code mark} on that its conjunct reads.
      */
     boolean isFirstOfConjunct(int index, int mark) {
-        return index == mark || !isValue(index - 1) || conjuncts.getQuick(index - 1) != conjuncts.getQuick(index);
+        return index == mark
+                || !isValue(index - 1)
+                || states.getQuick(index - 1) == RESOLVED_NESTED
+                || conjuncts.getQuick(index - 1) != conjuncts.getQuick(index);
     }
 
     /**
@@ -276,6 +296,21 @@ final class JoinedSubqueries implements Mutable {
      * negation, which the clause holds.
      */
     boolean isPending(int index) {
+        final int state = states.getQuick(index);
+        return state == PENDING || state == PENDING_NESTED;
+    }
+
+    /**
+     * Whether the predicate is a nested {@code value IN (query)} below OR/NOT/CASE awaiting mark-join resolution.
+     */
+    boolean isPendingNested(int index) {
+        return states.getQuick(index) == PENDING_NESTED;
+    }
+
+    /**
+     * Whether the predicate is a top-level set filter candidate awaiting {@link #resolve}.
+     */
+    boolean isPendingTopLevel(int index) {
         return states.getQuick(index) == PENDING;
     }
 
@@ -286,13 +321,50 @@ final class JoinedSubqueries implements Mutable {
         return kinds.getQuick(index) == VALUE;
     }
 
+    QueryModel nextMarkModel(int position) {
+        final QueryModel model = markModels.next();
+        model.setModelPosition(position);
+        return model;
+    }
+
     /**
-     * Decides the set filter candidate at {@code index}: the clause keeps it as a filter, or the block joins it, and
-     * {@link #detachJoined} then detaches it from the clause.
+     * Decides the top-level set filter candidate at {@code index}: the clause keeps it as a filter, or the block joins
+     * it, and {@link #detachJoined} then detaches it from the clause.
      */
     void resolve(int index, boolean isKept) {
         assert states.getQuick(index) == PENDING;
         states.setQuick(index, isKept ? KEPT : JOINED);
+    }
+
+    /**
+     * Marks a nested {@code IN (query)} candidate as kept on the native SYMBOL set-filter path.
+     */
+    void resolveKept(int index) {
+        assert states.getQuick(index) == PENDING_NESTED;
+        states.setQuick(index, KEPT);
+    }
+
+    /**
+     * Replaces a nested {@code IN (query)} candidate in place with {@code 0L < wrappedQuery} backed by the already-bound
+     * mark-join {@code markSub} so the query never binds twice.
+     */
+    void resolveNestedValue(int index, Subquery markSub, QueryModel markModel) {
+        assert states.getQuick(index) == PENDING_NESTED;
+        final ExpressionNode inNode = nodes.getQuick(index);
+        final int pos = inNode.position;
+        final int queryPos = inNode.rhs.position;
+        final ExpressionNode wrappedQuery = ctx.bindingExpressions.next().of(ExpressionNode.QUERY, null, 0, queryPos);
+        wrappedQuery.queryModel = markModel;
+        final ExpressionNode zero = ctx.bindingExpressions.next().of(ExpressionNode.CONSTANT, "0L", 0, pos);
+        inNode.type = ExpressionNode.OPERATION;
+        inNode.token = "<";
+        inNode.paramCount = 2;
+        inNode.lhs = zero;
+        inNode.rhs = wrappedQuery;
+        nodes.setQuick(index, wrappedQuery);
+        kinds.setQuick(index, VALUE);
+        states.setQuick(index, RESOLVED_NESTED);
+        subqueries.setQuick(index, markSub);
     }
 
     void setBoundInValue(int index, BoundExpression value) {
@@ -314,6 +386,15 @@ final class JoinedSubqueries implements Mutable {
         nodes.setPos(mark);
         states.setPos(mark);
         subqueries.setPos(mark);
+    }
+
+    static boolean isExplicitSymbolCast(@Nullable ExpressionNode node) {
+        if (node == null || node.paramCount != 2 || node.rhs == null) {
+            return false;
+        }
+        return (node.type == ExpressionNode.OPERATION && Chars.equals(node.token, "::")
+                || node.type == ExpressionNode.FUNCTION && SqlKeywords.isCastKeyword(node.token))
+                && SqlKeywords.isSymbolKeyword(node.rhs.token);
     }
 
     private static boolean isPredicate(ExpressionNode node) {
@@ -367,6 +448,11 @@ final class JoinedSubqueries implements Mutable {
         if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isExistsKeyword(node.token)) {
             return;
         }
+        // a PENDING_NESTED IN binds its own LHS inside JoinBinder.resolveNestedIn(); skip both operands so scalar
+        // sub-queries inside its LHS are not also collected and double-bound here
+        if (isPendingNestedNode(node)) {
+            return;
+        }
         // an IN reads a sub-query among its operands as a set, or as a list element, which stays as it binds now
         final boolean isIn = (node.type == ExpressionNode.FUNCTION || node.type == ExpressionNode.SET_OPERATION)
                 && SqlKeywords.isInKeyword(node.token);
@@ -400,5 +486,72 @@ final class JoinedSubqueries implements Mutable {
             }
         }
         return where;
+    }
+
+    private boolean isPendingNestedNode(ExpressionNode node) {
+        for (int i = nodes.size() - 1; i >= 0; i--) {
+            if (states.getQuick(i) == PENDING_NESTED && nodes.getQuick(i) == node) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Rewrites EXISTS (Q) below OR / NOT / CASE inside WHERE into {@code 0L < (SELECT count() FROM (Q))} and records
+     * nested {@code val IN (Q)} predicates as {@link #PENDING_NESTED} so {@link JoinBinder} binds each inner query once
+     * over the block's bound source schema and lowers non-set-filter cases directly into logical mark-join plans.
+     */
+    private @Nullable ExpressionNode rewriteNestedPredicates(@Nullable ExpressionNode node, ExpressionNode conjunct) {
+        if (node == null || node.type == ExpressionNode.QUERY) {
+            return node;
+        }
+        if (isPredicate(node)) {
+            if (node.paramCount == 1) {
+                return rewriteNestedExists(node);
+            }
+            add(node, conjunct, SEMI, PENDING_NESTED);
+            return node;
+        }
+        if (node.paramCount < 3) {
+            node.lhs = rewriteNestedPredicates(node.lhs, conjunct);
+            node.rhs = rewriteNestedPredicates(node.rhs, conjunct);
+        } else {
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                node.args.setQuick(i, rewriteNestedPredicates(node.args.getQuick(i), conjunct));
+            }
+        }
+        return node;
+    }
+
+    private ExpressionNode rewriteNestedExists(ExpressionNode existsNode) {
+        final ExpressionNode queryNode = existsNode.rhs;
+        final QueryModel innerQuery = queryNode.queryModel;
+        final int pos = existsNode.position;
+        final QueryModel fromSource = markModels.next();
+        fromSource.setModelPosition(pos);
+        fromSource.setNestedModel(innerQuery);
+        fromSource.setNestedModelIsSubQuery(true);
+        fromSource.setWrittenInView(innerQuery.isWrittenInView());
+
+        final QueryModel selectModel = markModels.next();
+        selectModel.setModelPosition(pos);
+        selectModel.setNestedModel(fromSource);
+        selectModel.setWrittenInView(innerQuery.isWrittenInView());
+
+        final ExpressionNode countAst = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, "count", 0, pos);
+        countAst.paramCount = 0;
+        final QueryColumn countCol = markColumns.next().of("__qdb_mark", countAst, false);
+        selectModel.addField(countCol);
+        selectModel.getColumns().add(countCol);
+
+        final ExpressionNode wrappedQuery = ctx.bindingExpressions.next().of(ExpressionNode.QUERY, null, 0, queryNode.position);
+        wrappedQuery.queryModel = selectModel;
+        final ExpressionNode zero = ctx.bindingExpressions.next().of(ExpressionNode.CONSTANT, "0L", 0, pos);
+        final ExpressionNode lt = ctx.bindingExpressions.next().of(ExpressionNode.OPERATION, "<", 0, pos);
+        lt.paramCount = 2;
+        lt.lhs = zero;
+        lt.rhs = wrappedQuery;
+        return lt;
     }
 }

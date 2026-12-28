@@ -29,7 +29,6 @@ import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalSegmentInput;
 import io.questdb.griffin.batch.plan.PhysicalSegmentRows;
 import io.questdb.griffin.batch.plan.PipelineGraph;
-import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Misc;
@@ -118,12 +117,5 @@ public final class PhysicalUnionInput extends PhysicalSegmentInput {
     @Override
     protected void freeOwned() {
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, branches));
-    }
-
-    @Override
-    public void requireFrames(ReadPathPolicy.Reason reason) {
-        for (int i = 0, n = branches.size(); i < n; i++) {
-            branches.getQuick(i).getInput().requireFrames(reason);
-        }
     }
 }

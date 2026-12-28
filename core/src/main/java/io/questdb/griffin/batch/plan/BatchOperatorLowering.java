@@ -508,9 +508,13 @@ public final class BatchOperatorLowering {
      */
     public static boolean isStreamed(WindowPlan window) {
         final OutputSchema input = window.getChild().getOutput();
+        final int timestampType = input.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : input.getColumnType(input.getTimestampIndex());
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             final FunctionExpression call = window.getFunctions().getQuick(i);
+            if (BatchWindowCompiler.isEmptyFrame(call, spec, timestampType)) {
+                continue;
+            }
             if (spec.getOrderByColumnIds().size() > 0 && !spec.isOrderDelivered()
                     || (call.getFunctionFlags() & BoundExpression.MULTI_PASS) != 0
                     || !BatchWindowCompiler.isStreamable(call, spec)

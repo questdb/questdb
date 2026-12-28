@@ -70,14 +70,6 @@ public final class NativeSymbolTable implements SymbolTable {
         values = 0;
     }
 
-    /**
-     * Another reader of the dictionary {@code symbols} of a computed SYMBOL: one that an expression collects, or that a
-     * function has.
-     */
-    static @Nullable SymbolTable newView(SymbolTable symbols) {
-        return symbols instanceof NativeSymbolTable dictionary ? dictionary.newView() : ((SymbolFunction) symbols).newSymbolTable();
-    }
-
     /** Another reader of the same dictionary, with texts of its own, which sees the keys this one sees. */
     public NativeSymbolTable newView() {
         return new NativeSymbolTable(source);

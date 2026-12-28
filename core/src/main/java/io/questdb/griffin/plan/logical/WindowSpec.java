@@ -52,7 +52,6 @@ public final class WindowSpec implements PlanFactSource {
     private int framingMode;
     private boolean isEncoded;
     private boolean isIgnoreNulls;
-    private boolean isOfCurrentRow;
     private boolean isSubsampleKeepFlag;
     private int nullsDescPos;
     private OrderSource orderSource;
@@ -102,7 +101,6 @@ public final class WindowSpec implements PlanFactSource {
         framingMode = 0;
         isEncoded = false;
         isIgnoreNulls = false;
-        isOfCurrentRow = false;
         isSubsampleKeepFlag = false;
         nullsDescPos = 0;
         orderSource = null;
@@ -330,13 +328,6 @@ public final class WindowSpec implements PlanFactSource {
     }
 
     /**
-     * Whether the call reads its own row alone, see {@link #ofCurrentRow}: neither an order nor a partition changes it.
-     */
-    public boolean isOfCurrentRow() {
-        return isOfCurrentRow;
-    }
-
-    /**
      * True when the input of the window delivers the rows in this window's ORDER BY on the legacy engine too, see
      * {@link OrderSource#INPUT}.
      */
@@ -437,20 +428,6 @@ public final class WindowSpec implements PlanFactSource {
         this.orderSignature = orderSignature;
     }
 
-    /**
-     * Takes the null handling of the spec, over a frame of the current row alone and no keys.
-     */
-    public WindowSpec ofCurrentRow(WindowSpec spec) {
-        exclusionKind = WindowExpression.EXCLUDE_NO_OTHERS;
-        framingMode = WindowExpression.FRAMING_ROWS;
-        isIgnoreNulls = spec.isIgnoreNulls;
-        isOfCurrentRow = true;
-        nullsDescPos = spec.nullsDescPos;
-        rowsHiKind = WindowExpression.CURRENT;
-        rowsLoKind = WindowExpression.CURRENT;
-        return this;
-    }
-
     public WindowSpec ofFrame(
             CharSequence windowName,
             int framingMode,
@@ -505,7 +482,6 @@ public final class WindowSpec implements PlanFactSource {
         exclusionKindPos = spec.exclusionKindPos;
         framingMode = spec.framingMode;
         isIgnoreNulls = spec.isIgnoreNulls;
-        isOfCurrentRow = spec.isOfCurrentRow;
         isSubsampleKeepFlag = spec.isSubsampleKeepFlag;
         nullsDescPos = spec.nullsDescPos;
         orderSignature = spec.orderSignature;
@@ -564,7 +540,6 @@ public final class WindowSpec implements PlanFactSource {
         visitor.fact("framingMode", framingMode);
         visitor.fact("isEncoded", isEncoded);
         visitor.fact("isIgnoreNulls", isIgnoreNulls);
-        visitor.fact("isOfCurrentRow", isOfCurrentRow);
         visitor.fact("isSubsampleKeepFlag", isSubsampleKeepFlag);
         visitor.fact("nullsDescPos", nullsDescPos);
         visitor.fact("orderSignature", orderSignature);

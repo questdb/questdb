@@ -802,12 +802,12 @@ public final class LogicalPlans {
      * the input's own order: its window has no ORDER BY, and the function reads rows by their position, as
      * {@code row_number()} and {@code lag()} do, rather than ranking them among peers or aggregating its frame, see
      * {@link FunctionFactory#isFrameAggregate()}, as the aggregates of a GROUP BY do too, or it aggregates a frame
-     * narrower than the partition, but for that of its own row, see {@link WindowSpec#isOfCurrentRow()}.
+     * narrower than the partition.
      */
     public static boolean isInputOrderRead(WindowPlan window, int index) {
         final WindowSpec spec = window.getSpecs().getQuick(index);
         final FunctionFactory factory = window.getFunctions().getQuick(index).getOverload().getFactory();
-        return spec.getOrderByColumnIds().size() == 0 && !spec.isOfCurrentRow()
+        return spec.getOrderByColumnIds().size() == 0
                 && (!factory.isGroupBy() && !factory.isFrameAggregate() && !factory.isPeerRanking() || !spec.isPartitionFrame());
     }
 
@@ -1713,30 +1713,6 @@ public final class LogicalPlans {
     }
 
     /**
-     * Whether the projection selects its input columns under their original names and designates the same timestamp.
-     * The projection may select a subset of the columns in a different order.
-     */
-    public static boolean preservesColumnNamesAndTimestamp(ProjectPlan project) {
-        if (isComputedProjection(project)) {
-            return false;
-        }
-        final int timestampIndex = PhysicalProperties.timestampIndex(project);
-        if (timestampIndex < 0) {
-            return false;
-        }
-        final OutputSchema output = project.getOutput();
-        final OutputSchema input = project.getChild().getOutput();
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final int index = input.getColumnIndexById(((ColumnExpression) project.getExpressions().getQuick(i)).getColumnId());
-            if (index < 0 || !Chars.equals(output.getColumnName(i), input.getColumnName(index))
-                    || i == timestampIndex && index != PhysicalProperties.timestampIndex(project.getChild())) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * The designated timestamp in the projection output, accounting for kept input timestamps
      * ({@link ProjectPlan#isInputTimestampKept}), the input's actual designated timestamp,
      * explicit timestamp declarations and requested order. Returns -1 when the output has none.
@@ -2099,48 +2075,6 @@ public final class LogicalPlans {
             }
         }
         return null;
-    }
-
-    /**
-     * Lists a cached window's result columns followed by its remaining source columns in record-chain copy order.
-     * Source -1 denotes the first window function, -2 the second, and so on. The input and optional function
-     * positions index the first occurrence of each column. Unselected physical inputs follow in input order.
-     */
-    public static void windowRecordSources(WindowPlan plan, @Nullable ProjectPlan projection, int inputCount,
-                                           IntList sources, IntList inputPositions, @Nullable IntList functionPositions) {
-        final OutputSchema input = plan.getChild().getOutput();
-        final OutputSchema output = projection == null ? plan.getOutput() : projection.getOutput();
-        final int outputCount = output.getColumnCount();
-        final OutputSchema windowOutput = plan.getOutput();
-        final int firstFunctionIndex = windowOutput.getColumnCount() - plan.getFunctionColumnIds().size();
-        sources.clear();
-        inputPositions.setAll(inputCount, -1);
-        if (functionPositions != null) {
-            functionPositions.setAll(plan.getFunctionColumnIds().size(), -1);
-        }
-        for (int i = 0; i < outputCount; i++) {
-            final int columnId = projection == null ? output.getColumnId(i)
-                    : ((ColumnExpression) projection.getExpressions().getQuick(i)).getColumnId();
-            final int inputIndex = input.getColumnIndexById(columnId);
-            if (inputIndex >= 0) {
-                sources.add(inputIndex);
-                if (inputPositions.getQuick(inputIndex) < 0) {
-                    inputPositions.setQuick(inputIndex, i);
-                }
-            } else {
-                final int function = windowOutput.getColumnIndexById(columnId) - firstFunctionIndex;
-                sources.add(-function - 1);
-                if (functionPositions != null && functionPositions.getQuick(function) < 0) {
-                    functionPositions.setQuick(function, i);
-                }
-            }
-        }
-        for (int i = 0; i < inputCount; i++) {
-            if (inputPositions.getQuick(i) < 0) {
-                inputPositions.setQuick(i, sources.size());
-                sources.add(i);
-            }
-        }
     }
 
     /**

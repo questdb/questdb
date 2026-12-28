@@ -284,7 +284,6 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
                     horizonSpec.get(),
                     spec.sinkMode,
                     activeDrivers,
-                    spec.expectedGroups,
                     allocator()
             );
             this.driverCount = activeDrivers;
@@ -431,7 +430,6 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
         public final ObjList<FunctionExpression> calls;
         public final IntList conditionColumns;
         public final IntHashSet costlyColumns;
-        public final long expectedGroups;
         public final ObjList<AggregateLowering.Family> families;
         public final boolean isMorselOrdered;
         public final IntList keyColumns;
@@ -476,11 +474,6 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
             this.sinkMode = sinkMode;
             this.masterOutputCols = masterOutputCols;
             this.offsetCount = offsetCount;
-            this.expectedGroups = switch (sinkMode) {
-                case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE -> 1L;
-                case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_OFFSET -> offsetCount;
-                default -> 0L;
-            };
             this.outputMetadata = outputMetadata;
             this.rowsMetadata = rowsMetadata;
             this.aggInputMetadata = aggInputMetadata;
@@ -503,13 +496,16 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
             this.costlyColumns = costlyColumns;
         }
 
+        public static String modeName(int sinkMode) {
+            assert sinkMode == NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE
+                    || sinkMode == NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_OFFSET;
+            return sinkMode == NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE ? "direct-single" : "direct-offset";
+        }
+
         public long getGroupBound(long masterRowBound) {
-            return switch (sinkMode) {
-                case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE -> 1L;
-                case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_OFFSET -> masterRowBound == 0 ? 0L : offsetCount;
-                default -> masterRowBound < 0 ? -1L
-                        : (offsetCount > 0 && masterRowBound <= Long.MAX_VALUE / offsetCount ? masterRowBound * offsetCount : -1L);
-            };
+            return sinkMode == NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE
+                    ? 1L
+                    : (masterRowBound == 0 ? 0L : offsetCount);
         }
 
         public RecordMetadata getOutputMetadata() {
@@ -525,11 +521,7 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
         }
 
         public String modeName() {
-            return switch (sinkMode) {
-                case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE -> "direct-single";
-                case NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_OFFSET -> "direct-offset";
-                default -> "hash";
-            };
+            return modeName(sinkMode);
         }
 
         ObjList<AggregateCall> bindCalls(ExecutionScope scope) throws SqlException {

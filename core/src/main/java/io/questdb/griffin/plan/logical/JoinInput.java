@@ -605,10 +605,6 @@ public final class JoinInput implements PlanFactSource {
         return getAlgorithm() == Algorithm.MARKOUT;
     }
 
-    public boolean visitsNewestMatchFirst() {
-        return getAlgorithm() == Algorithm.LIGHT_HASH;
-    }
-
     /**
      * True when the step reads its master again for each slave row: a RIGHT nested loop.
      */
