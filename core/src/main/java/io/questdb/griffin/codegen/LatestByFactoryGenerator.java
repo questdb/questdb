@@ -181,7 +181,9 @@ final class LatestByFactoryGenerator {
             @Nullable Function filter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final int workerCount = Math.min(ParallelWorkers.count(executionContext), AsyncLatestByRecordCursorFactory.MAX_WORKERS);
+        final int poolWorkerCount = ParallelWorkers.count(executionContext);
+        final int workerCount = Math.min(poolWorkerCount, AsyncLatestByRecordCursorFactory.MAX_WORKERS);
+        final int maxInFlight = workerCount < poolWorkerCount ? workerCount : Integer.MAX_VALUE;
         assert workerCount > 0;
         assert frames.getOrder() == PartitionFrameCursorFactory.ORDER_ASC;
         final ListColumnFilter keyColumnFilter = frame.listColumnFilterA.copy();
@@ -230,7 +232,8 @@ final class LatestByFactoryGenerator {
                 keyColumnFilter,
                 keyColumnTypes,
                 filterResources,
-                workerCount
+                workerCount,
+                maxInFlight
         );
     }
 

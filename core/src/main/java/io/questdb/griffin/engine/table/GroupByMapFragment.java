@@ -195,7 +195,7 @@ public class GroupByMapFragment implements QuietCloseable {
                     final long scaledHeap = maxKeyCount <= Long.MAX_VALUE / avgEntryBytes
                             ? maxKeyCount * avgEntryBytes
                             : heapSize;
-                    final long slack = Math.max(minPageSize, scaledHeap >>> 3);
+                    final long slack = scaledHeap >>> 3;
                     final long cappedHeap = scaledHeap <= Long.MAX_VALUE - slack ? scaledHeap + slack : heapSize;
                     heapSize = Math.min(heapSize, Math.max(minPageSize, cappedHeap));
                 }
@@ -256,7 +256,7 @@ public class GroupByMapFragment implements QuietCloseable {
             if (usedHeap > 0) {
                 final long heapLimit = configuration.getGroupByPresizeMaxHeapSize() / divisor;
                 final long rawEstHeap = usedHeap / NUM_SHARDS;
-                final long slack = Math.max(shardPageSize, rawEstHeap >>> 3);
+                final long slack = rawEstHeap >>> 3;
                 final long estHeap = rawEstHeap <= heapLimit - slack ? rawEstHeap + slack : heapLimit;
                 initPageSize = Math.max(initPageSize, estHeap);
             }
@@ -350,7 +350,7 @@ public class GroupByMapFragment implements QuietCloseable {
                 : configuration.getGroupByPresizeMaxHeapSize() / workerCount;
         long heapSize = minHeapSize;
         if (statHeapSize > 0 && statHeapSize <= statLimit) {
-            final long headroom = Math.max(extraHeadroom, Math.max(minHeapSize, statHeapSize >>> 3));
+            final long headroom = Math.max(extraHeadroom, statHeapSize >>> 3);
             final long withHeadroom = statHeapSize <= statLimit - headroom ? statHeapSize + headroom : statLimit;
             heapSize = Math.max(withHeadroom, heapSize);
         }

@@ -227,7 +227,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     @Override
     public int maybeAcquire(int carrierId, boolean owner, ExecutionCircuitBreaker circuitBreaker) {
-        if (carrierId == -1 && owner) {
+        if ((carrierId == -1 && owner) || perWorkerFunctionUpdaters == null) {
             return -1;
         }
         return perWorkerLocks.acquireSlot(carrierId, circuitBreaker);
@@ -433,7 +433,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             final long presizeHeap = configuration.getGroupByPresizeMaxHeapSize();
             initKeyCapacity = Math.max(shardKeyCapacity, (int) Math.min(minKeys, presizeCap));
             if (minUsedHeap > 0) {
-                final long slack = Math.max(shardPageSize, minUsedHeap >>> 3);
+                final long slack = minUsedHeap >>> 3;
                 final long withSlack = minUsedHeap <= presizeHeap - slack ? minUsedHeap + slack : presizeHeap;
                 initHeapSize = Math.max(shardPageSize, withSlack);
             }

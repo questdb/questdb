@@ -78,6 +78,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
     private final AsyncQueryErrorState errorState = new AsyncQueryErrorState("unexpected reduce error");
     private final LongList frameRowCounts = new LongList();
+    private final int maxInFlight;
     private final MessageBus messageBus;
     private final MPSequence reducePubSeq;
     private final RingQueue<UnorderedPageFrameReduceTask> reduceQueue;
@@ -124,9 +125,23 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             UnorderedPageFrameReducer reducer,
             int sharedQueryWorkerCount
     ) {
+        this(engine, configuration, messageBus, atom, reducer, sharedQueryWorkerCount, Integer.MAX_VALUE);
+    }
+
+    public UnorderedPageFrameSequence(
+            CairoEngine engine,
+            CairoConfiguration configuration,
+            MessageBus messageBus,
+            T atom,
+            UnorderedPageFrameReducer reducer,
+            int sharedQueryWorkerCount,
+            int maxInFlight
+    ) {
         try {
+            assert maxInFlight > 0;
             this.atom = atom;
             this.frameAddressCache = new PageFrameAddressCache();
+            this.maxInFlight = maxInFlight;
             this.messageBus = messageBus;
             this.reducer = reducer;
             this.clock = configuration.getMillisecondClock();
@@ -294,6 +309,28 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                     while (true) {
                         if (!isActive()) {
                             break DISPATCH;
+                        }
+                        if (queued + doneLatch.getCount() >= maxInFlight) {
+                            // Bound concurrent tasks in flight to the atom's worker slot cap so excess
+                            // query pool workers/carriers never spin or park fibers on PerWorkerLocks.
+                            if (dispatcher != null && hasPublication) {
+                                dispatcher.releasePublication();
+                                hasPublication = false;
+                            }
+                            if (!isUninterruptible
+                                    && hasCircuitBreakerInterruptionBeenSuperseded(workStealCircuitBreaker, false)) {
+                                break DISPATCH;
+                            }
+                            if (canPark) {
+                                final long observedProgress = getProgressVersion();
+                                if (queued + doneLatch.getCount() >= maxInFlight && isActive()) {
+                                    awaitProgress(dispatcher, observedProgress, false);
+                                }
+                                continue;
+                            }
+                            reduceLocally(i);
+                            localCount++;
+                            break;
                         }
                         if (dispatcher != null && !hasPublication) {
                             publication = dispatcher.acquirePublication();

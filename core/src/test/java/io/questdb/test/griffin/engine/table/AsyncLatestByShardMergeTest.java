@@ -36,7 +36,6 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncLatestByAtom;
-import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.mp.Sequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
@@ -93,7 +92,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT).with(breaker);
                     RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()
             ) {
-                final AsyncLatestByAtom atom = findAtom(factory);
+                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, QUERY);
                 for (int i = 0; i < 2; i++) {
                     breaker.reset();
                     tripAfter.set(mergePubSeq.current());
@@ -122,7 +121,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT);
                     RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()
             ) {
-                final AsyncLatestByAtom atom = findAtom(factory);
+                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, QUERY);
                 // A limit that grows by a fourth at a time runs out at each stage in turn: the maps of the
                 // reduce, the shards of the merge, the row ids and the rows read back. Every stage frees what it
                 // took, and the factory serves the query once the limit allows it.
@@ -170,7 +169,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                     }
                 });
                 try (RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()) {
-                    final AsyncLatestByAtom atom = findAtom(factory);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, QUERY);
                     for (int i = 0; i < 2; i++) {
                         final int takeCountBefore = hog.getTakeCount();
                         mergeStartedAfter.set(mergePubSeq.current());
@@ -309,7 +308,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                             SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT);
                             RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()
                     ) {
-                        findAtom(factory);
+                        TestUtils.findAtom(factory, QUERY);
                         final long mergePubBefore = engine.getMessageBus().getGroupByMergeShardPubSeq().current();
                         if (ownerPool != null) {
                             final CountDownLatch doneLatch = new CountDownLatch(1);
@@ -379,16 +378,6 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
             }
         }
         Assert.assertEquals(KEY_COUNT, rowCount);
-    }
-
-    private static AsyncLatestByAtom findAtom(RecordCursorFactory factory) {
-        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (f instanceof AsyncLatestByRecordCursorFactory asyncFactory) {
-                return asyncFactory.getAtom();
-            }
-        }
-        Assert.fail("expected the parallel LATEST ON");
-        return null;
     }
 
     private static void withEngine(int mergeQueueCapacity, EngineCode code) throws Exception {

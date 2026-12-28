@@ -24,8 +24,10 @@
 
 package io.questdb.test.griffin.engine.table;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
@@ -36,6 +38,7 @@ import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.async.PageFrameReduceDispatcher;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -51,7 +54,11 @@ import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.Sequence;
+import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
+import io.questdb.mp.continuation.FiberTask;
+import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
@@ -68,8 +75,11 @@ import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     private static final String[] KEY_COLUMNS = {
@@ -584,6 +594,142 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
             }
             Assert.assertTrue(breachCount > 0);
             Assert.assertTrue(successCount > 0);
+        });
+    }
+
+    @Test
+    public void testMultiFrameFilteredParquetUnretainedLocalScans() throws Exception {
+        // M1 coverage: exercise buildLocalFrames() with !isSingleFrame && !isRetained && hasFilter
+        // && isParquetFrame across all three production triggers (small >4-frame table, cached factory
+        // toggled to serial via dynamic reload, and filtered Parquet parallel-to-local OOM fallback),
+        // including selective late materialization and SCATTERED parent hint restoration.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 200);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_mf_small (k VARCHAR, f LONG, payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 6; day++) {
+                execute("INSERT INTO tab_mf_small SELECT ('k' || (x % 20))::VARCHAR, x % 15, ('p_' || x)::VARCHAR,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 60_000_000L) FROM long_sequence(60)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_mf_small CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            execute("CREATE TABLE tab_mf_large (k VARCHAR, f LONG, payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String pad = "p".repeat(64);
+            for (int day = 1; day <= 6; day++) {
+                execute("INSERT INTO tab_mf_large SELECT ('" + pad + "_' || (x % 600))::VARCHAR, x % 20, ('val_' || x)::VARCHAR,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 60_000_000L) FROM long_sequence(1_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_mf_large CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            withPool(ctx -> {
+                // 1. Small >4-frame filtered Parquet (360 rows <= 512) with ORDER BY (SCATTERED hint).
+                final String smallOrdered = "SELECT * FROM tab_mf_small WHERE f = 7 LATEST ON ts PARTITION BY k ORDER BY payload DESC";
+                final StringSink expectedSmall = new StringSink();
+                ctx.setParallelLatestByEnabled(false);
+                try {
+                    TestUtils.printSql(engine, ctx, smallOrdered, expectedSmall);
+                } finally {
+                    ctx.setParallelLatestByEnabled(true);
+                }
+                assertQuery(smallOrdered)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expectedSmall);
+
+                // 2. Cached factory toggled to isParallelLatestByEnabled=false over 6 filtered Parquet frames (> 512 rows).
+                final String largeOrdered = "SELECT * FROM tab_mf_large WHERE f = 7 LATEST ON ts PARTITION BY k ORDER BY payload DESC";
+                final StringSink expected = new StringSink();
+                ctx.setParallelLatestByEnabled(false);
+                try {
+                    TestUtils.printSql(engine, ctx, largeOrdered, expected);
+                } finally {
+                    ctx.setParallelLatestByEnabled(true);
+                }
+                try (RecordCursorFactory factory = select(largeOrdered, ctx)) {
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, largeOrdered);
+                    ctx.setParallelLatestByEnabled(false);
+                    try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(32L * 1024 * 1024)) {
+                        ctx.setMemoryTracker(tracker);
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                            cursor.toTop();
+                            actual.clear();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    } finally {
+                        ctx.setParallelLatestByEnabled(true);
+                    }
+                    Assert.assertEquals(ParquetDecodeHint.SCATTERED, atom.getFilterContext().getOwnerMemoryPool().getDecodeHint());
+                }
+
+                // 3. Parallel-to-local OOM fallback on 6 filtered Parquet frames.
+                final String largeFiltered = "SELECT * FROM tab_mf_large WHERE f < 5 LATEST ON ts PARTITION BY k";
+                final StringSink expectedFiltered = new StringSink();
+                ctx.setParallelLatestByEnabled(false);
+                try {
+                    TestUtils.printSql(engine, ctx, largeFiltered, expectedFiltered);
+                } finally {
+                    ctx.setParallelLatestByEnabled(true);
+                }
+                // Find a tight limit where serial succeeds, then run parallel under it so OOM fallback triggers cleanly.
+                long lo = 32 * 1024L;
+                long hi = 16 * 1024 * 1024L;
+                ctx.setParallelLatestByEnabled(false);
+                try {
+                    while (hi - lo > 32 * 1024L) {
+                        final long mid = (lo + hi) >>> 1;
+                        boolean ok;
+                        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(mid)) {
+                            ctx.setMemoryTracker(tracker);
+                            try (RecordCursorFactory f = select(largeFiltered, ctx);
+                                 RecordCursor c = f.getCursor(ctx)) {
+                                //noinspection StatementWithEmptyBody
+                                while (c.hasNext()) {
+                                }
+                                ok = true;
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isOutOfMemory());
+                                ok = false;
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, tracker.getUsed());
+                        }
+                        if (ok) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                } finally {
+                    ctx.setParallelLatestByEnabled(true);
+                }
+                try (LimitedMemoryTracker tight = new LimitedMemoryTracker(hi + 128 * 1024L)) {
+                    ctx.setMemoryTracker(tight);
+                    try {
+                        assertQuery(largeFiltered)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .withPlanContaining("Latest By workers:")
+                                .returns(expectedFiltered);
+                    } finally {
+                        ctx.setMemoryTracker(null);
+                    }
+                    Assert.assertEquals(0L, tight.getUsed());
+                }
+            });
         });
     }
 
@@ -1327,8 +1473,8 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     assertFactoryMatchesSerial(factory, ctx, query);
 
                     // Run 4: re-arm shardedHint = true and lastShardStats from Run 1, then run a 1-row
-                    // sparse match. Because the worker matches fewer than EAGER_SHARD_ROW_THRESHOLD
-                    // rows, it stays unsharded (0 worker shards, 0 shard merges) and succeeds under 512 KiB.
+                    // sparse match. Because the worker matches fewer than EAGER_SHARD_KEY_THRESHOLD
+                    // keys, it stays unsharded (0 worker shards, 0 shard merges) and succeeds under 512 KiB.
                     bvs.setLong("lo", 0);
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         //noinspection StatementWithEmptyBody
@@ -1353,7 +1499,7 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     assertFactoryMatchesSerial(factory, ctx, query);
 
                     // Run 5: re-arm shardedHint = true and lastShardStats from Run 1, then run a
-                    // filtered query matching 1,500 rows with 1,500 keys on one partition (> EAGER_SHARD_ROW_THRESHOLD).
+                    // filtered query matching 1,500 rows with 1,500 keys on one partition (> EAGER_SHARD_KEY_THRESHOLD).
                     // Sharding engages, and empty dest shards skip Run-1 presizing cleanly under 4 MiB.
                     bvs.setLong("lo", 0);
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
@@ -1376,6 +1522,35 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     }
                     Assert.assertTrue("run 5 should run sharded merge for >= 1024 matching rows", mergePubSeq.current() > mergeBefore);
                     assertFactoryMatchesSerial(factory, ctx, query);
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testSelectiveParquetLateMaterializationUsesCompactBuffers() throws Exception {
+        // D1 regression: filterAndLatestBy() and unretained multi-frame buildLocalFrames() use
+        // fillWithNulls=false + PageFrameFilteredMemoryRecord so selective non-key Parquet filters
+        // decode compact key buffers instead of allocating full frameRowCount null-filled arrays.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_compact_pq (k_long LONG, k_var VARCHAR, f LONG, payload VARCHAR, ts TIMESTAMP)"
+                    + " TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 6; day++) {
+                execute("INSERT INTO tab_compact_pq SELECT x, ('key_' || (x % 1_000))::VARCHAR, x % 1_000,"
+                        + " ('p_' || x)::VARCHAR, timestamp_sequence('2024-01-0" + day + "', 1_000_000L)"
+                        + " FROM long_sequence(20_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_compact_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            withPool(ctx -> {
+                for (String query : new String[]{
+                        "SELECT ts, k_long, payload FROM tab_compact_pq WHERE f = 777 LATEST ON ts PARTITION BY k_long",
+                        "SELECT ts, k_var, payload FROM tab_compact_pq WHERE f = 777 LATEST ON ts PARTITION BY k_var",
+                        "SELECT ts, k_long, k_var, payload FROM tab_compact_pq WHERE f = 777 LATEST ON ts PARTITION BY k_long, k_var"
+                }) {
+                    assertParallelMatchesSerial(ctx, query);
                 }
             });
         });
@@ -1800,6 +1975,74 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSmallMultiFrameHighCardinalityParquetAvoidsDoubleDecode() throws Exception {
+        // D2 regression: 2-4 frame Parquet scans whose Pass 1 already covers the projection run
+        // locally retained on Run 1, and wide 2-4 frame high-cardinality (>= 50% winning keys)
+        // scans switch to single-pass retained local execution on Run 2+.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_d2_pq (v VARCHAR, x LONG, p1 LONG, p2 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 3; day++) {
+                execute("INSERT INTO tab_d2_pq SELECT ('d" + day + "_k' || x)::VARCHAR, x, x * 2, x * 3,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L) FROM long_sequence(1_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_d2_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            withPool(ctx -> {
+                final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                // 1. Narrow projection (all columns covered by Pass 1 + ts): single decode on Run 1.
+                final String narrowQuery = "SELECT v, ts FROM tab_d2_pq LATEST ON ts PARTITION BY v";
+                assertParallelMatchesSerial(ctx, narrowQuery);
+                try (RecordCursorFactory factory = select(narrowQuery, ctx)) {
+                    final PageFrameMemoryPool ownerPool = ((AsyncLatestByAtom) TestUtils.findAtom(factory, narrowQuery))
+                            .getFilterContext()
+                            .getOwnerMemoryPool();
+                    final long reduceBefore = reducePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(3_000L, count);
+                        Assert.assertEquals("narrow 3-frame Parquet should decode once", 3L, ownerPool.getDecodeCount());
+                    }
+                    Assert.assertEquals("narrow 3-frame Parquet should stay local", reduceBefore, reducePubSeq.current());
+                }
+
+                // 2. Wide 100%-distinct projection: Run 1 detects >= 50% winning keys, Run 2 decodes once locally.
+                final String wideQuery = "SELECT * FROM tab_d2_pq LATEST ON ts PARTITION BY v";
+                assertParallelMatchesSerial(ctx, wideQuery);
+                try (RecordCursorFactory factory = select(wideQuery, ctx)) {
+                    final PageFrameMemoryPool ownerPool = ((AsyncLatestByAtom) TestUtils.findAtom(factory, wideQuery))
+                            .getFilterContext()
+                            .getOwnerMemoryPool();
+                    // Run 1
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(3_000L, count);
+                    }
+                    // Run 2 (warm): single pass local retained, 0 async reduce dispatches
+                    final long reduceBefore = reducePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(3_000L, count);
+                        Assert.assertEquals("warm high-cardinality 3-frame Parquet should decode once", 3L, ownerPool.getDecodeCount());
+                    }
+                    Assert.assertEquals("warm high-cardinality 3-frame Parquet should stay local", reduceBefore, reducePubSeq.current());
+                    assertFactoryMatchesSerial(factory, ctx, wideQuery);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testSmallMultiFrameParquetDecodesOnce() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_sm_pq (k VARCHAR, x LONG, payload STRING, ts TIMESTAMP)"
@@ -2159,6 +2402,108 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     assertFactoryMatchesSerial(factory, ctx, query);
                 }
             });
+        });
+    }
+
+    @Test
+    public void testWorkerCapAboveMaxWorkersDoesNotSaturateFiberPool() throws Exception {
+        // B2 & B3 regressions: on > 8-worker pools (W = 16 > MAX_WORKERS = 8), bounding in-flight
+        // reduce tasks to workerCount and bypassing PerWorkerLocks in stateless shard merge must keep
+        // FiberRuntime saturation at 0 in FIBER_HOST mode and complete cleanly in LEGACY mode.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_w16 (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            // 150 hourly partitions (> 128 default maxLiveFiberCount on 16 workers), 200 rows each, 12,000 keys.
+            execute("INSERT INTO tab_w16 SELECT ('k' || (x % 12_000))::VARCHAR, x,"
+                    + " timestamp_sequence('2024-01-01', 18_000_000L) FROM long_sequence(30_000)");
+
+            final String query = "SELECT * FROM tab_w16 LATEST ON ts PARTITION BY v";
+            final StringSink expected = new StringSink();
+            sqlExecutionContext.setParallelLatestByEnabled(false);
+            try {
+                TestUtils.printSql(engine, sqlExecutionContext, query, expected);
+            } finally {
+                sqlExecutionContext.setParallelLatestByEnabled(true);
+            }
+
+            for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+                final int poolWorkers = 16;
+                final WorkerPool queryPool = new TestWorkerPool("latestByW16", poolWorkers, Metrics.DISABLED, mode);
+                WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
+                final WorkerPool ownerPool = mode == WorkerPoolMode.FIBER_HOST
+                        ? new TestWorkerPool("latestByW16Owner", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST)
+                        : null;
+                queryPool.start(LOG);
+                if (ownerPool != null) {
+                    ownerPool.start(LOG);
+                }
+                try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, poolWorkers)) {
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                        final PageFrameReduceDispatcher dispatcher = engine.getMessageBus().getPageFrameReduceDispatcher();
+                        final long satBefore = mode == WorkerPoolMode.FIBER_HOST
+                                ? queryPool.getFiberRuntime().getSaturationCount()
+                                : 0L;
+                        final long mergePubBefore = engine.getMessageBus().getGroupByMergeShardPubSeq().current();
+
+                        final StringSink actual = new StringSink();
+                        if (ownerPool != null) {
+                            final CountDownLatch doneLatch = new CountDownLatch(1);
+                            final AtomicReference<Throwable> error = new AtomicReference<>();
+                            final FiberTask owner = new FiberTask() {
+                                @Override
+                                protected void onDone() {
+                                    doneLatch.countDown();
+                                }
+
+                                @Override
+                                protected void onError(Throwable th) {
+                                    error.compareAndSet(null, th);
+                                }
+
+                                @Override
+                                protected boolean runStep() {
+                                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                        CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                                    } catch (Throwable th) {
+                                        error.compareAndSet(null, th);
+                                    }
+                                    return true;
+                                }
+                            };
+                            Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(owner));
+                            Assert.assertTrue("W=16 LATEST ON timed out on FIBER_HOST", doneLatch.await(30, TimeUnit.SECONDS));
+                            if (error.get() != null) {
+                                throw new AssertionError("owner fiber failed", error.get());
+                            }
+                        } else {
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            }
+                        }
+
+                        TestUtils.assertEquals(expected, actual);
+                        Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                        Assert.assertTrue(
+                                "expected sharded merge on W=16 (" + mode + ")",
+                                engine.getMessageBus().getGroupByMergeShardPubSeq().current() > mergePubBefore
+                        );
+                        if (mode == WorkerPoolMode.FIBER_HOST) {
+                            Assert.assertNotNull(dispatcher);
+                            Assert.assertEquals(
+                                    "W=16 LATEST ON must not saturate FiberRuntime",
+                                    satBefore,
+                                    queryPool.getFiberRuntime().getSaturationCount()
+                            );
+                        }
+                    }
+                } finally {
+                    if (ownerPool != null) {
+                        ownerPool.halt();
+                    }
+                    queryPool.halt();
+                }
+            }
         });
     }
 

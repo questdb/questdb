@@ -34,6 +34,7 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameFilteredMemoryRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -322,6 +323,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 : (!isOomFallback && (isAllColsInPass1
                 || addressCache.hasInexactFrames()
                 || hasAnyColdDelta
+                || atom.isPreferLocalSmallDecoded()
                 || (maxRows >= 0 && maxRows <= LOCAL_SCAN_ROW_THRESHOLD))));
         final boolean isLateMat0 = isSingleFrame
                 && !isRetained
@@ -375,23 +377,48 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                         continue;
                     }
                     final DirectLongList filteredRows = filterCtx.getFilteredRows(-1);
-                    if (isLateMaterialization
-                            && frameMemory.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), filteredRows, true)) {
-                        recordA.init(frameMemory);
+                    final PageFrameFilteredMemoryRecord filteredRecord;
+                    if (isLateMaterialization) {
+                        if (isSingleFrame) {
+                            // Single-frame Parquet retains Pass 1's decoded buffers for Pass 2 random access
+                            // by absolute row id, so it keeps fillWithNulls=true.
+                            if (frameMemory.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), filteredRows, true)) {
+                                recordA.init(frameMemory);
+                            }
+                            filteredRecord = null;
+                        } else if (frameMemory.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), filteredRows, false)) {
+                            filteredRecord = filterCtx.getPageFrameFilteredMemoryRecord(-1);
+                            filteredRecord.of(frameMemory, recordA, atom.getLateMaterializationSkipColumnIndexes());
+                        } else {
+                            filteredRecord = null;
+                        }
+                    } else {
+                        filteredRecord = null;
                     }
                     if (map == null) {
                         map = shardingCtx.getFragment(-1).reopenMap(maxRows);
                     }
-                    for (long p = filteredRows.size() - 1; p >= 0; p--) {
-                        if ((p & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
-                            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    final PageFrameMemoryRecord keyRecord = filteredRecord != null ? filteredRecord : recordA;
+                    try {
+                        for (long p = filteredRows.size() - 1; p >= 0; p--) {
+                            if ((p & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
+                                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                            }
+                            final long r = filteredRows.get(p);
+                            if (filteredRecord != null) {
+                                filteredRecord.setFilteredRowIndex(r, p);
+                            } else {
+                                recordA.setRowIndex(r);
+                            }
+                            final MapKey key = map.withKey();
+                            mapSink.copy(keyRecord, key);
+                            if (key.create()) {
+                                rows.add(baseRowId + r);
+                            }
                         }
-                        final long r = filteredRows.get(p);
-                        recordA.setRowIndex(r);
-                        final MapKey key = map.withKey();
-                        mapSink.copy(recordA, key);
-                        if (key.create()) {
-                            rows.add(baseRowId + r);
+                    } finally {
+                        if (filteredRecord != null) {
+                            filteredRecord.clear();
                         }
                     }
                 } else {
@@ -413,10 +440,15 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             }
             if (isOomFallback) {
                 shardingCtx.resetPresizeState();
+                atom.setPreferLocalSmallDecoded(false);
             } else if (map != null) {
                 shardingCtx.recordSingleMapStats(map);
+                atom.setPreferLocalSmallDecoded(
+                        !isSingleFrame && isWithinMonotonicCache && addressCache.hasDecodedFrames() && rows.size() * 2L >= maxRows
+                );
             } else {
                 shardingCtx.resetShardedHint();
+                atom.setPreferLocalSmallDecoded(false);
             }
             // Release the key map before populating remaining Parquet columns so map and payload
             // buffers do not overlap under a per-query MemoryTracker.
@@ -462,6 +494,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         final int frameCount = frameSequence.getFrameCount();
         if (frameCount == 0) {
             shardingCtx.resetShardedHint();
+            atom.setPreferLocalSmallDecoded(false);
             isRowsBuilt = true;
             return;
         }
@@ -474,10 +507,17 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         for (int i = 0; i < frameCount; i++) {
             maxTotalRows += addressCache.getFrameSize(i);
         }
+        final boolean isDecodedSmallScan = frameCount <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers()
+                && addressCache.hasDecodedFrames();
+        final boolean isAllColsInPass1 = isDecodedSmallScan
+                && isCoveredByFullPass(
+                atom.getFilterContext().getFilter(-1) != null ? atom.getScanColumnIndexes() : atom.getKeyColumnIndexes(),
+                addressCache
+        );
         if (!isParallelExecutionEnabled
                 || frameCount == 1
                 || maxTotalRows <= Math.min(LOCAL_SCAN_ROW_THRESHOLD, shardingThreshold)
-                || (hasInexactFrames && frameCount <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers())) {
+                || (isDecodedSmallScan && (hasInexactFrames || isAllColsInPass1 || atom.isPreferLocalSmallDecoded()))) {
             finishLocalBuild(atom, shardingCtx, frameCount, maxTotalRows, false);
             return;
         }
@@ -536,6 +576,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 }
             }
             atom.releaseMaps();
+            atom.setPreferLocalSmallDecoded(isDecodedSmallScan && rows.size() * 2L >= maxTotalRows);
         } catch (Throwable th) {
             // Drain any in-flight tasks before freeing maps, worker decoder pools, and presize
             // state so cached factories do not stay poisoned or leak worker leases on retries.
@@ -544,6 +585,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             atom.releaseMaps();
             atom.getFilterContext().releasePerWorkerMemoryPools();
             shardingCtx.resetPresizeState();
+            atom.setPreferLocalSmallDecoded(false);
             if (th instanceof CairoException e && e.isOutOfMemory()) {
                 // Parallel execution replicates recurring keys across worker fragments and shards.
                 // Release all parallel maps and fall back to a single-map backward local scan,

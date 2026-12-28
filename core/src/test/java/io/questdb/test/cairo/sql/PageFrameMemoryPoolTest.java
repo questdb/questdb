@@ -1720,6 +1720,66 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRecordAtRowsMemoryTrackerRebindAndReleaseQueryResources() throws Exception {
+        // M2 coverage: verify PageFrameMemoryPool.setMemoryTracker() and releaseQueryResources()
+        // close and rebind a live tracked recordAtRows DirectLongList and clear recordAtSlices.
+        assertMemoryLeak(() -> {
+            createTable();
+            try (RecordCursorFactory factory = select("t");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 64L * 1024L * 1024L);
+                 PageFrameMemoryRecord recordA = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 LimitedMemoryTracker tracker1 = new LimitedMemoryTracker(64L * 1024L * 1024L);
+                 LimitedMemoryTracker tracker2 = new LimitedMemoryTracker(64L * 1024L * 1024L)) {
+                loadFrames(factory, frameCursor, addressCache);
+                recordA.of(frameCursor);
+
+                // 1. Install recordAtRows under tracker1, then switch to tracker2:
+                //    tracker1 drops to 0, tracker2 starts at 0, and recordAtSlices is cleared.
+                pool.setMemoryTracker(tracker1);
+                pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                pool.setRecordAtRows((target, cache) -> target.add(Rows.toRowID(0, 0)));
+                final long recordAtBytes = tracker1.getUsed();
+                Assert.assertTrue("expected recordAtRows charged to tracker1", recordAtBytes > 0L);
+
+                pool.setMemoryTracker(tracker2);
+                Assert.assertEquals("switching tracker must close recordAtRows under tracker1", 0L, tracker1.getUsed());
+                Assert.assertEquals("switching tracker must not prematurely charge tracker2", 0L, tracker2.getUsed());
+
+                // Full decode works after recordAtSlices was cleared (undeclared row 1 is readable).
+                pool.navigateTo(0, recordA);
+                recordA.setRowIndex(1);
+                Assert.assertEquals(2, recordA.getInt(0));
+                pool.unbindAll();
+
+                // 2. Re-install recordAtRows under tracker2, then call releaseQueryResources().
+                pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                Assert.assertEquals(0L, tracker2.getUsed());
+                pool.setRecordAtRows((target, cache) -> target.add(Rows.toRowID(0, 0)));
+                Assert.assertEquals(recordAtBytes, tracker2.getUsed());
+
+                pool.releaseQueryResources();
+                Assert.assertEquals("releaseQueryResources() must free tracked recordAtRows", 0L, tracker2.getUsed());
+
+                // 3. Re-install under tracker2, then switch to null tracker and verify untracked decode works.
+                pool.setMemoryTracker(tracker2);
+                pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                pool.setRecordAtRows((target, cache) -> target.add(Rows.toRowID(0, 0)));
+                Assert.assertEquals(recordAtBytes, tracker2.getUsed());
+
+                pool.setMemoryTracker(null);
+                Assert.assertEquals("setMemoryTracker(null) must close recordAtRows under tracker2", 0L, tracker2.getUsed());
+                pool.navigateTo(0, recordA);
+                recordA.setRowIndex(1);
+                Assert.assertEquals(2, recordA.getInt(0));
+                Assert.assertEquals(0L, tracker1.getUsed());
+                Assert.assertEquals(0L, tracker2.getUsed());
+            }
+        });
+    }
+
+    @Test
     public void testSharedParquetColumnReadAsTwoTypes() throws Exception {
         // A frame cursor whose column mapping gives b, a DOUBLE, the writer index of a, an INT, asks the pool to
         // read one decoded file column as two types. The pool refuses, and serves the next query.

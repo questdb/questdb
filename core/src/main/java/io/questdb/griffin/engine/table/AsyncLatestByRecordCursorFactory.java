@@ -37,6 +37,7 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameFilteredMemoryRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -99,6 +100,21 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             @NotNull AsyncFilterResources filterResources,
             int workerCount
     ) {
+        this(engine, configuration, messageBus, asm, base, keyColumnFilter, keyTypes, filterResources, workerCount, Integer.MAX_VALUE);
+    }
+
+    public AsyncLatestByRecordCursorFactory(
+            @NotNull CairoEngine engine,
+            @NotNull CairoConfiguration configuration,
+            @NotNull MessageBus messageBus,
+            @Transient @NotNull BytecodeAssembler asm,
+            @NotNull RecordCursorFactory base,
+            @Transient @NotNull ListColumnFilter keyColumnFilter,
+            @Transient @NotNull ArrayColumnTypes keyTypes,
+            @NotNull AsyncFilterResources filterResources,
+            int workerCount,
+            int maxInFlight
+    ) {
         super(base.getMetadata());
         try {
             this.base = base;
@@ -118,7 +134,8 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
                     messageBus,
                     atom,
                     hasFilter ? FILTER_AND_LATEST_BY : LATEST_BY,
-                    workerCount
+                    workerCount,
+                    maxInFlight
             );
             this.cursor = new AsyncLatestByRecordCursor(engine, messageBus);
             this.keyColumnFilter = keyColumnFilter.copy();
@@ -243,19 +260,29 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             if (filterCtx.filterFrame(slotId, frameMemory, record, addressCache, frameRowCount) == 0) {
                 return;
             }
+            final PageFrameFilteredMemoryRecord filteredRecord;
             if (isLateMaterialization
-                    && frameMemory.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
-                record.init(frameMemory);
+                    && frameMemory.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, false)) {
+                filteredRecord = filterCtx.getPageFrameFilteredMemoryRecord(slotId);
+                filteredRecord.of(frameMemory, record, atom.getLateMaterializationSkipColumnIndexes());
+            } else {
+                filteredRecord = null;
             }
 
             final GroupByMapFragment fragment = atom.getFragment(slotId);
             final RecordSink mapSink = atom.getMapSink(slotId);
             final long eagerShardKeyThreshold = Math.min(EAGER_SHARD_KEY_THRESHOLD, atom.getShardingThreshold());
             final long baseRowId = Rows.toRowID(frameIndex, 0);
-            if (fragment.isNotSharded()) {
-                updateFilteredNonSharded(record, rows, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold);
-            } else {
-                updateFilteredSharded(record, rows, 0, baseRowId, fragment, mapSink);
+            try {
+                if (fragment.isNotSharded()) {
+                    updateFilteredNonSharded(record, filteredRecord, rows, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold);
+                } else {
+                    updateFilteredSharded(record, filteredRecord, rows, 0, baseRowId, fragment, mapSink);
+                }
+            } finally {
+                if (filteredRecord != null) {
+                    filteredRecord.clear();
+                }
             }
             if (fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
@@ -363,6 +390,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
 
     private static void updateFilteredNonSharded(
             PageFrameMemoryRecord record,
+            @Nullable PageFrameFilteredMemoryRecord filteredRecord,
             DirectLongList rows,
             long baseRowId,
             GroupByMapFragment fragment,
@@ -371,15 +399,20 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             long eagerShardKeyThreshold
     ) {
         final Map map = fragment.reopenMap();
+        final PageFrameMemoryRecord keyRecord = filteredRecord != null ? filteredRecord : record;
         for (long p = 0, n = rows.size(); p < n; p++) {
             final long r = rows.get(p);
-            record.setRowIndex(r);
+            if (filteredRecord != null) {
+                filteredRecord.setFilteredRowIndex(r, p);
+            } else {
+                record.setRowIndex(r);
+            }
             final MapKey key = map.withKey();
-            mapSink.copy(record, key);
-            update(key.createValue(), record, baseRowId + r);
+            mapSink.copy(keyRecord, key);
+            update(key.createValue(), keyRecord, baseRowId + r);
             if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
-                updateFilteredSharded(record, rows, p + 1, baseRowId, fragment, mapSink);
+                updateFilteredSharded(record, filteredRecord, rows, p + 1, baseRowId, fragment, mapSink);
                 return;
             }
         }
@@ -387,6 +420,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
 
     private static void updateFilteredSharded(
             PageFrameMemoryRecord record,
+            @Nullable PageFrameFilteredMemoryRecord filteredRecord,
             DirectLongList rows,
             long startPos,
             long baseRowId,
@@ -395,10 +429,15 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
     ) {
         // The first shard is used to write the keys.
         final Map lookupShard = fragment.getShards().getQuick(0);
+        final PageFrameMemoryRecord keyRecord = filteredRecord != null ? filteredRecord : record;
         for (long p = startPos, n = rows.size(); p < n; p++) {
             final long r = rows.get(p);
-            record.setRowIndex(r);
-            update(createShardValue(record, lookupShard, fragment, mapSink), record, baseRowId + r);
+            if (filteredRecord != null) {
+                filteredRecord.setFilteredRowIndex(r, p);
+            } else {
+                record.setRowIndex(r);
+            }
+            update(createShardValue(keyRecord, lookupShard, fragment, mapSink), keyRecord, baseRowId + r);
         }
     }
 

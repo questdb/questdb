@@ -31,9 +31,11 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.GroupByMapFragment;
 import io.questdb.std.ObjList;
@@ -332,6 +334,150 @@ public class GroupByMapFragmentTest extends AbstractCairoTest {
                                         + ", heap=" + run2Heap + ", used=" + run2Used + "]",
                                 run2Heap < run2Used * 2L
                         );
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testWarmShardedOrderedMapPresizeDoesNotOverAllocateOrPresizeEmptyDestShards() throws Exception {
+        // B1 & M3 regressions:
+        // 1. Worker and destination shards whose used heap fits within sqlSmallMapPageSize (32 KiB)
+        //    must stay at 32 KiB on Run 2+ instead of adding +32 KiB headroom on top of usedHeap.
+        // 2. Large OrderedMap destination shards must not double-add initHeapSize on top of
+        //    mergedHeapSize on Run 2+.
+        // 3. Sparse cached sharded re-runs must reopen empty destination shards (minKeys == 0) at
+        //    shardPageSize rather than Run 1's lastShardStats.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_PRESIZE_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10_000);
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_b1_fixed (k1 LONG, k2 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_b1_fixed SELECT x, x * 3, timestamp_sequence('2024-01-0" + day + "', 1_000_000L)"
+                        + " FROM long_sequence(60_000)");
+            }
+            final TestWorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start(LOG);
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 2)) {
+                final String fixedQuery = "SELECT k1, k2, count() FROM tab_b1_fixed GROUP BY k1, k2";
+                try (RecordCursorFactory factory = select(fixedQuery, ctx)) {
+                    final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, fixedQuery);
+                    for (int run = 1; run <= 2; run++) {
+                        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(42L * 1024 * 1024)) {
+                            ctx.setMemoryTracker(tracker);
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                long count = 0;
+                                while (cursor.hasNext()) {
+                                    count++;
+                                }
+                                Assert.assertEquals(60_000L, count);
+                                Assert.assertTrue(atom.isSharded());
+                                final ObjList<Map> destShards = atom.getDestShards();
+                                long destHeapSum = 0;
+                                for (int i = 0; i < GroupByMapFragment.NUM_SHARDS; i++) {
+                                    destHeapSum += destShards.getQuick(i).getHeapSize();
+                                }
+                                Assert.assertEquals(
+                                        "run " + run + " dest shards should stay at 32 KiB when usedHeap <= 32 KiB",
+                                        GroupByMapFragment.NUM_SHARDS * 32L * 1024,
+                                        destHeapSum
+                                );
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, tracker.getUsed());
+                        }
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+
+        final int smallPageSize = 1_024;
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_PRESIZE_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10);
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, smallPageSize);
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_b1_str (id LONG, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String pad = "p".repeat(700);
+            for (int day = 1; day <= 2; day++) {
+                execute("INSERT INTO tab_b1_str SELECT x, ('" + pad + "_' || x)::STRING,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L) FROM long_sequence(1_000)");
+            }
+            final TestWorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start(LOG);
+            final BindVariableService bvs = new BindVariableServiceImpl(configuration);
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 2)) {
+                ctx.with(bvs);
+                final String strQuery = "SELECT s, count() FROM tab_b1_str WHERE id >= :lo GROUP BY s";
+                bvs.setLong("lo", 1);
+                try (RecordCursorFactory factory = select(strQuery, ctx)) {
+                    final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, strQuery);
+                    // Run 1 (cold) and Run 2 (warm full): verify dest shard heap stays near 1.125x used heap, not 2.13x+.
+                    long run1DestHeap = 0;
+                    long run2DestHeap = 0;
+                    long run2DestUsed = 0;
+                    for (int run = 1; run <= 2; run++) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(1_000L, count);
+                            Assert.assertTrue(atom.isSharded());
+                            final ObjList<Map> destShards = atom.getDestShards();
+                            long heapSum = 0;
+                            long usedSum = 0;
+                            for (int i = 0; i < GroupByMapFragment.NUM_SHARDS; i++) {
+                                heapSum += destShards.getQuick(i).getHeapSize();
+                                usedSum += destShards.getQuick(i).getUsedHeapSize();
+                            }
+                            if (run == 1) {
+                                run1DestHeap = heapSum;
+                            } else {
+                                run2DestHeap = heapSum;
+                                run2DestUsed = usedSum;
+                            }
+                        }
+                    }
+                    Assert.assertEquals("warm Run 2 dest heap must match Run 1 without double-adding headroom", run1DestHeap, run2DestHeap);
+                    Assert.assertTrue(
+                            "warm Run 2 dest heap should stay < 1.5x used [heap=" + run2DestHeap + ", used=" + run2DestUsed + "]",
+                            run2DestHeap * 2L < run2DestUsed * 3L
+                    );
+
+                    // Run 3 (sparse sharded): 20 keys across 256 shards leaves >= 236 empty dest shards;
+                    // every empty dest shard must reopen at smallPageSize rather than Run 1's lastShardStats.
+                    bvs.setLong("lo", 981);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(20L, count);
+                        Assert.assertTrue("Run 3 must remain sharded via shardedHint", atom.isSharded());
+                        final ObjList<Map> destShards = atom.getDestShards();
+                        int emptyShards = 0;
+                        for (int i = 0; i < GroupByMapFragment.NUM_SHARDS; i++) {
+                            final Map shard = destShards.getQuick(i);
+                            if (shard.size() == 0) {
+                                emptyShards++;
+                                Assert.assertEquals(
+                                        "empty dest shard " + i + " must not presize from Run 1 stats",
+                                        smallPageSize,
+                                        shard.getHeapSize()
+                                );
+                            }
+                        }
+                        Assert.assertTrue("expected >= 236 empty dest shards, got " + emptyShards, emptyShards >= 236);
                     }
                 }
             } finally {

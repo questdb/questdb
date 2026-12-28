@@ -75,6 +75,7 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     // The key and the filter columns, which are all a worker reads from a frame it filters.
     private final IntHashSet scanColumnIndexes;
     private final GroupByShardingContext shardingCtx;
+    private boolean isPreferLocalSmallDecoded;
     private MemoryTracker memoryTracker;
 
     public AsyncLatestByAtom(
@@ -96,7 +97,7 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
                     configuration,
                     filterResources,
                     workerCount,
-                    0,
+                    filterResources.getFilter() != null ? workerCount : 0,
                     // Bounded by the Parquet cache setting; the cursor defaults to MONOTONIC and honors parent hints.
                     configuration.getSqlParquetCacheMemorySize(),
                     0L
@@ -245,6 +246,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         ownerRecordB.of(symbolTableSource);
     }
 
+    public boolean isPreferLocalSmallDecoded() {
+        return isPreferLocalSmallDecoded;
+    }
+
     public boolean isSharded() {
         return shardingCtx.isSharded();
     }
@@ -284,6 +289,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         // init() runs before reopen(), so the tracker is bound to the fragments before a worker opens a map.
         shardingCtx.setMemoryTracker(memoryTracker);
         shardingCtx.reopen();
+    }
+
+    public void setPreferLocalSmallDecoded(boolean isPreferLocalSmallDecoded) {
+        this.isPreferLocalSmallDecoded = isPreferLocalSmallDecoded;
     }
 
     @Override
