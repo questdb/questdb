@@ -207,6 +207,16 @@ for a latency comparison. The new-file evidence narrows the source of
 ordinary 20-50 ms outliers; it does not yet explain the intermittent
 0.69-second wait or the untraced four-second disruptions.
 
+A further two-worker replay used the corrected tracer with a 50 ms block
+request output threshold to reduce probe traffic. It recorded no file fault
+over 10 ms in the 110-160 second split window and no query response over
+100 ms after the first O3 operation; all 342 such responses occurred at
+second two. The final split had 132,783,539 dead rows, close to the
+131,622,959 of `global-a`, which did have the 0.69-second burst. Similar
+rewrite magnitude and schedule do not reproduce the fault wait. Cache and
+I/O state remain uncontrolled between runs, so further identical replays
+would not isolate their effect.
+
 ## QWP scan-profile alternative
 
 QWP applies `SEQUENTIAL_CACHED` to page-frame streams. That profile bypasses
@@ -231,9 +241,9 @@ Raw per-request, per-commit, server perf, `/proc` and `vmstat` records are in
 fixture and replay procedure. The data are local and untracked because they
 include hundreds of GiB of database files. Do not combine independent runs'
 percentiles or treat their different O3 rewrite histories as equivalent.
-Completed roots from `global-w4`, `global-2r`, `global-faultio`, and
-`global-faultio2` were archived as `root.tar.zst` beside their `timed/`
-directories; each archive has a
+Completed roots from `global-w4`, `global-2r`, `global-faultio`,
+`global-faultio2`, and `global-faultio3` were archived as `root.tar.zst`
+beside their `timed/` directories; each archive has a
 SHA-256 file and a recorded file list. The verified seed remains unpacked.
 
 The trace files are under `runs/{candidate-b,global-a}/timed/systing-o3/`,
