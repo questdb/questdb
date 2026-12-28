@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.ops;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.DefaultCairoConfiguration;
@@ -467,7 +468,22 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
             );
             Assert.assertEquals(1, roDistressedRollbacks.get());
 
-            // 5. Error thrown by writer.rollback() inside rollbackFailedCopy() must propagate unwrapped.
+            // 5. A CairoError from rollback(), which retires a writer with a half-written row, must NOT mask it either.
+            execute("CREATE TABLE dst_ro_retired (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final AtomicInteger roRetiredRollbacks = new AtomicInteger();
+            assertFinalCommitFailure(
+                    "INSERT BATCH 4 INTO dst_ro_retired SELECT x, ts FROM src",
+                    2,
+                    roRetiredRollbacks,
+                    ignored -> CairoException.readOnlyAccess(),
+                    () -> new CairoError("Table 'dst_ro_retired' is distressed"),
+                    CairoException.class,
+                    CairoException.READ_ONLY_ACCESS_MESSAGE
+            );
+            Assert.assertEquals(1, roRetiredRollbacks.get());
+
+            // 6. Any other Error thrown by writer.rollback() inside rollbackFailedCopy() must propagate unwrapped.
             execute("CREATE TABLE dst_rb_err (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
             final AtomicInteger errRollbacks = new AtomicInteger();

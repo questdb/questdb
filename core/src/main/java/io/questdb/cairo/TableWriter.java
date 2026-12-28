@@ -25382,7 +25382,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     void purgeUnusedPartitions() {
-        if (PartitionBy.isPartitioned(partitionBy)) {
+        // A Delta table replays accepted transactions from the partition directories they wrote, which _txn does not
+        // name yet. Only recovery knows which ones are unaccepted; see purgeUnpublishedDeltaPartitions().
+        if (PartitionBy.isPartitioned(partitionBy) && metadata.getWriteMode() != TableWriteMode.DELTA_RUNS) {
             removeNonAttachedPartitions(false);
         }
     }

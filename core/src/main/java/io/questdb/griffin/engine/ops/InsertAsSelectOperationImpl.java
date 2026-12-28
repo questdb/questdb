@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.EntryUnavailableException;
@@ -460,9 +461,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         private void rollbackFailedCopy() {
             try {
                 writer.rollback();
-            } catch (Error e) {
-                throw e;
-            } catch (Throwable e) {
+            } catch (CairoError | RuntimeException e) {
                 // Writer is distressed, exception already logged, the pool will handle it when writer is returned
                 LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
             }
