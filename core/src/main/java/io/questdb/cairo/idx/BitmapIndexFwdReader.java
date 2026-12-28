@@ -693,7 +693,30 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                 valueMem.extend(lastValueBlockOffset + blockCapacity);
                 this.valueCount = valueCount;
                 if (valueCount > 0) {
-                    BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
+                    // A composite partition can leave old row IDs near the front of a long chain.
+                    // Keep the forward walk for ranges near the start of the row-ID span.
+                    // Near the end, give it one block, then search from both ends.
+                    // This reader is single-threaded; the separate concurrent reader uses its own cursor.
+                    if (valueCount > blockValueCountMod + 1 && minValue > 0) {
+                        final long firstValue = valueMem.getLong(valueBlockOffset);
+                        final long lastValue = valueMem.getLong(lastValueBlockOffset + ((valueCount - 1) & blockValueCountMod) * Long.BYTES);
+                        if (minValue - firstValue <= lastValue - minValue) {
+                            BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
+                        } else {
+                            if (BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER, 1) == BitmapIndexUtils.BLOCK_HOP_BUDGET_EXHAUSTED) {
+                                countBlockHops(1);
+                                entryFirstValueBlockOffset = valueBlockOffset;
+                                entryLastValueBlockOffset = lastValueBlockOffset;
+                                if (locateValues(valueCount, minValue, Long.MAX_VALUE, 0, IndexReader.DIR_FORWARD) > 0) {
+                                    seekValue(rangeLo, rangeLoBlock);
+                                } else {
+                                    seekValue(valueCount, valueBlockOffset);
+                                }
+                            }
+                        }
+                    } else {
+                        BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
+                    }
                 } else {
                     seekValue(valueCount, valueBlockOffset);
                 }

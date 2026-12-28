@@ -233,6 +233,22 @@ public class PostingIndexBenchmarkSuite {
     }
 
     @Benchmark
+    public void indexTailRead(IndexState s) {
+        try (Path path = new Path().of(s.dir)) {
+            IndexReader reader = openReader(s.config, path, s.isPosting);
+            try {
+                for (int key : s.rangeKeys) {
+                    try (RowCursor c = reader.getCursor(key, s.maxRow - 63, s.maxRow)) {
+                        while (c.hasNext()) c.next();
+                    }
+                }
+            } finally {
+                Misc.free(reader);
+            }
+        }
+    }
+
+    @Benchmark
     public void indexScanRead(IndexState s) {
         try (Path path = new Path().of(s.dir)) {
             IndexReader reader = openReader(s.config, path, s.isPosting);

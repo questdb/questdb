@@ -1,0 +1,119 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.cairo.idx;
+
+import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.BitmapIndexWriter;
+import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.str.Path;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.BitmapIndexTest;
+import org.junit.Test;
+
+import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+public class BitmapIndexLongSeekTest extends AbstractCairoTest {
+    @Test
+    public void testLongListRangeBoundariesAndRepeatedCursorUse() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int pathLen = path.size();
+                BitmapIndexTest.create(configuration, path.trimTo(pathLen), "long_seek", 32);
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(pathLen), "long_seek", COLUMN_NAME_TXN_NONE)) {
+                    for (int i = 0; i < 16_384; i++) {
+                        writer.add(1, i);
+                        if (i < 16) {
+                            writer.add(2, i);
+                        }
+                        if (i < 33) {
+                            writer.add(3, i);
+                        }
+                    }
+                }
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(configuration, path.trimTo(pathLen), "long_seek", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                    BitmapIndexFwdReader.isBlockHopCounterEnabled = true;
+                    try {
+                        BitmapIndexFwdReader.resetTestCounters();
+                        try (RowCursor cursor = reader.getCursor(1, 16_380, 16_383)) {
+                            for (long value = 16_380; value <= 16_383; value++) {
+                                assertTrue(cursor.hasNext());
+                                assertEquals(value - 16_380, cursor.next());
+                            }
+                            assertFalse(cursor.hasNext());
+                        }
+                        final long blockHops = BitmapIndexFwdReader.testRangeCountBlockHops.get();
+                        assertTrue("tail seek did not record block hops", blockHops > 0);
+                        assertTrue("tail seek walked too many blocks: " + blockHops, blockHops < 16);
+                        BitmapIndexFwdReader.resetTestCounters();
+                        try (RowCursor cursor = reader.getCursor(1, 4_096, 4_099)) {
+                            for (long value = 4_096; value <= 4_099; value++) {
+                                assertTrue(cursor.hasNext());
+                                assertEquals(value - 4_096, cursor.next());
+                            }
+                            assertFalse(cursor.hasNext());
+                        }
+                        assertEquals("near-front seek should keep the forward walk", 0, BitmapIndexFwdReader.testRangeCountBlockHops.get());
+                    } finally {
+                        BitmapIndexFwdReader.isBlockHopCounterEnabled = false;
+                        BitmapIndexFwdReader.resetTestCounters();
+                    }
+                    try (RowCursor cursor = reader.getCursor(2, 0, 15)) {
+                        for (int i = 0; i < 16; i++) {
+                            assertTrue(cursor.hasNext());
+                            assertEquals(i, cursor.next());
+                        }
+                        assertFalse(cursor.hasNext());
+                    }
+                    try (RowCursor cursor = reader.getCursor(3, 30, 32)) {
+                        for (int i = 0; i < 3; i++) {
+                            assertTrue(cursor.hasNext());
+                            assertEquals(i, cursor.next());
+                        }
+                        assertFalse(cursor.hasNext());
+                    }
+                    long[] bounds = {-1, 0, 1, 31, 32, 33, 8_191, 8_192, 8_193, 16_351, 16_352, 16_383, 16_384, Long.MAX_VALUE};
+                    for (long lo : bounds) {
+                        for (long hi : bounds) {
+                            if (lo > hi) {
+                                continue;
+                            }
+                            final long expectedLo = Math.max(0, lo);
+                            final long expectedHi = Math.min(16_383, hi);
+                            try (RowCursor cursor = reader.getCursor(1, lo, hi)) {
+                                for (long value = expectedLo; value <= expectedHi; value++) {
+                                    assertTrue("missing row " + value + " in [" + lo + ", " + hi + "]", cursor.hasNext());
+                                    assertEquals("row " + value + " in [" + lo + ", " + hi + "]", value - lo, cursor.next());
+                                }
+                                assertFalse("extra row in [" + lo + ", " + hi + "]", cursor.hasNext());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
