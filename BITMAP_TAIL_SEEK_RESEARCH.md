@@ -207,6 +207,20 @@ for a latency comparison. The new-file evidence narrows the source of
 ordinary 20-50 ms outliers; it does not yet explain the intermittent
 0.69-second wait or the untraced four-second disruptions.
 
+## QWP scan-profile alternative
+
+QWP applies `SEQUENTIAL_CACHED` to page-frame streams. That profile bypasses
+the shared mapping cache and advises `MADV_DONTNEED` when partition columns
+close, so it was a plausible cause of mapping churn or refaults. A real QWP
+client test in the separate `qwp-scan-profile-probe` worktree ran the indexed
+symbol aggregate with a VARCHAR bind variable on a WAL table. Its reader
+opened the partition under `DEFAULT`, not `SEQUENTIAL_CACHED`. The large
+fixture's corresponding SQL plan uses a deferred single-symbol bitmap-index
+scan under a non-vectorized aggregate. The tested response did not exercise
+QWP's page-frame streaming profile; the large fixture's live reader profile
+was not captured. The evidence does not justify changing this profile for the
+measured workload, so no production change was made.
+
 ## Reproduction and limits
 
 Raw per-request, per-commit, server perf, `/proc` and `vmstat` records are in
