@@ -790,6 +790,7 @@ public class WriterPool extends AbstractPool {
         final TableToken tableToken = e.writer.getTableToken();
 
         boolean isDistressed;
+        CairoError rollbackFatal = null;
         try {
             e.writer.rollback();
             // Rollback can change writer state to distressed, do not observe it before rollback
@@ -807,6 +808,9 @@ public class WriterPool extends AbstractPool {
             // one of the known issues is "disk is full" so we could not roll back properly.
             // In this case we just close TableWriter
             isDistressed = true;
+            if (engine.isDataSyncFailureFatal(ex)) {
+                rollbackFatal = engine.poisonOnDataSyncFailure(ex);
+            }
         }
 
         if (isDistressed) {
@@ -814,14 +818,18 @@ public class WriterPool extends AbstractPool {
             // closing the writer, so concurrent get() and lock() callers retry until eviction
             // finishes instead of reporting a stale or spurious busy reason.
             e.owner = -thread - 3;
+            Throwable closeFailure = rollbackFatal;
             try {
                 closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);
+            } catch (Throwable closeEx) {
+                closeFailure = Misc.foldCleanupFailurePreferringError(closeFailure, closeEx);
             } finally {
                 // The writer is unusable even when its close threw: evict the entry, and let the throw reach the
                 // borrower's close() call.
                 evictEntry(e);
                 notifyListener(thread, tableToken, PoolListener.EV_RETURN);
             }
+            CairoException.rethrowCleanupFailure(closeFailure);
             return true;
         }
 

@@ -5645,6 +5645,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             } catch (Throwable e) {
                 LOG.critical().$("could not perform rollback [table=").$(tableToken).$(", msg=").$(e).I$();
                 distressed = true;
+                engine.handleDataSyncFailure(e);
             }
             // If it's a manual rollback call, throw exception to indicate that the rollback was not successful
             // and the writer must be closed.

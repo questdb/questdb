@@ -985,6 +985,7 @@ public class CairoEngineTest extends AbstractCairoTest {
     public void testTableWriterDoCloseMsyncFreesO3MemoryKeepsLockAndSkipsPostPoisonTruncate() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failFirstCloseMsync = new AtomicBoolean();
+        final AtomicBoolean failAllCloseMsync = new AtomicBoolean();
         final AtomicBoolean trackPostPoisonTruncate = new AtomicBoolean();
         final AtomicInteger postPoisonTruncates = new AtomicInteger();
         final ConcurrentHashMap<Long, String> fdToPath = new ConcurrentHashMap<>();
@@ -999,7 +1000,7 @@ public class CairoEngineTest extends AbstractCairoTest {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (!async && (isCalledFrom("closeAppendMemoryTruncate") || isCalledFrom("freeColumns"))
-                        && failFirstCloseMsync.compareAndSet(true, false)) {
+                        && (failAllCloseMsync.get() || failFirstCloseMsync.compareAndSet(true, false))) {
                     trackPostPoisonTruncate.set(true);
                     throw CairoException.dataSyncFailure(this, 5, "msync", "injected writer doClose col-0 msync EIO");
                 }
@@ -1121,6 +1122,35 @@ public class CairoEngineTest extends AbstractCairoTest {
             }
             for (String truncatedPath : postPoisonTruncatedPaths) {
                 Assert.assertFalse("WAL column 1 must not be truncated after poison: " + truncatedPath, truncatedPath.endsWith("ts.d"));
+            }
+
+            // Case 4: pooled TableWriter with uncommitted rows hitting fatal msync EIO across all columns during
+            // close() -> WriterPool.returnToPool() -> rollback() -> freeColumns(false) must still propagate
+            // CairoError out of writer.close() (not return silently), evict the writer, keep .lock, and leak nothing.
+            execute("CREATE TABLE tw_pooled_rollback_msync (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final TableToken pooledToken = engine.verifyTableName("tw_pooled_rollback_msync");
+            final TableWriter pooledWriter = engine.getWriter(pooledToken, "pooled-rollback-msync-test");
+            try {
+                TableWriter.Row row = pooledWriter.newRow(Micros.DAY_MICROS * 20_000L);
+                row.putInt(0, 42);
+                row.append();
+                failAllCloseMsync.set(true);
+                pooledWriter.close();
+                Assert.fail("expected CairoError from pooled TableWriter.close() rollback msync EIO");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected writer doClose col-0 msync EIO");
+                Assert.assertTrue(engine.isDurabilityFailed());
+            } finally {
+                failAllCloseMsync.set(false);
+                trackPostPoisonTruncate.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertEquals(0, engine.getBusyWriterCount());
+            Assert.assertNull("distressed pooled writer must be evicted", engine.getWriterPoolEntries().get(pooledToken.getDirName()));
+            try (Path lockPath = new Path()) {
+                lockPath.of(configuration.getDbRoot()).concat(pooledToken.getDirName()).put(".lock").$();
+                Assert.assertTrue("fatal rollback close must keep .lock file on disk", ff.exists(lockPath.$()));
             }
         });
     }
