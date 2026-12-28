@@ -273,23 +273,53 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResolveCommitErrorStatusTruthTable() {
+        for (QwpIngressProcessorState.Status base : QwpIngressProcessorState.Status.values()) {
+            for (boolean isRoleChangeClose : new boolean[]{false, true}) {
+                for (boolean hasCommittedNonDedup : new boolean[]{false, true}) {
+                    final QwpIngressProcessorState.Status actual =
+                            QwpIngressProcessorState.resolveCommitErrorStatus(base, isRoleChangeClose, hasCommittedNonDedup);
+                    final boolean isRetriable = base == QwpIngressProcessorState.Status.INTERNAL_ERROR
+                            || base == QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES
+                            || base == QwpIngressProcessorState.Status.DICTIONARY_GAP;
+                    if (isRoleChangeClose || !hasCommittedNonDedup || !isRetriable) {
+                        Assert.assertEquals(
+                                "must preserve status [base=" + base + ", roleClose=" + isRoleChangeClose + ", committed=" + hasCommittedNonDedup + ']',
+                                base,
+                                actual
+                        );
+                    } else {
+                        Assert.assertEquals(
+                                "retriable post-accept partial commit must escalate to SCHEMA_MISMATCH [base=" + base + ']',
+                                QwpIngressProcessorState.Status.SCHEMA_MISMATCH,
+                                actual
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testRoleChangeRefusalDoesNotEscalateToSchemaMismatchAfterStagedCommit() throws Exception {
-        // After a staged table commits within an unacked frame or deferred group, a transient
-        // role-derived read-only refusal (roleChangeClosePending == true) must remain
-        // NOT_ACCEPTING_WRITES + roleChangeClosePending=true so store-and-forward reconnects,
-        // while genuine ACL SECURITY_ERROR stays SECURITY_ERROR and non-demote retriable failures
-        // escalate to terminal SCHEMA_MISMATCH.
+        // Inside a single commit pass after a staged table crosses acceptance:
+        // 1. A dynamic PRIMARY -> REPLICA read-only refusal must remain NOT_ACCEPTING_WRITES + roleChangeClosePending=true.
+        // 2. A non-demote retriable failure after a non-DEDUP staged table accepted in THIS commit pass escalates to SCHEMA_MISMATCH.
+        // 3. A genuine ACL SECURITY_ERROR stays SECURITY_ERROR.
+        // 4. A DEDUP-only staged acceptance stays retriable (replays deduplicate cleanly).
+        // 5. After a clean commit pass finishes, a later transient refusal does NOT carry stale escalation.
         assertMemoryLeak(() -> {
             final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
             final LineHttpProcessorConfiguration lineConfig =
                     new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
             final java.util.concurrent.atomic.AtomicBoolean isReadOnly = new java.util.concurrent.atomic.AtomicBoolean(false);
-            final java.util.concurrent.atomic.AtomicLong stagedCommits = new java.util.concurrent.atomic.AtomicLong(1);
+            final java.util.concurrent.atomic.AtomicBoolean acceptedStaged = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicReference<RuntimeException> commitFailure = new java.util.concurrent.atomic.AtomicReference<>();
             final io.questdb.cairo.CairoEngine fakeEngine = new io.questdb.cairo.CairoEngine(fakeConfig) {
                 @Override
                 public io.questdb.cairo.TableWriterAPI getTableWriterAPI(io.questdb.cairo.TableToken tableToken, String lockReason) {
                     final io.questdb.cairo.TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
-                    return new StagedDelegateWriter(delegate, stagedCommits);
+                    return new StagedDelegateWriter(delegate, acceptedStaged, commitFailure);
                 }
 
                 @Override
@@ -302,14 +332,11 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                 fakeEngine.execute("CREATE TABLE staged_t (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
                 final QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, fakeEngine, lineConfig);
                 try {
-                    // 1. Dynamic PRIMARY -> REPLICA demote after a staged commit must NOT escalate to SCHEMA_MISMATCH.
+                    // 1. Dynamic PRIMARY -> REPLICA demote during commit after staged acceptance must NOT escalate to SCHEMA_MISMATCH.
                     state.of(1, AllowAllSecurityContext.INSTANCE);
-                    addNativeData(state, msg);
-                    state.processMessage();
-                    Assert.assertTrue("unexpected status: " + state.getStatus() + " " + state.getErrorText(), state.isOk());
-                    stagedCommits.incrementAndGet();
-                    isReadOnly.set(true);
-                    final boolean roleChangeClose = driveBatch(state, zeroTableMessage());
+                    acceptedStaged.set(true);
+                    commitFailure.set(CairoException.readOnlyAccess());
+                    final boolean roleChangeClose = driveBatch(state, msg);
                     Assert.assertTrue("dynamic demote must keep roleChangeClosePending=true", roleChangeClose);
                     Assert.assertEquals(
                             "dynamic demote must not escalate to terminal SCHEMA_MISMATCH",
@@ -317,41 +344,49 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                             state.getStatus()
                     );
 
-                    // 2. Non-demote retriable failure after a staged commit MUST still escalate to SCHEMA_MISMATCH.
-                    isReadOnly.set(false);
+                    // 2. Non-demote retriable failure after a non-DEDUP staged table accepted in THIS commit pass escalates to SCHEMA_MISMATCH.
                     state.clear();
                     state.of(2, AllowAllSecurityContext.INSTANCE);
-                    addNativeData(state, msg);
-                    state.processMessage();
-                    Assert.assertTrue(state.isOk());
-                    stagedCommits.incrementAndGet();
-                    state.reject(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, "table busy", 2);
+                    acceptedStaged.set(true);
+                    commitFailure.set(io.questdb.cairo.EntryUnavailableException.instance("post-accept fault"));
+                    Assert.assertFalse(driveBatch(state, msg));
                     Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
 
                     // 3. Genuine SECURITY_ERROR must never be overwritten to SCHEMA_MISMATCH.
                     state.clear();
                     state.of(3, AllowAllSecurityContext.INSTANCE);
-                    addNativeData(state, msg);
-                    state.processMessage();
-                    Assert.assertTrue(state.isOk());
-                    stagedCommits.incrementAndGet();
-                    state.reject(QwpIngressProcessorState.Status.SECURITY_ERROR, "access denied", 3);
+                    acceptedStaged.set(true);
+                    commitFailure.set(CairoException.authorization().put("access denied"));
+                    Assert.assertFalse(driveBatch(state, msg));
                     Assert.assertEquals(QwpIngressProcessorState.Status.SECURITY_ERROR, state.getStatus());
 
-                    // 4. DEDUP-only staged commits must NOT escalate transient refusals to SCHEMA_MISMATCH
-                    // because replaying the group deduplicates cleanly (D1).
+                    // 4. DEDUP-only staged acceptance must NOT escalate transient refusals to SCHEMA_MISMATCH.
                     state.onDisconnected();
                     fakeEngine.execute("CREATE TABLE staged_dedup (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp)");
                     final byte[] dedupMsg = oneRowMessage("staged_dedup");
                     state.clear();
                     state.of(4, AllowAllSecurityContext.INSTANCE);
-                    addNativeData(state, dedupMsg);
-                    state.processMessage();
-                    Assert.assertTrue(state.isOk());
-                    stagedCommits.incrementAndGet();
-                    state.reject(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, "other table dropped", 4);
+                    acceptedStaged.set(true);
+                    commitFailure.set(io.questdb.cairo.EntryUnavailableException.instance("table busy"));
+                    Assert.assertFalse(driveBatch(state, dedupMsg));
                     Assert.assertEquals(
-                            "DEDUP-only committed group must remain retriable instead of terminal SCHEMA_MISMATCH",
+                            "DEDUP-only committed batch must remain retriable instead of terminal SCHEMA_MISMATCH",
+                            QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                            state.getStatus()
+                    );
+
+                    // 5. After a clean commit completes, a later frame's transient refusal stays retriable (never stale escalation).
+                    state.onDisconnected();
+                    state.clear();
+                    state.of(5, AllowAllSecurityContext.INSTANCE);
+                    acceptedStaged.set(false);
+                    commitFailure.set(null);
+                    Assert.assertFalse(driveBatch(state, msg));
+                    Assert.assertTrue(state.isOk());
+                    commitFailure.set(io.questdb.cairo.EntryUnavailableException.instance("table busy"));
+                    Assert.assertFalse(driveBatch(state, msg));
+                    Assert.assertEquals(
+                            "transient refusal after an earlier clean commit must remain retriable",
                             QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
                             state.getStatus()
                     );
@@ -366,15 +401,18 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
     }
 
     private static final class StagedDelegateWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
+        private final java.util.concurrent.atomic.AtomicBoolean acceptedStagedCommit;
+        private final java.util.concurrent.atomic.AtomicReference<RuntimeException> commitFailure;
         private final io.questdb.cairo.TableWriterAPI delegate;
-        private final java.util.concurrent.atomic.AtomicLong stagedCommitCount;
 
         private StagedDelegateWriter(
                 io.questdb.cairo.TableWriterAPI delegate,
-                java.util.concurrent.atomic.AtomicLong stagedCommitCount
+                java.util.concurrent.atomic.AtomicBoolean acceptedStagedCommit,
+                java.util.concurrent.atomic.AtomicReference<RuntimeException> commitFailure
         ) {
             this.delegate = delegate;
-            this.stagedCommitCount = stagedCommitCount;
+            this.acceptedStagedCommit = acceptedStagedCommit;
+            this.commitFailure = commitFailure;
         }
 
         @Override
@@ -412,6 +450,10 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
 
         @Override
         public void commit() {
+            final RuntimeException failure = commitFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
             delegate.commit();
         }
 
@@ -440,11 +482,6 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
         }
 
         @Override
-        public long getStagedCommitCount() {
-            return stagedCommitCount.get();
-        }
-
-        @Override
         public io.questdb.cairo.TableToken getTableToken() {
             return delegate.getTableToken();
         }
@@ -452,6 +489,11 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
         @Override
         public long getUncommittedRowCount() {
             return delegate.getUncommittedRowCount();
+        }
+
+        @Override
+        public boolean hasAcceptedStagedCommit() {
+            return acceptedStagedCommit.get();
         }
 
         @Override

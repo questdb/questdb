@@ -88,14 +88,6 @@ public interface StagedTableWriter {
     }
 
     /**
-     * Monotonic counter incremented each time this writer commits or hands off rows (including
-     * mid-frame threshold commits outside the caller's commit loop).
-     */
-    default long getStagedCommitCount() {
-        return 0;
-    }
-
-    /**
      * Finalizes a staged commit outside the role-switch read lock: clears committed buffers and
      * refreshes metadata on success, or rolls back staged payloads, symbol tails, and sequencer
      * reservations on failure, and always releases the exclusive table writer.

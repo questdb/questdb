@@ -905,7 +905,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             uncommittedDeferredRows = false;
             // commitAll covered every frame of the group, rowless ones included.
             firstRowlessDeferredSequence = -1;
-            tudCache.acknowledgeStagedCommits();
         } catch (Throwable th) {
             tudCache.setDistressed();
             LOG.error().$('[').$(fd).$("] commit error: ").$(th).$();
@@ -2054,16 +2053,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void reject(Status status, CharSequence errorText, long fd) {
-        if (!roleChangeClosePending
-                && (status == Status.INTERNAL_ERROR || status == Status.NOT_ACCEPTING_WRITES || status == Status.DICTIONARY_GAP)
-                && tudCache != null && tudCache.hasCommittedNonDedupInLastBatch()) {
-            // An earlier non-DEDUP staged table in this unacked frame or deferred group already committed;
-            // escalate retriable statuses to terminal SCHEMA_MISMATCH to prevent replay duplication.
-            // Tables with DEDUP keys absorb replays idempotently, and transient role-change refusals
-            // (roleChangeClosePending == true) must reconnect on failover rather than permanently halting.
-            status = Status.SCHEMA_MISMATCH;
-            tudCache.setDistressed();
-        }
         currentStatus = status;
         error.clear();
         if (errorText != null) {
@@ -2160,7 +2149,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         this.highestProcessedSequence = highestProcessedSequence;
         tudCache.clearCommittedMatViewRows();
-        tudCache.acknowledgeStagedCommits();
     }
 
     public void setNegotiatedVersion(byte negotiatedVersion) {
@@ -2217,6 +2205,21 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      * Maps a parse failure to the wire status a client classifies on. Extracted so the
      * routing is unit-testable without driving a whole connection.
      */
+    public static Status resolveCommitErrorStatus(
+            Status baseStatus,
+            boolean isRoleChangeClose,
+            boolean hasCommittedNonDedup
+    ) {
+        if (!isRoleChangeClose
+                && hasCommittedNonDedup
+                && (baseStatus == Status.INTERNAL_ERROR
+                || baseStatus == Status.NOT_ACCEPTING_WRITES
+                || baseStatus == Status.DICTIONARY_GAP)) {
+            return Status.SCHEMA_MISMATCH;
+        }
+        return baseStatus;
+    }
+
     public static Status statusForParseError(QwpParseException.ErrorCode errorCode) {
         return switch (errorCode) {
             case SCHEMA_MISMATCH -> Status.SCHEMA_MISMATCH;
@@ -2916,7 +2919,19 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     private void rejectCommitError(Throwable th) {
         if (th instanceof CairoException e) {
-            rejectCairoError(e);
+            if (e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) {
+                roleChangeClosePending = true;
+                reject(Status.NOT_ACCEPTING_WRITES, e.getFlyweightMessage(), fd);
+                return;
+            }
+            final Status baseStatus = e.isManagedZoneRefusal() && tudCache.hasCommittedMatViewRows()
+                    ? Status.SCHEMA_MISMATCH
+                    : cairoExceptionStatus(e);
+            final Status status = resolveCommitErrorStatus(baseStatus, false, tudCache.hasCommittedNonDedupInLastBatch());
+            if (status == Status.SCHEMA_MISMATCH && baseStatus != Status.SCHEMA_MISMATCH) {
+                tudCache.setDistressed();
+            }
+            reject(status, e.getFlyweightMessage(), fd);
             return;
         }
 
@@ -2925,7 +2940,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (th != null && th.getMessage() != null) {
             rejectMsg.put(th.getMessage(), 0, Math.min(th.getMessage().length(), maxResponseErrorMessageLength));
         }
-        reject(Status.INTERNAL_ERROR, rejectMsg, fd);
+        final Status status = resolveCommitErrorStatus(Status.INTERNAL_ERROR, false, tudCache.hasCommittedNonDedupInLastBatch());
+        if (status == Status.SCHEMA_MISMATCH) {
+            tudCache.setDistressed();
+        }
+        reject(status, rejectMsg, fd);
     }
 
     private void releaseIncarnations() {

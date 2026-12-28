@@ -348,7 +348,7 @@ public class TableUpdateDetails implements Closeable {
             if (tableToken.isDelta()
                     && engine.getConfiguration().isWalApplySuspendedWriteDenied()
                     && engine.isWalApplySuspended(tableToken)) {
-                dropRows("table is suspended");
+                dropRows("table suspended");
                 return true;
             }
             return false;
@@ -365,6 +365,8 @@ public class TableUpdateDetails implements Closeable {
                 if (tableToken.isDelta()) {
                     dropRows("node is read-only");
                 }
+            } else if (ex.isTableSuspended() && tableToken.isDelta()) {
+                dropRows("table suspended");
             } else if (!ex.isTableDropped()) {
                 putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
             } else if (tableToken.isDelta()) {

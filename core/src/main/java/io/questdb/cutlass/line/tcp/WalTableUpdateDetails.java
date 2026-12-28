@@ -26,7 +26,6 @@ package io.questdb.cutlass.line.tcp;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SecurityContext;
-import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
@@ -70,7 +69,6 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
     // discard its TUD. The connection state retains its ACK and durable-ACK maps across
     // release, so the next frame can safely create a TUD and re-seed this watermark.
     private long lastReportedSeqTxn;
-    private long lastReportedStagedCommitCount;
     /**
      * Sequencer transaction this table's writer was last checked for pending
      * structure changes at. {@link Long#MIN_VALUE} forces the first check.
@@ -127,7 +125,6 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
         // writer reports TableSequencer.NO_TXN (Long.MIN_VALUE), and a non-WAL
         // TableWriterAPI reports -1, so fresh-table behaviour is unchanged.
         this.lastReportedSeqTxn = writer.getLastSeqTxn();
-        this.lastReportedStagedCommitCount = writer instanceof StagedTableWriter staged ? staged.getStagedCommitCount() : 0L;
     }
 
     /**
@@ -150,10 +147,6 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
 
     public long getLastReportedSeqTxn() {
         return lastReportedSeqTxn;
-    }
-
-    public long getLastReportedStagedCommitCount() {
-        return lastReportedStagedCommitCount;
     }
 
     public long getLastStructureCheckSeqTxn() {
@@ -224,10 +217,6 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
 
     public void setLastReportedSeqTxn(long seqTxn) {
         this.lastReportedSeqTxn = seqTxn;
-    }
-
-    public void setLastReportedStagedCommitCount(long commitCount) {
-        this.lastReportedStagedCommitCount = commitCount;
     }
 
     public void setLastStructureCheckSeqTxn(long seqTxn) {

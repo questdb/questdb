@@ -181,8 +181,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
     private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
-    // Latched once any non-DEDUP table in a staged multi-table commit or deferred group crosses acceptance;
-    // prevents replay duplication while letting DEDUP-only groups retry idempotently.
+    // Latched once any non-DEDUP table in a single commit pass crosses acceptance;
+    // prevents replay duplication while letting DEDUP-only commits retry idempotently.
     private boolean hasCommittedNonDedupInLastBatch = false;
     // Latched when any materialized view commits rows on this connection until
     // QwpIngressProcessorState advances the cumulative ack watermark over them (or
@@ -300,21 +300,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
         stagedBatch.clear();
         droppedTuds.clear();
-        acknowledgeStagedCommits();
-        hasCommittedMatViewRows = false;
-    }
-
-    public void acknowledgeStagedCommits() {
-        if (stagedWriterCount > 0) {
-            final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
-                if (tud.getWriter() instanceof StagedTableWriter staged) {
-                    tud.setLastReportedStagedCommitCount(staged.getStagedCommitCount());
-                }
-            }
-        }
         hasCommittedNonDedupInLastBatch = false;
+        hasCommittedMatViewRows = false;
     }
 
     public void clearCommittedMatViewRows() {
@@ -363,11 +350,13 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * object-store upload.
      */
     public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
+        hasCommittedNonDedupInLastBatch = false;
         if (hasMultiTableStagedWriters()) {
             commitAllWithStagedWriters(consumer);
-            return;
+        } else {
+            commitAllSinglePass(consumer);
         }
-        commitAllSinglePass(consumer);
+        hasCommittedNonDedupInLastBatch = false;
     }
 
     /**
@@ -406,8 +395,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
             if (tud.getWriter() instanceof StagedTableWriter staged
-                    && (staged.hasAcceptedStagedCommit()
-                    || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount())
+                    && staged.hasAcceptedStagedCommit()
                     && isNonDedupTable(tud)) {
                 return true;
             }
@@ -512,6 +500,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * @return whether any surviving table holds uncommitted rows after this pass
      */
     public boolean commitIfMaxUncommittedRowsReached(CommittedTxnConsumer consumer) throws Throwable {
+        hasCommittedNonDedupInLastBatch = false;
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         Utf8Sequence discardedTableName = null;
         boolean hasUncommittedRows = false;
@@ -533,9 +522,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     if (hadBufferedRows) {
                         tud.commitIfMaxUncommittedRowsCountReached();
                         stagedCommitted = tud.getWriter() instanceof StagedTableWriter && tud.isFirstRow();
-                        if (stagedCommitted) {
-                            latchCommittedNonDedup(tud);
-                        }
                         advanceStructureCheckGate(tud);
                     }
                     reportCommittedTxn(tud, consumer);
@@ -579,6 +565,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
+        hasCommittedNonDedupInLastBatch = false;
         return hasUncommittedRows;
     }
 
@@ -1563,8 +1550,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         if (tud.getWriter() instanceof StagedTableWriter staged) {
             stagedWriterCount--;
             assert stagedWriterCount >= 0;
-            if (staged.hasAcceptedStagedCommit()
-                    || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount()) {
+            if (staged.hasAcceptedStagedCommit()) {
                 latchCommittedNonDedup(tud);
             }
         }
