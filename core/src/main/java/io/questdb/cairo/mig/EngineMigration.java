@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -196,9 +197,11 @@ public class EngineMigration {
                                 return;
                             }
                             final boolean hasCompositeOrDeltaPartitions = ColumnType.isCompositeStorageVersion(storedTableVersion)
-                                    || ColumnType.isDeltaStorageVersion(storedTableVersion);
+                                    || ColumnType.isDeltaStorageVersion(storedTableVersion)
+                                    || storedTableVersion == TableUtils.META_FORMAT_VERSION_DELTA
+                                    && TableUtils.readIntOrFail(ff, fdMeta, TableUtils.META_OFFSET_WRITE_MODE, mem, path) == TableWriteMode.DELTA_RUNS;
                             // Known storage markers keep their _meta version and receive migrations recorded in _upgrade.d.
-                            // Leave unknown versions above latestTableVersion alone.
+                            // Leave unknown versions above latestTableVersion alone, as well as META_FORMAT_VERSION_DELTA without the Delta write mode.
                             final boolean isMarked = hasCompositeOrDeltaPartitions || ColumnType.isDowngradeLockedStorageVersion(storedTableVersion);
                             final int currentTableVersion = isMarked ? latestTableVersion : storedTableVersion;
                             // _upgrade.d records the compatible migrations every table at the table version has received

@@ -33,12 +33,16 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.ops.AbstractOperation;
 import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
 import io.questdb.griffin.engine.ops.InsertOperationImpl;
@@ -57,6 +61,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -257,7 +262,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 TableToken token = new TableToken("ias_flip", "ias_flip~1", null, 1, false, false, false);
                 TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
                 InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
-                        flipEngine, token, fakeFactory(), null, 7L, -1, 0, 0
+                        flipEngine, token, fakeFactory(), null, new io.questdb.std.IntList(), 7L, -1, true, false, 0, 0
                 );
                 try {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(flipEngine);
@@ -291,7 +296,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 TableToken token = new TableToken("ias_ok", "ias_ok~1", null, 1, false, false, false);
                 TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
                 InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
-                        primaryEngine, token, fakeFactory(), null, 7L, -1, 0, 0
+                        primaryEngine, token, fakeFactory(), null, new io.questdb.std.IntList(), 7L, -1, true, false, 0, 0
                 );
                 try {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(primaryEngine);
@@ -302,6 +307,57 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                     Misc.free(op);
                 }
                 Assert.assertEquals("writer.commit() must be called once on a primary node", 1, commitCalled.get());
+            }
+        });
+    }
+
+    @Test
+    public void testInsertAsSelectIntermediateBatchRefusedAfterDemote() throws Exception {
+        final AtomicBoolean readOnly = new AtomicBoolean();
+        assertMemoryLeak(() -> {
+            final CairoConfiguration cfg = new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath());
+            try (CairoEngine fencedEngine = new CairoEngine(cfg) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    return readOnly.get() || super.isReadOnlyMode();
+                }
+            }) {
+                final SqlExecutionContext ctx = new SqlExecutionContextImpl(fencedEngine, 1).with(AllowAllSecurityContext.INSTANCE);
+                try {
+                    fencedEngine.execute("CREATE TABLE src (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    fencedEngine.execute("INSERT INTO src SELECT x, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)", ctx);
+                    fencedEngine.execute("CREATE TABLE dst (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    drainWalQueue(fencedEngine);
+                    final TableToken dstToken = fencedEngine.verifyTableName("dst");
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(Record rec, int count) {
+                            if (!readOnly.get() && fencedEngine.getTableSequencerAPI().lastTxn(dstToken) == 1) {
+                                readOnly.set(true);
+                            }
+                            return true;
+                        }
+                    });
+                    final CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> fencedEngine.execute(
+                                    "INSERT BATCH 4 INTO dst SELECT CASE WHEN test_latched_counter() THEN x ELSE -1 END, ts FROM src",
+                                    ctx
+                            )
+                    );
+                    Assert.assertTrue(ex.isReadOnlyAccessRefusal());
+                    Assert.assertEquals(1L, fencedEngine.getTableSequencerAPI().lastTxn(dstToken));
+                    readOnly.set(false);
+                    drainWalQueue(fencedEngine);
+                    sink.clear();
+                    Assert.assertEquals(
+                            "count()\n4\n",
+                            TestUtils.printSqlToString(fencedEngine, ctx, "SELECT count() FROM dst", sink)
+                    );
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    readOnly.set(false);
+                }
             }
         });
     }
@@ -1087,6 +1143,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "commitWithRoleFence" -> InvocationHandler.invokeDefault(proxy, method, args);
                     case "commit" -> {
                         commitCalled.incrementAndGet();
                         yield null;
@@ -1137,6 +1194,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "close" -> null;
+                    case "awaitPublicationReady" -> InvocationHandler.invokeDefault(proxy, method, args);
                     default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
                 }
         );

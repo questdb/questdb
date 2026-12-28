@@ -405,6 +405,10 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         return waitCoordinator;
     }
 
+    public int getMaxLiveFiberCount() {
+        return pool.getRuntime().getMaxLiveFiberCount();
+    }
+
     @Override
     public void onWaitRegistrationAcquired() {
         pool.onWaitRegistrationAcquired();

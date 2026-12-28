@@ -24,8 +24,40 @@
 
 package io.questdb.cairo.wal;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 
 public interface WalTxnTypeHandler {
+    long DELTA_RECOVERY_SKIPPED = -1;
+    long DELTA_RECOVERY_WRITER_BUSY = -2;
+
+    default void applyDeltaTableSwitch(TableWriter writer, long seqTxn) {
+        throw CairoException.critical(0)
+                .put("unsupported sequencer transaction kind for WAL apply [walId=").put(WalUtils.DELTA_TABLE_SWITCH_WAL_ID)
+                .put(", table=").put(writer.getTableToken()).put(", seqTxn=").put(seqTxn).put(']');
+    }
+
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
+
+    /**
+     * Reclaims direct-write metadata through the same safe prefix used for WAL segments.
+     */
+    default void purgeDeltaEvents(CairoEngine engine, TableToken tableToken, long safeSeqTxn) {
+    }
+
+    /**
+     * Publishes accepted but unpublished Delta transactions. Returns the applied seqTxn ({@code >= 0}),
+     * {@link #DELTA_RECOVERY_WRITER_BUSY} when skipped because the exclusive {@code TableWriter} is held by
+     * a Delta publication or WAL-apply worker that will re-notify on release, or {@link #DELTA_RECOVERY_SKIPPED}
+     * when skipped for another reason (read-only mode, or paced retry already scheduled via
+     * {@code notifyWalTxnRepublisher()}).
+     * Implementations that return a non-negative seqTxn must advance the table's {@code SeqTxnTracker}
+     * (under the exclusive {@code TableWriter} lock) before returning so {@code ApplyWal2TableJob} does not
+     * re-notify the table in a loop.
+     */
+    default long recoverDeltaTable(CairoEngine engine, TableToken tableToken) {
+        throw CairoException.critical(0).put("Delta transaction recovery is unavailable [table=").put(tableToken).put(']');
+    }
 }

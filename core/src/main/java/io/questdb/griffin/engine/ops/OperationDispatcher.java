@@ -27,11 +27,16 @@ package io.questdb.griffin.engine.ops;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriteMode;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SCSequence;
+import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.std.Misc;
 import io.questdb.std.WeakSelfReturningObjectPool;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -101,6 +106,36 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         // writer thread will call `apply()` when thread is ready to do so
         // `apply()` will use context stored in the operation
         operation.withContext(sqlExecutionContext);
+        if (operation instanceof AlterOperation alter && alter.getCommand() == AlterOperation.SET_TABLE_TYPE_DELTA) {
+            try {
+                alter.authorize();
+                final TableToken tableToken = engine.verifyTableToken(alter.getTableToken());
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
+                }
+                if (engine.getDeltaTableCoordinator().isSwitchComplete(tableToken, -1)) {
+                    return doneFuture.of(0);
+                }
+                if (sqlExecutionContext.isValidationOnly()) {
+                    engine.getDeltaTableCoordinator().validateSwitchOnly(tableToken);
+                    return doneFuture.of(0);
+                }
+                final long switchTxn = engine.getDeltaTableCoordinator().beginSwitch(tableToken);
+                if (switchTxn == 0) {
+                    return doneFuture.of(0);
+                }
+                OperationFutureImpl future = futurePool.pop();
+                future.ofDeltaTableSwitch(tableToken, switchTxn, sqlExecutionContext, alter.getTableNamePosition());
+                return future;
+            } catch (CairoException e) {
+                e.position(alter.getTableNamePosition());
+                throw e;
+            } finally {
+                if (closeOnDone) {
+                    Misc.free(operation);
+                }
+            }
+        }
         // With closeOnDone the caller hands the operation over, so this method closes it on every
         // exit, a failed apply included, unless a future took it. A caller that sees an exception
         // compiles the statement again, and nothing else would close the plan the operation holds.
@@ -115,6 +150,13 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 && engine.isWalApplySuspended(tableToken));
         try {
             operation.validate();
+            if (forceWalBypass && tableToken.isWal()) {
+                TableModeGate.checkNotDeltaOrSwitchPending(
+                        engine,
+                        tableToken,
+                        "force WAL bypass is not supported for Delta tables"
+                );
+            }
             try (TableWriterAPI writer = !forceWalBypass ? engine.getTableWriterAPI(tableToken, lockReason) : engine.getWriter(tableToken, FORCE_OPERATION_APPLY_REASON)) {
                 // Both-trees pre-externalization fire-point: fire the role-switch mint observer here, before
                 // applyFenced acquires the role-switch read lock. The post-fence preApplyObserver below
@@ -193,8 +235,11 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 }
             }
         } finally {
-            if (closeOnDone && !isHandedToFuture) {
-                operation.close();
+            if (!isHandedToFuture) {
+                operation.clearSecurityContext();
+                if (closeOnDone) {
+                    operation.close();
+                }
             }
         }
     }
@@ -259,20 +304,33 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (isWriteRefused(forceWalBypass)) {
             throw CairoException.readOnlyAccess();
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-            // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
-            // interleave (its write acquire waits), while other commits share the read side.
-            if (isWriteRefused(forceWalBypass)) {
-                throw CairoException.readOnlyAccess();
-            }
-            firePreApplyObserver();
-            return apply(operation, writer);
-        } finally {
-            lock.unlock();
+        if (!SuspensionScope.hasAnyRoleSwitchLock()) {
+            writer.awaitPublicationReady();
         }
+        return engine.getDeltaTableCoordinator().runUnderRoleFence(
+                () -> {
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
+                    // interleave (its write acquire waits), while other commits share the read side.
+                    if (isWriteRefused(forceWalBypass)) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    firePreApplyObserver();
+                    if (forceWalBypass && writer instanceof TableWriter tableWriter
+                            && tableWriter.getTableToken().isWal()) {
+                        TableModeGate.checkNotDeltaOrSwitchPending(
+                                engine,
+                                tableWriter.getTableToken(),
+                                "force WAL bypass is not supported for Delta tables"
+                        );
+                        if (tableWriter.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                            throw CairoException.nonCritical().put("force WAL bypass is not supported for Delta tables");
+                        }
+                    }
+                    return apply(operation, writer);
+                },
+                writer::awaitPublicationReady
+        );
     }
 
     private boolean isWriteRefused(boolean forceWalBypass) {

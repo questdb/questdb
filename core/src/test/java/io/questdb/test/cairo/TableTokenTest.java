@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableToken;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -69,6 +70,33 @@ public class TableTokenTest {
 
         final String descr3 = t3.toString();
         Assert.assertEquals("TableToken{tableName=table3, dirName=dir3, tableId=3, isView=false, isMatView=false, isLiveView=false, isWal=false, isSystem=true, isProtected=true, isPublic=false}", descr3);
+    }
+
+    @Test
+    public void testTableModeState() {
+        TableModeState wal = TableModeState.WalSegments.INSTANCE;
+        Assert.assertFalse(wal.isDelta());
+        Assert.assertFalse(wal.isSwitchPending());
+        Assert.assertFalse(wal.isDeltaOrSwitchPending());
+        Assert.assertEquals(-1, wal.switchTxn());
+        Assert.assertEquals("WalSegments", wal.toString());
+
+        TableModeState.SwitchPending pending = new TableModeState.SwitchPending(42);
+        Assert.assertFalse(pending.isDelta());
+        Assert.assertTrue(pending.isSwitchPending());
+        Assert.assertTrue(pending.isDeltaOrSwitchPending());
+        Assert.assertEquals(42, pending.switchTxn());
+        Assert.assertEquals(new TableModeState.SwitchPending(42), pending);
+        Assert.assertNotEquals(new TableModeState.SwitchPending(43), pending);
+        Assert.assertThrows(IllegalArgumentException.class, () -> new TableModeState.SwitchPending(0));
+        Assert.assertThrows(IllegalArgumentException.class, () -> new TableModeState.SwitchPending(-5));
+
+        TableModeState delta = TableModeState.DeltaRuns.INSTANCE;
+        Assert.assertTrue(delta.isDelta());
+        Assert.assertFalse(delta.isSwitchPending());
+        Assert.assertTrue(delta.isDeltaOrSwitchPending());
+        Assert.assertEquals(-1, delta.switchTxn());
+        Assert.assertEquals("DeltaRuns", delta.toString());
     }
 
     @Test

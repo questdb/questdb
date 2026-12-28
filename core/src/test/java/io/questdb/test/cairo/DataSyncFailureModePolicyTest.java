@@ -235,22 +235,26 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
         // the engine, the exception itself and the code that carries a failure across a task boundary, including
         // Delta's JNI boundary, which records a failure native code raised, or decides a stop named above. The pool
         // preserves an already-decided CairoError; restore distinguishes flush failure from corruption for
-        // quarantine, not fatality. Every other site asks the engine for the mode decision.
+        // quarantine, not fatality. The event applier asks the engine first; a failure it keeps running after must not
+        // read as a dropped table or suspend the table. Every other site asks the engine for the mode decision.
         Assume.assumeTrue("one source scan is enough", "nosync".equals(commitMode));
         Assert.assertEquals(
                 "[AbstractMultiTenantPool.java, CairoEngine.java, CairoException.java, ConvertOperatorImpl.java, SeqTxnTracker.java, TableConverter.java, "
-                        + "TableWriter.java, WalGroupCommitFlushQueue.java]" + (hasEnterpriseSources() ? "+[BackupRestoreAgent.java, DeltaTableRegistry.java, EntCairoEngine.java]" : ""),
+                        + "TableWriter.java, WalGroupCommitFlushQueue.java]" + (hasEnterpriseSources() ? "+[BackupRestoreAgent.java, DeltaEventApplier.java, DeltaTableRegistry.java, EntCairoEngine.java]" : ""),
                 filesUsing(Pattern.compile("isDataSyncFailure\\("), null)
         );
         // Every Java flush failure is created by the recording factory (D61); only the code that carries one already
-        // recorded raises it again without telling the engines.
+        // recorded raises it again without telling the engines. The replication callback of EntServerMain stops its own
+        // engine only: the recording factory, called without a path, would stop every engine that shares the facade.
         Assert.assertEquals(
-                "[CairoException.java, ConvertOperatorImpl.java, SeqTxnTracker.java, TableWriter.java]",
+                "[CairoException.java, ConvertOperatorImpl.java, SeqTxnTracker.java, TableWriter.java]" + (hasEnterpriseSources() ? "+[EntServerMain.java]" : ""),
                 filesUsing(Pattern.compile("dataSyncFailureCarry\\("), "CairoException dataSyncFailureCarry(")
         );
         // Configured reads are classified exceptions, not new flush gates. K: boot (RecoveryCoordinator,
         // TableConverter), promotion (EntCairoEngine), local WAL/view/REBASE truth, lifecycle anchors
-        // (TableWriter, WalPurgeJob, WalEvents) and primary-only upload. U: configuration definitions,
+        // (TableWriter, WalPurgeJob, WalEvents), primary-only upload (PrimaryRoleState, WalUploader) and Delta's
+        // catalogs (ColdStorageCairoConfiguration, DeltaMaintenance), which a replica flushes too because it never
+        // downloads an accepted Delta transaction again. U: configuration definitions,
         // one-shot structural/checkpoint writers, lazy column/index seeds, cold storage's existing grade,
         // COPY (no replica ingress, including the import task), CREATE TABLE's file creation (TableUtils skips the
         // per-symbol msync in nosync). CairoEngine and V1/V2 own the live resolution; the WAL table scan
@@ -272,8 +276,9 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
                         + "TableTransactionLogV1.java, TableTransactionLogV2.java, TableUtils.java, TableWriter.java, TxWriter.java, ViewWalWriter.java, "
                         + "WalEventWriter.java, WalPurgeJob.java, WalUtils.java, WalWriter.java, WalWriterBase.java]"
                         + (hasEnterpriseSources() ?
-                        "+[ColdStorageTaskJob.java, EntCairoEngine.java, EntPropServerConfiguration.java, PrimaryRoleState.java, "
-                        + "StoragePolicyWriterCommand.java, StoragePolicyWriterImpl.java, WalEvents.java]"
+                        "+[ColdStorageCairoConfiguration.java, ColdStorageTaskJob.java, DeltaMaintenance.java, EntCairoEngine.java, "
+                        + "EntPropServerConfiguration.java, PrimaryRoleState.java, StoragePolicyWriterCommand.java, "
+                        + "StoragePolicyWriterImpl.java, WalEvents.java, WalUploader.java]"
                         : ""),
                 filesUsing(Pattern.compile("getCommitMode\\(\\)"), null)
         );

@@ -84,6 +84,14 @@ public class ColumnVersionWriter extends ColumnVersionReader {
         return columnTopSink;
     }
 
+    /**
+     * Publishes the next version, also when no column version changed.
+     */
+    public void bumpVersion() {
+        doCommit();
+        hasChanges = false;
+    }
+
     @Override
     public void clear() {
         throw new UnsupportedOperationException();
@@ -96,11 +104,9 @@ public class ColumnVersionWriter extends ColumnVersionReader {
     }
 
     public void commit() {
-        if (!hasChanges) {
-            return;
+        if (hasChanges) {
+            bumpVersion();
         }
-        doCommit();
-        hasChanges = false;
     }
 
     /**

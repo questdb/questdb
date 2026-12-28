@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -810,14 +811,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         reject(Status.INTERNAL_ERROR, rejectMsg, fd);
                         return leaveCommitBatch(seq);
                     }
+                    // A Delta table's writer (or a table switching to Delta) keeps no savepoints: its frames take the normal path.
+                    if (!(tud.getWriter() instanceof WalWriter walWriter)
+                            || engine.getTableModeState(tud.getTableToken()).isDeltaOrSwitchPending()) {
+                        return leaveCommitBatch(seq);
+                    }
                     if (blockRows > 0) {
                         // The cap check keeps the appender from committing this block on its own.
                         if (blockRows >= tud.getMetaMaxUncommittedRows()) {
                             return leaveCommitBatch(seq);
                         }
-                        // The lookup refuses non-WAL tables, and every uncommitted row of the
-                        // connection belongs to the batch, so a table outside it holds none.
-                        final WalWriter walWriter = (WalWriter) tud.getWriter();
                         // A refusal that lands while the table waits in the batch fails its
                         // commit instead, see commitBatch().
                         try {
@@ -829,6 +832,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                             rejectCommitError(th);
                             return leaveCommitBatch(seq);
                         }
+                        // Every uncommitted row of the connection belongs to the batch, so a
+                        // table outside it holds none.
                         assert walWriter.getUncommittedRowCount() == 0 : "a table outside the commit batch holds uncommitted rows";
                         walWriter.markSavepoint();
                         newTableWriter = walWriter;
@@ -1968,11 +1973,27 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     return;
                 }
 
+                // Only the replicated tier acknowledges Delta commits; the local tier is not supported for them yet.
+                if (durableAckEnabled && DurabilityTier.hasLocal(durableAckTiers)) {
+                    final TableToken current = engine.getUpdatedTableToken(tud.getTableToken());
+                    if (current != null && engine.getTableModeState(current).isDeltaOrSwitchPending()) {
+                        throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
+                                .put(current).put(']');
+                    }
+                }
+
                 // Read BEFORE the append: the cursor is consumed by it, and a
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
+                final boolean hasNextTable = preparedMessageCursor.hasNextTable();
                 try {
-                    walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
+                    walAppender.appendToWalStreaming(
+                            securityContext,
+                            tableBlock,
+                            tud,
+                            true,
+                            !isDeferCommit() && !hasNextTable
+                    );
                 } catch (Throwable th) {
                     captureErrorSchemaFeedback(tud);
                     throw th;
@@ -1981,7 +2002,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 if (blockHasRows) {
                     messageAppendedRows = true;
                 }
-                tableBlock = preparedMessageCursor.hasNextTable() ? preparedMessageCursor.nextTable() : null;
+                tableBlock = hasNextTable ? preparedMessageCursor.nextTable() : null;
             }
         } catch (Throwable e) {
             rejectMessageError(e);
@@ -2443,11 +2464,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return isCommitted;
     }
 
-    // The part of commitBatchEntries() under the role-switch read lock: the role check, then each table's
+    // The part of commitBatchEntries() under the role-switch read lock: the role and mode checks, then each table's
     // sequencing, in the order the tables joined.
     private boolean commitBatchEntriesUnderFence(int n) {
         try {
             throwIfReadOnlyUnderFence();
+            // Refuse the whole batch before the first commit if one of its tables is switching to Delta.
+            for (int i = 0; i < n; i++) {
+                TableModeGate.checkWalWriterMode(engine, commitBatchEntries.getQuick(i).writer);
+            }
         } catch (Throwable th) {
             LOG.error().$('[').$(fd).$("] commit batch refused [firstSeq=").$(firstCommitBatchSequence)
                     .$(", lastSeq=").$(lastCommitBatchSequence)
@@ -2837,7 +2862,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     // rejectCairoError(CairoException) with errorText for the exception's own message.
     private void rejectCairoError(CairoException e, CharSequence errorText) {
-        if (e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) {
+        if ((e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance())
+                || (e.isTableModeTransition() && !e.isTableSuspended())) {
             roleChangeClosePending = true;
             reject(Status.NOT_ACCEPTING_WRITES, errorText, fd);
             return;

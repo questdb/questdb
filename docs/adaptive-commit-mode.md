@@ -144,6 +144,9 @@ acknowledgements that never come. It never grants a weaker tier than the one ask
   fatal flush failure. An Enterprise replica resolves configured `adaptive` to `nosync` and cannot grant it.
   The tier reports the local durable frontier (`STATUS_LOCAL_DURABLE_ACK`, 0x0E). It survives a power loss,
   not loss of the disk.
+- The `local` tier covers only tables that commit through WAL segments. A connection that was granted it and
+  then writes to a table without them gets a schema mismatch error and stops sending, for its other tables too.
+  Remove `local` from the request of such a client before its table changes type.
 - The `replicated` tier reports the upload frontier (`STATUS_DURABLE_ACK`). OSS cannot grant it. Enterprise's
   upload-backed registry composes both tiers on an eligible primary; this is implemented, not deferred.
 - With both tiers requested, the client trims its store-and-forward copy only on the replicated acknowledgement;
@@ -729,11 +732,13 @@ cause and construct a new one; nothing past the failure was acknowledged, and th
 does.
 
 A flush that the Rust code runs does not stop the server yet: the Parquet metadata (`_pm`) barriers of an
-out-of-order merge into a Parquet partition or of an ATTACH, and Enterprise cold storage. Its failure fails the
-statement or suspends the table (section 11.3) instead; no acknowledged data is lost, because the `_pm` footer is
-written past the committed size and the retry rewrites it. Also, the final `sync()` of `CHECKPOINT CREATE`
-checks its return code outside the Java failure factory and fails the statement rather than poisoning the engine.
-Neither exception is a claim that all Rust or checkpoint failures are harmless.
+out-of-order merge into a Parquet partition or of an ATTACH, and most Enterprise cold storage flushes. The
+exceptions are Enterprise Delta flushes and the metadata file that a cold switch or re-identify patches: when
+either flush fails in `sync` or `adaptive`, the server stops. Other Rust flush failures fail the statement or
+suspend the table (section 11.3) instead; no acknowledged data is lost, because the `_pm` footer is written
+past the committed size and the retry rewrites it. Also, the final `sync()` of `CHECKPOINT CREATE` checks
+its return code outside the Java failure factory and fails the statement rather than poisoning the engine.
+Neither gap is a claim that all Rust or checkpoint failures are harmless.
 
 ### 11.3 A table is suspended or its save point is late
 

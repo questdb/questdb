@@ -42,11 +42,13 @@ import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
@@ -62,6 +64,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.TableDescriptor;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -1813,7 +1816,10 @@ public final class TestUtils {
             engine.getTableSequencerAPI().registerTable(tableId, structure, token);
         }
         // Last, as in CairoEngine: once the name resolves, the WAL apply job can open the table and its sequencer.
-        engine.registerTableToken(token);
+        engine.registerTableToken(
+                token,
+                structure.getWriteMode() == TableWriteMode.DELTA_RUNS ? TableModeState.DeltaRuns.INSTANCE : TableModeState.WalSegments.INSTANCE
+        );
         return token;
     }
 
@@ -2109,6 +2115,12 @@ public final class TestUtils {
             return Paths.get(resource.toURI()).toFile().getAbsolutePath();
         } catch (URISyntaxException e) {
             throw new RuntimeException("Could not determine resource path", e);
+        }
+    }
+
+    public static long getSequencerMetadataVersion(CairoEngine engine, TableToken tableToken) {
+        try (TableRecordMetadata metadata = engine.getSequencerMetadata(tableToken)) {
+            return metadata.getMetadataVersion();
         }
     }
 

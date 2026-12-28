@@ -113,7 +113,13 @@ public class RecoveryCoordinator {
                 // durable epoch, and its ViewState is not yet hydrated at this point in completeInit()
                 // (views compile lazily, after recover()). Mat-views (isView()==false) keep their on-disk
                 // _meta and are still recovered.
-                if (!token.isWal() || token.isView() || !hasAnchor(token, dir)) {
+                if (!token.isWal() || token.isView()) {
+                    continue;
+                }
+                if (engine.getTableModeState(token).isDelta()) {
+                    repairDeltaMetadata(token, src, dst);
+                }
+                if (!hasAnchor(token, dir)) {
                     continue;
                 }
                 try {
@@ -121,6 +127,21 @@ public class RecoveryCoordinator {
                     // Before anything below reads _meta, finish the _todo_ repair of a metadata swap that a
                     // crash interrupted. TableWriter performs it on open, which comes after this pass.
                     repairInterruptedMetaSwap(token, src, dst);
+                    // If a crash landed after _meta swapped to DELTA_RUNS while a pre-switch WAL save
+                    // point was still on disk, strip ONLY the pre-switch WAL manifests so recovery never
+                    // rewinds _meta/_txn back to WAL mode. Valid post-switch DELTA_RUNS save points remain
+                    // intact so adaptive recovery replays Delta operations cleanly.
+                    if (engine.getTableModeState(token).isDelta() || isDeltaTableMeta(token, src)) {
+                        tablePath(dir, token);
+                        final int rootLen = dir.size();
+                        if (DurableEpochManifest.removePreSwitchWalManifests(configuration, dir, rootLen, token.getTableId())) {
+                            LOG.info().$("table is in Delta mode, removed leftover pre-switch WAL adaptive save point [table=").$(token).I$();
+                        }
+                        if (!DurableEpochManifest.exists(ff, dir, rootLen)) {
+                            unpinEpoch(engine, token);
+                            continue;
+                        }
+                    }
                     // A table converting to non-WAL keeps its save point: the conversion replays its WAL
                     // from it first.
                     if (recoverTable(token, src, dir) && !adaptiveInstance && !isConversionToNonWalPending(token, dir)) {
@@ -243,6 +264,24 @@ public class RecoveryCoordinator {
         }
     }
 
+    private boolean isDeltaMetaFile(Path metaPath) {
+        final long fd = ff.openRO(metaPath.$());
+        if (fd < 0) {
+            return false;
+        }
+        try {
+            return ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_VERSION) == TableUtils.META_FORMAT_VERSION_DELTA
+                    && ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_WRITE_MODE) == TableWriteMode.DELTA_RUNS;
+        } finally {
+            ff.close(fd);
+        }
+    }
+
+    private boolean isDeltaTableMeta(TableToken token, Path scratch) {
+        tablePath(scratch, token).concat(TableUtils.META_FILE_NAME);
+        return isDeltaMetaFile(scratch);
+    }
+
     private boolean isLiveTxnSavedByOtherGeneration(
             TableToken token,
             Path src,
@@ -272,6 +311,21 @@ public class RecoveryCoordinator {
             return txReader.unsafeLoadAll() ? txReader.getTxn() : -1;
         } catch (CairoException | CairoError e) {
             return -1;
+        }
+    }
+
+    /**
+     * The metadata version in a {@code _meta} file, or {@code -1} when the file is missing or too short to hold one.
+     */
+    private long readMetadataVersion(Path path) {
+        final long fd = ff.openRO(path.$());
+        if (fd == -1) {
+            return -1;
+        }
+        try {
+            return ff.readNonNegativeLong(fd, TableUtils.META_OFFSET_METADATA_VERSION);
+        } finally {
+            ff.close(fd);
         }
     }
 
@@ -477,6 +531,49 @@ public class RecoveryCoordinator {
     }
 
     /**
+     * Gives a Delta table the {@code _meta} and the {@code _cv} back that its live {@code _txn} names, after a stop
+     * inside a metadata change. A table writer does so when it opens, but nothing may open one: a Delta commit reads
+     * the metadata first, and a change of the symbol capacity follows its commit, so no transaction is left to apply.
+     * A table that cannot be repaired stays as it is, and the instance starts.
+     */
+    private void repairDeltaMetadata(TableToken token, Path src, Path dst) {
+        try (TxReader txReader = new TxReader(ff)) {
+            txReader.ofRO(tablePath(src, token).concat(TableUtils.TXN_FILE_NAME).$(), ColumnType.TIMESTAMP, PartitionBy.NONE);
+            if (!txReader.unsafeLoadAll()) {
+                return;
+            }
+            final int metadataVersion = txReader.getMetadataVersion();
+            if (readMetadataVersion(tablePath(dst, token).concat(TableUtils.META_FILE_NAME)) != metadataVersion) {
+                // Every change takes a new version, so a file that an earlier swap left never matches. This needs no
+                // _todo_, which is not armed yet right after the first rename.
+                tablePath(src, token).concat(TableUtils.META_PREV_FILE_NAME);
+                final int prevLen = src.size();
+                for (int i = 0, n = configuration.getFileOperationRetryCount(); i < n; i++) {
+                    if (i > 0) {
+                        src.trimTo(prevLen).put('.').put(i);
+                    }
+                    if (readMetadataVersion(src) == metadataVersion && isDeltaMetaFile(src)) {
+                        restorePreviousMeta(token, src, dst);
+                        break;
+                    }
+                }
+            }
+            tablePath(src, token).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
+            if (ff.exists(src.$())) {
+                try (ColumnVersionWriter columnVersionWriter = new ColumnVersionWriter(configuration, src.$(), true)) {
+                    if (columnVersionWriter.getVersion() - 1 == txReader.getColumnVersion()
+                            && columnVersionWriter.isAreaIntact(txReader.getColumnVersion())) {
+                        columnVersionWriter.rollback();
+                    }
+                }
+            }
+        } catch (CairoException | CairoError e) {
+            engine.handleDataSyncFailure(e);
+            LOG.critical().$("could not repair metadata of Delta table [table=").$(token).$(", error=").$((Throwable) e).I$();
+        }
+    }
+
+    /**
      * Finishes the {@code _todo_} repair of a {@code _meta} swap that a crash interrupted, so that this pass reads
      * the metadata the table opens with. {@link TableWriter} renames {@code _meta} to {@code _meta.prev}, arms
      * {@code _todo_} with {@link TableUtils#TODO_RESTORE_META}, then renames {@code _meta.swp} to {@code _meta}.
@@ -523,7 +620,10 @@ public class RecoveryCoordinator {
         if (!ff.exists(prevPath.$())) {
             return;
         }
-        tablePath(metaPath, token).concat(TableUtils.META_FILE_NAME);
+        restorePreviousMeta(token, prevPath, tablePath(metaPath, token).concat(TableUtils.META_FILE_NAME));
+    }
+
+    private void restorePreviousMeta(TableToken token, Path prevPath, Path metaPath) {
         LOG.info().$("repairing interrupted metadata swap [table=").$(token).$(", from=").$(prevPath).I$();
         ff.removeQuiet(metaPath.$());
         // Boot runs before a role is installed; recovery needs the configured grade.
@@ -1088,9 +1188,9 @@ public class RecoveryCoordinator {
         path.trimTo(tableRootLen);
     }
 
-    // Pins the generation-zero save point a conversion to WAL or a REBASE WAL clone publishes outside a writer: it
-    // names the table's partitions, and a writer pins only the save points it publishes itself.
-    static void pinPublishedBaseline(CairoEngine engine, TableToken token, long baselineTxn) {
+    // Pins the generation-zero save point published outside a writer (conversion to WAL, REBASE WAL clone,
+    // or Delta table creation/materialisation): a writer pins only the save points it publishes itself.
+    public static void pinPublishedBaseline(CairoEngine engine, TableToken token, long baselineTxn) {
         new RecoveryCoordinator(engine).pinRecoveredEpoch(token, baselineTxn, 0, -1, 0);
     }
 

@@ -63,6 +63,13 @@ public interface TransactionLogCursor extends Closeable {
 
     boolean hasNext();
 
+    /**
+     * Whether the record positioned by hasNext() addresses a pack frame; DROP remains a control.
+     */
+    default boolean isPacked() {
+        return false;
+    }
+
     void setPosition(long txn);
 
     // Sets cursor to minimum available position.
