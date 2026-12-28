@@ -106,6 +106,13 @@ enum Right {
 }
 
 impl Right {
+    fn left_keys(&self) -> Option<(&[u32], usize)> {
+        match self {
+            Self::Collected(_) => None,
+            Self::Table(table) => Some(table.1.left_keys()),
+        }
+    }
+
     /// The right rows, and the aggregates of blocks of them. `side` is there for a collected
     /// right side.
     fn rows<'a>(
@@ -558,6 +565,7 @@ impl WindowDriver {
             batch,
             ..
         } = self;
+        let key_ids = spec.source.is_keyed().then(|| right.left_keys()).flatten();
         let (right, blocks) = right.rows(side)?;
         let rest = if self.is_all_empty {
             if !self.has_empty_prevailing_added {
@@ -578,7 +586,7 @@ impl WindowDriver {
                 Adder::Ranges(ranges) => {
                     let windows = frames.windows().get(..batch.rows).unwrap_or_default();
                     let prevailing = prevailing.as_deref();
-                    ranges.advance(spec, &right, blocks, prevailing, windows, totals)
+                    ranges.advance(spec, &right, blocks, prevailing, windows, key_ids, totals)
                 }
                 // SAFETY: forwarded to the caller.
                 Adder::Pairs(pairs) => unsafe {

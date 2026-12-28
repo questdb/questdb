@@ -46,6 +46,9 @@ use crate::kernel::row_store::{
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::BATCH_ROWS;
 use std::hint::select_unpredictable;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::num::SimdUint;
+use std::simd::{u32x8, u64x8, Select};
 use std::slice;
 
 /// The rows that go at least when some do, unless the texts of all rows take
@@ -82,8 +85,9 @@ pub struct KeptRows {
     errors: CellErrors,
     /// The addresses of the rows of the last batch.
     addresses: AcVec<u64>,
-    /// Which rows stay when some go, and the new number of each.
-    is_kept: AcVec<bool>,
+    /// Distinct rows before `from` that stay when [`KeptRows::forget`] compacts, and their
+    /// lookup map when many rows stay.
+    kept_rows: AcVec<u32>,
     places: AcVec<u32>,
     tier: Tier,
 }
@@ -106,7 +110,7 @@ impl Renew for KeptRows {
             failed,
             errors,
             addresses,
-            is_kept,
+            kept_rows,
             places,
             tier: _,
         } = self;
@@ -114,7 +118,7 @@ impl Renew for KeptRows {
         symbols.fill(0);
         writer.renew(excess);
         renew_all(&mut [texts, new_texts, left_texts, failed, errors], excess);
-        renew_all(&mut [rows, times, addresses, is_kept, places], excess);
+        renew_all(&mut [rows, times, addresses, kept_rows, places], excess);
     }
 }
 
@@ -176,7 +180,7 @@ impl KeptRows {
             failed: FailedCells::new(allocator),
             errors: CellErrors::new(allocator.clone()),
             addresses: AcVec::new_in(allocator.clone()),
-            is_kept: AcVec::new_in(allocator.clone()),
+            kept_rows: AcVec::new_in(allocator.clone()),
             places: AcVec::new_in(allocator.clone()),
             tier: Tier::detect(),
         })
@@ -437,29 +441,94 @@ impl KeptRows {
             return Ok(0);
         }
         let rows = self.rows.len();
-        self.is_kept.clear();
-        self.is_kept.reserve(rows)?;
-        self.is_kept.resize(from, false)?;
-        self.is_kept.resize(rows, true)?;
+        let from = from.min(rows);
+        let from_u32 = from as u32;
+        self.kept_rows.clear();
+        let mut collect_err: Option<KernelError> = None;
         visit(&mut |row| {
-            if let Some(is_kept) = self.is_kept.get_mut(*row as usize) {
-                *is_kept = true;
+            let r = *row;
+            if r < from_u32 && collect_err.is_none() {
+                if let Err(err) = self.kept_rows.push(r) {
+                    collect_err = Some(err.into());
+                }
             }
         });
-        self.places.clear();
-        self.places.reserve(rows)?;
-        let mut kept = 0;
-        for (row, &is_kept) in self.is_kept.iter().enumerate() {
-            self.places.push(kept as u32)?;
-            self.times[kept] = self.times[row];
-            kept += is_kept as usize;
+        if let Some(err) = collect_err {
+            return Err(err);
+        }
+        self.kept_rows.sort_unstable();
+        let mut unique = 0usize;
+        for i in 0..self.kept_rows.len() {
+            let r = self.kept_rows[i];
+            if unique == 0 || self.kept_rows[unique - 1] != r {
+                self.kept_rows[unique] = r;
+                unique += 1;
+            }
+        }
+        self.kept_rows.truncate(unique);
+        let kept_before = unique;
+        let gone = from - kept_before;
+        if gone == 0 {
+            return Ok(0);
+        }
+        let tail = rows - from;
+        let kept = kept_before + tail;
+        // Update failed cells before mutating `times`/`rows` so OOM leaves no torn state.
+        self.move_failed(from, kept_before)?;
+        for (new_idx, &old_row) in self.kept_rows.iter().enumerate() {
+            let old = old_row as usize;
+            if new_idx < old {
+                self.times[new_idx] = self.times[old];
+                self.rows.copy_row(old, new_idx);
+            }
+        }
+        if tail > 0 {
+            self.times.copy_within(from..rows, kept_before);
+            self.rows.copy_range(from..rows, kept_before);
         }
         self.times.truncate(kept);
-        visit(&mut |row| *row = self.places.get(*row as usize).copied().unwrap_or(*row));
-        self.move_failed()?;
-        self.rows.retain(&self.is_kept);
+        self.rows.truncate(kept);
+        let gone_u32 = gone as u32;
+        let rows_u32 = rows as u32;
+        if kept_before == 0 {
+            visit(&mut |row| {
+                let r = *row;
+                if r >= from_u32 && r < rows_u32 {
+                    *row = r - gone_u32;
+                }
+            });
+        } else {
+            let has_direct_map = kept_before > 64
+                && (self.places.len() >= from || self.places.resize(from, 0).is_ok());
+            if has_direct_map {
+                for (new_idx, &old_row) in self.kept_rows.iter().enumerate() {
+                    self.places[old_row as usize] = new_idx as u32;
+                }
+                let places = &self.places[..from];
+                visit(&mut |row| {
+                    let r = *row;
+                    if r < from_u32 {
+                        *row = places[r as usize];
+                    } else if r < rows_u32 {
+                        *row = r - gone_u32;
+                    }
+                });
+            } else {
+                let kept_list = &self.kept_rows[..kept_before];
+                visit(&mut |row| {
+                    let r = *row;
+                    if r < from_u32 {
+                        if let Ok(new_idx) = kept_list.binary_search(&r) {
+                            *row = new_idx as u32;
+                        }
+                    } else if r < rows_u32 {
+                        *row = r - gone_u32;
+                    }
+                });
+            }
+        }
         self.move_texts(|_| true)?;
-        Ok(rows - kept)
+        Ok(gone)
     }
 
     /// Drops all rows, and keeps the memory.
@@ -572,19 +641,26 @@ impl KeptRows {
     }
 
     /// Gives the failed cells of the rows that stay their new places, before the rows move.
-    fn move_failed(&mut self) -> KernelResult<()> {
+    fn move_failed(&mut self, from: usize, kept_before: usize) -> KernelResult<()> {
         if self.failed.is_empty() {
             return Ok(());
         }
+        let stride = self.layout.stride() as u64;
+        if stride == 0 {
+            return Ok(());
+        }
+        let base = self.rows.row(0);
+        let kept_list = &self.kept_rows[..kept_before];
         let mut failed = FailedCells::new(self.failed.allocator());
-        for (row, _) in self
-            .is_kept
-            .iter()
-            .enumerate()
-            .filter(|(_, &is_kept)| is_kept)
-        {
-            let place = self.rows.row(self.places[row] as usize);
-            for cell in self.failed.of_row(self.rows.row(row)) {
+        for cell in self.failed.iter() {
+            let old = ((cell.row - base) / stride) as usize;
+            let new_idx = if old < from {
+                kept_list.binary_search(&(old as u32)).ok()
+            } else {
+                Some(kept_before + (old - from))
+            };
+            if let Some(new_idx) = new_idx {
+                let place = self.rows.row(new_idx);
                 failed.push(Failed { row: place, ..cell })?;
             }
         }
@@ -679,9 +755,17 @@ impl KeptRows {
         addresses: &mut AcVec<u64>,
         batch: &mut RowBatch,
     ) -> KernelResult<()> {
-        addresses.clear();
         addresses.resize(numbers.len(), 0)?;
-        dispatch(self.tier, GatherFields { kept: self, numbers, addresses });
+        dispatch(
+            self.tier,
+            FillRowAddresses {
+                base: self.rows.row(0),
+                stride: self.layout.stride() as u64,
+                null_row: self.null_row.ptr() as u64,
+                numbers,
+                dst: addresses,
+            },
+        );
         let Self { layout, symbols, failed, .. } = self;
         // SAFETY: forwarded to the caller.
         unsafe { batch.gather(layout, fields, addresses, symbols, failed, false) }
@@ -708,23 +792,6 @@ impl KeptRows {
             unsafe { batch.keep_texts() }?;
         }
         Ok(())
-    }
-}
-
-struct GatherFields<'a, I> {
-    kept: &'a KeptRows,
-    numbers: I,
-    addresses: &'a mut [u64],
-}
-
-impl<I: Iterator<Item = u32>> SimdTask for GatherFields<'_, I> {
-    type Output = ();
-
-    #[inline(always)]
-    fn run<S: Simd>(self, _simd: S) {
-        for (dst, number) in self.addresses.iter_mut().zip(self.numbers) {
-            *dst = self.kept.row(number);
-        }
     }
 }
 
@@ -800,6 +867,44 @@ pub fn copy_texts(
 fn column_of(columns: &[ColumnDesc], column: u32) -> KernelResult<ColumnDesc> {
     let desc = columns.get(column as usize).copied();
     desc.ok_or_else(|| KernelError::invalid("a batch without a column that a join keeps"))
+}
+
+struct FillRowAddresses<'a, I> {
+    base: u64,
+    stride: u64,
+    null_row: u64,
+    numbers: I,
+    dst: &'a mut [u64],
+}
+
+impl<I: ExactSizeIterator<Item = u32>> SimdTask for FillRowAddresses<'_, I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { base, stride, null_row, numbers, dst } = self;
+        let base_v = u64x8::splat(base);
+        let stride_v = u64x8::splat(stride);
+        let null_v = u64x8::splat(null_row);
+        let no_row_v = u64x8::splat(NO_ROW as u64);
+        let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+        let mut iter = numbers;
+        for out in dst_chunks {
+            let mut raw = [NO_ROW; 8];
+            for slot in &mut raw {
+                if let Some(n) = iter.next() {
+                    *slot = n;
+                }
+            }
+            let nums = u32x8::from_array(raw).cast::<u64>();
+            let addrs = base_v + nums * stride_v;
+            *out = nums.simd_eq(no_row_v).select(null_v, addrs).to_array();
+        }
+        for (out, number) in dst_tail.iter_mut().zip(iter) {
+            let addr = base.wrapping_add((number as u64).wrapping_mul(stride));
+            *out = select_unpredictable(number == NO_ROW, null_row, addr);
+        }
+    }
 }
 
 /// Returns `(base_ptr, row_step_bytes)` when `desc` is a dense fixed-width column matching `ty`
@@ -904,6 +1009,155 @@ unsafe fn scatter_indexed(
                         width,
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::time::dense;
+
+    #[test]
+    fn kept_rows_forget_handles_zero_small_large_duplicates_tail_and_failed_cells() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Exercise all three `forget` paths:
+        // - 0 kept rows before `from` (tail shift only)
+        // - <= 64 kept rows before `from` (binary-search renumber + duplicates + NO_ROW)
+        // - > 64 kept rows before `from` (direct-map `places` path + tail + failed cells)
+        for (total, from, kept_before_indices) in [
+            (30usize, 20usize, vec![]),
+            (40, 24, vec![2usize, 2, 7, 15, 23, 7]),
+            (
+                300,
+                220,
+                (0..80usize)
+                    .map(|i| i * 2 + 1)
+                    .chain([1usize, 3, 159])
+                    .collect(),
+            ),
+        ] {
+            let mut kept = KeptRows::new(&[(0, SqlType::LONG)], &[], &alloc).unwrap();
+            let vals: Vec<i64> = (0..total as i64).map(|i| 10_000 + i).collect();
+            let times: Vec<i64> = (0..total as i64).map(|i| 1_000 + i * 10).collect();
+            let cols = [dense(SqlType::LONG, &vals)];
+            unsafe {
+                kept.push(&cols, times.iter().copied(), &[1]).unwrap();
+            }
+            // Mark a few rows as failed (one dropped before `from`, one kept before `from`, one in tail).
+            let fail_rows: Vec<CellError> = [0usize, 1, from + 2]
+                .into_iter()
+                .filter(|&r| r < total)
+                .map(|r| CellError { row: r as u32, ..CellError::default() })
+                .collect();
+            unsafe { kept.fail(&fail_rows) }.unwrap();
+
+            let mut refs: Vec<u32> = kept_before_indices.iter().map(|&i| i as u32).collect();
+            refs.push(NO_ROW);
+            refs.push((from + 1) as u32);
+            refs.push((from + 2) as u32);
+            refs.push((total - 1) as u32);
+
+            let orig_vals: Vec<Option<i64>> = refs
+                .iter()
+                .map(|&r| (r != NO_ROW).then(|| vals[r as usize]))
+                .collect();
+            let orig_times: Vec<Option<i64>> = refs
+                .iter()
+                .map(|&r| (r != NO_ROW).then(|| times[r as usize]))
+                .collect();
+
+            let mut unique_kept = kept_before_indices.clone();
+            unique_kept.sort_unstable();
+            unique_kept.dedup();
+            let expected_gone = from - unique_kept.len();
+
+            let gone = kept
+                .forget(from, unique_kept.len(), |f| {
+                    for r in &mut refs {
+                        f(r);
+                    }
+                })
+                .unwrap();
+            assert_eq!(gone, expected_gone);
+            assert_eq!(kept.len(), total - expected_gone);
+
+            // Verify every surviving reference points to the exact original value and time.
+            let mut addresses = AcVec::new_in(alloc.clone());
+            let mut batch = RowBatch::new(&alloc);
+            unsafe { kept.gather(refs.iter().copied(), &mut addresses, &mut batch) }.unwrap();
+            batch.end(refs.len(), None).unwrap();
+            let mut reader =
+                crate::kernel::row_store::ColumnReader::new(SqlType::LONG, &alloc).unwrap();
+            unsafe { reader.read(&batch.columns()[0], 0, refs.len(), Tier::detect()) }.unwrap();
+            let out_slice: &[i64] = reader.vector().values().unwrap();
+            for (idx, ((&r, &exp_val), &exp_time)) in
+                refs.iter().zip(&orig_vals).zip(&orig_times).enumerate()
+            {
+                if let Some(v) = exp_val {
+                    assert_eq!(out_slice[idx], v, "row value mismatch at ref {idx}");
+                    assert_eq!(kept.times()[r as usize], exp_time.unwrap());
+                } else {
+                    assert_eq!(r, NO_ROW);
+                    assert_eq!(out_slice[idx], i64::MIN);
+                }
+            }
+            // Failed tail row (`from + 2` -> `unique_kept.len() + 2`) must still be recorded as failed.
+            let failed_tail_addr = kept.row((unique_kept.len() + 2) as u32);
+            assert!(
+                kept.failed().iter().any(|c| c.row == failed_tail_addr),
+                "tail failed cell lost after forget"
+            );
+            drop((reader, batch, addresses, kept));
+        }
+
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn fill_row_addresses_matches_oracle_across_all_tiers() {
+        use crate::kernel::simd::Isa;
+
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+        assert!(!tiers.is_empty());
+
+        let base = 0x1000_0000u64;
+        let stride = 24u64;
+        let null_row = 0xDEAD_0000u64;
+        for &tier in &tiers {
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 65] {
+                let nums: Vec<u32> = (0..len)
+                    .map(|i| if i % 5 == 0 { NO_ROW } else { (i * 7) as u32 })
+                    .collect();
+                let mut dst = vec![0u64; len];
+                dispatch(
+                    tier,
+                    FillRowAddresses {
+                        base,
+                        stride,
+                        null_row,
+                        numbers: nums.iter().copied(),
+                        dst: &mut dst,
+                    },
+                );
+                let expected: Vec<u64> = nums
+                    .iter()
+                    .map(|&n| {
+                        if n == NO_ROW {
+                            null_row
+                        } else {
+                            base.wrapping_add((n as u64).wrapping_mul(stride))
+                        }
+                    })
+                    .collect();
+                assert_eq!(dst, expected, "tier={} len={len}", tier.isa().name());
             }
         }
     }

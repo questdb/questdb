@@ -113,14 +113,12 @@ impl SimdTask for CountThrough<'_> {
 #[inline(always)]
 pub fn count_through(times: &[i64], target: i64, near: usize) -> usize {
     let near = near.min(times.len());
-    let count = block_count(times, target, near);
-    if count == 0 {
-        // the end is at `near`, or before it
-        return match near.checked_sub(1).and_then(|last| times.get(last)) {
-            Some(&last) if last > target => gallop_back(times, target, near - 1),
-            _ => near,
-        };
+    if let Some(&last) = near.checked_sub(1).and_then(|last| times.get(last)) {
+        if last > target {
+            return gallop_back(times, target, near - 1);
+        }
     }
+    let count = block_count(times, target, near);
     if count < LANES {
         return near + count;
     }
@@ -207,6 +205,18 @@ pub fn count_all(
     dispatch(tier, CountAll { times, targets, near, counts })
 }
 
+/// Replaces each ascending target in `through` with `(start + count_through(times, target)) as i64`
+/// inside a single [`SimdTask`] dispatch, using `i64x8` vector addition for the frame offset.
+pub fn count_all_in_place(
+    tier: Tier,
+    times: &[i64],
+    start: u64,
+    near: usize,
+    through: &mut [i64],
+) -> usize {
+    dispatch(tier, CountAllInPlace { times, start, near, through })
+}
+
 struct CountAll<'a> {
     times: &'a [i64],
     targets: &'a [i64],
@@ -219,31 +229,73 @@ impl SimdTask for CountAll<'_> {
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> usize {
-        let Self { times, targets, near, counts } = self;
-        let Some(&first) = targets.first() else {
-            return near;
-        };
-        // from here on it is the count of a target at or before the next one
-        let mut count = count_through(times, first, near);
-        let mut done = 0;
-        while let Some(&target) = targets.get(done) {
-            if let Some(close) = count_close(simd, times, targets, count, done, counts) {
-                count = close;
-                done += LANES;
-                continue;
-            }
-            count = count_through(times, target, count);
-            // the targets before the next time have the same count
-            let through = match times.get(count) {
-                None => targets.len(),
-                Some(&next) => count_through(targets, next.wrapping_sub(1), done + 1),
-            };
-            let same = counts.get_mut(done..through).unwrap_or_default();
-            same.fill(count as u64);
-            done = through.max(done + 1);
-        }
-        count
+        count_all_inner(simd, self.times, self.targets, self.near, self.counts)
     }
+}
+
+struct CountAllInPlace<'a> {
+    times: &'a [i64],
+    start: u64,
+    near: usize,
+    through: &'a mut [i64],
+}
+
+impl SimdTask for CountAllInPlace<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> usize {
+        const PART: usize = 64;
+        let mut near = self.near.min(self.times.len());
+        let start_v = i64x8::splat(self.start as i64);
+        let mut places = [0u64; PART];
+        for own in self.through.chunks_mut(PART) {
+            let places = &mut places[..own.len()];
+            near = count_all_inner(simd, self.times, own, near, places);
+            let (own_chunks, own_tail) = own.as_chunks_mut::<8>();
+            let (pl_chunks, pl_tail) = places.as_chunks::<8>();
+            for (o, p) in own_chunks.iter_mut().zip(pl_chunks) {
+                *o = (u64x8::from_array(*p).cast::<i64>() + start_v).to_array();
+            }
+            for (o, &p) in own_tail.iter_mut().zip(pl_tail) {
+                *o = self.start.wrapping_add(p) as i64;
+            }
+        }
+        near
+    }
+}
+
+#[inline(always)]
+fn count_all_inner<S: Simd>(
+    simd: S,
+    times: &[i64],
+    targets: &[i64],
+    near: usize,
+    counts: &mut [u64],
+) -> usize {
+    let Some(&first) = targets.first() else {
+        return near;
+    };
+    // from here on it is the count of a target at or before the next one
+    let mut count = count_through(times, first, near);
+    let mut done = 0;
+    while let Some(&target) = targets.get(done) {
+        if let Some(close) = count_close(simd, times, targets, count, done, counts) {
+            count = close;
+            done += LANES;
+            continue;
+        }
+        count = count_through(times, target, count);
+        // the targets before the next time have the same count
+        let through = match times.get(count) {
+            None => targets.len(),
+            Some(&next) => count_through(targets, next.wrapping_sub(1), done + 1),
+        };
+        let same = counts.get_mut(done..through).unwrap_or_default();
+        same.fill(count as u64);
+        done = through.max(done + 1);
+    }
+    count
 }
 
 /// Writes the counts of the [`LANES`] targets from `done` on and returns the last one, if
@@ -347,6 +399,113 @@ mod tests {
             let last = count_all(tier, &times, &targets, 0, &mut counts);
             assert_eq!(counts, expected, "{}", tier.isa().name());
             assert_eq!(last, *expected.last().unwrap() as usize);
+        }
+    }
+
+    #[test]
+    fn count_through_near_boundary_cases_match_oracle() {
+        // Empty slice.
+        assert_eq!(count_through(&[], 0, 0), 0);
+        assert_eq!(count_through(&[], i64::MIN, 5), 0);
+
+        // Single element at i64 extremes.
+        for single in [i64::MIN, i64::MIN + 1, 0, i64::MAX] {
+            for target in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX] {
+                let expected = usize::from(single <= target);
+                for near in [0, 1, 2, 10] {
+                    assert_eq!(
+                        count_through(&[single], target, near),
+                        expected,
+                        "single={single} target={target} near={near}"
+                    );
+                }
+            }
+        }
+
+        // Duplicate timestamps, gaps, backward gallop (`times[near - 1] > target`),
+        // short forward steps `near + 0..=8`, and forward gallop past `LANES`.
+        let mut times = vec![i64::MIN, i64::MIN + 1];
+        for i in 0..100i64 {
+            times.push(-200 + (i / 4) * 10);
+        }
+        times.push(i64::MAX - 1);
+        times.push(i64::MAX);
+
+        let targets = [
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MIN + 2,
+            -201,
+            -200,
+            -199,
+            -190,
+            -150,
+            -100,
+            0,
+            40,
+            49,
+            50,
+            i64::MAX - 2,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for &target in &targets {
+            let expected = times.partition_point(|&t| t <= target);
+            for near in [
+                0,
+                1,
+                expected.saturating_sub(16),
+                expected.saturating_sub(8),
+                expected.saturating_sub(7),
+                expected.saturating_sub(1),
+                expected,
+                expected + 1,
+                expected + 9,
+                times.len(),
+                times.len() + 10,
+            ] {
+                assert_eq!(
+                    count_through(&times, target, near),
+                    expected,
+                    "target={target} near={near}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_all_in_place_matches_oracle_across_all_tiers() {
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+        assert!(!tiers.is_empty());
+
+        let times: Vec<i64> = (0..180i64).map(|i| -50 + (i / 3) * 5).collect();
+        for &tier in &tiers {
+            for start in [0u64, 1, 10_000, 1_000_000] {
+                for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 130] {
+                    let targets: Vec<i64> = (0..len as i64).map(|i| -60 + i * 3).collect();
+                    let expected: Vec<i64> = targets
+                        .iter()
+                        .map(|&t| {
+                            start.wrapping_add(times.partition_point(|&x| x <= t) as u64) as i64
+                        })
+                        .collect();
+                    let expected_near = targets
+                        .last()
+                        .map_or(7.min(times.len()), |&t| times.partition_point(|&x| x <= t));
+                    let mut buf = targets.clone();
+                    let near = count_all_in_place(tier, &times, start, 7, &mut buf);
+                    assert_eq!(
+                        buf,
+                        expected,
+                        "tier={} start={start} len={len}",
+                        tier.isa().name()
+                    );
+                    assert_eq!(near, expected_near);
+                }
+            }
         }
     }
 }

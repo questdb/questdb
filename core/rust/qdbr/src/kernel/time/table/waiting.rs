@@ -78,7 +78,10 @@ impl Waiting {
 
     /// Makes room for `keys` keys.
     pub fn grow(&mut self, keys: usize) -> KernelResult<()> {
-        Ok(self.heads.resize(keys, NONE)?)
+        if self.heads.len() < keys {
+            self.heads.resize(keys, NONE)?;
+        }
+        Ok(())
     }
 
     /// The keys of which a row waits, or is about to, a bit for each. Also takes the number of

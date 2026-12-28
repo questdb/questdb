@@ -39,7 +39,7 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::ranges::OverRanges;
 use crate::kernel::agg::{SharedStates, State, States};
-use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::error::{KernelError, KernelErrorKind, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::lists::{renew_all, Excess, Renew};
@@ -61,6 +61,10 @@ const LONG_RANGE: usize = 8;
 const SHARING_COST: usize = 16;
 /// The most rows that windows share, all of which one call adds.
 const MOST_SHARED: usize = 1 << 22;
+/// Minimum average non-empty window length before keyed batches reorder by key to run `add_rising`.
+const MIN_KEYED_SHARED_AVG: usize = 2 * BLOCK;
+/// Maximum distinct key count for 1-pass counting sort by key id; larger key spaces radix-sort `start`.
+const MAX_KEYED_COUNT_SORT: usize = 4_096;
 /// The pieces after which a call returns, so that its caller can cancel the query.
 const PIECES: usize = if cfg!(test) { 2 } else { 64 };
 
@@ -110,6 +114,182 @@ pub fn shares_rows(windows: &[Range<usize>], has_blocks: bool) -> bool {
         last = window.clone();
     }
     shared < own.min(MOST_SHARED)
+}
+
+/// Reusable scratch buffers for ordering keyed batch windows by key/start before `add_rising`.
+pub struct KeyedOrderScratch {
+    order: AcVec<u32>,
+    tmp: AcVec<u32>,
+    counts: AcVec<u32>,
+}
+
+impl Renew for KeyedOrderScratch {
+    fn renew(&mut self, excess: &mut Excess) {
+        let Self { order, tmp, counts } = self;
+        renew_all(&mut [order, tmp, counts], excess);
+    }
+}
+
+impl KeyedOrderScratch {
+    pub fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            order: AcVec::new_in(allocator.clone()),
+            tmp: AcVec::new_in(allocator.clone()),
+            counts: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    /// Orders non-empty windows by key/start into `self.order` and returns whether the ordered
+    /// sequence is rising and shares enough rows to beat per-window scanning / block merging.
+    /// Short windows (`avg < MIN_KEYED_SHARED_AVG`) return `false` without sorting. Under a query
+    /// memory limit, allocation failure degrades cleanly to `Ok(false)` rather than aborting.
+    pub fn try_order(
+        &mut self,
+        windows: &[Range<usize>],
+        key_ids: Option<(&[u32], usize)>,
+        has_blocks: bool,
+    ) -> KernelResult<bool> {
+        let has_limit = self.order.allocator().query_limit().is_some();
+        match self.try_order_inner(windows, key_ids, has_blocks) {
+            Ok(is_ordered) => Ok(is_ordered),
+            Err(err) if has_limit && matches!(err.kind(), KernelErrorKind::OutOfMemory(_)) => {
+                self.order.clear();
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn try_order_inner(
+        &mut self,
+        windows: &[Range<usize>],
+        key_ids: Option<(&[u32], usize)>,
+        has_blocks: bool,
+    ) -> KernelResult<bool> {
+        let mut non_empty = 0usize;
+        let mut total_len = 0usize;
+        let mut max_start = 0usize;
+        for window in windows {
+            let len = window.len();
+            if len > 0 {
+                non_empty += 1;
+                total_len += len;
+                max_start = max_start.max(window.start);
+            }
+        }
+        if non_empty < 2 || total_len < non_empty.saturating_mul(MIN_KEYED_SHARED_AVG) {
+            self.order.clear();
+            return Ok(false);
+        }
+
+        // Fast 1-pass stable counting sort by `key_id` when slice keys have bounded cardinality
+        // proportional to `non_empty` so tiny batches skip clearing thousands of buckets.
+        let mut is_sorted = false;
+        let max_count_sort = MAX_KEYED_COUNT_SORT.min(non_empty.saturating_mul(8).max(256));
+        if let Some((keys, key_count)) = key_ids {
+            if key_count > 0 && key_count <= max_count_sort && keys.len() >= windows.len() {
+                self.counts.clear();
+                self.counts.resize(key_count, 0)?;
+                let mut is_valid = true;
+                for (row, window) in windows.iter().enumerate() {
+                    if !window.is_empty() {
+                        let k = keys[row] as usize;
+                        if k >= key_count {
+                            is_valid = false;
+                            break;
+                        }
+                        self.counts[k] += 1;
+                    }
+                }
+                if is_valid {
+                    let mut sum = 0u32;
+                    for c in &mut self.counts[..key_count] {
+                        let n = *c;
+                        *c = sum;
+                        sum += n;
+                    }
+                    self.order.resize(non_empty, 0)?;
+                    for (row, window) in windows.iter().enumerate() {
+                        if !window.is_empty() {
+                            let k = keys[row] as usize;
+                            let dst = self.counts[k] as usize;
+                            self.counts[k] = (dst + 1) as u32;
+                            self.order[dst] = row as u32;
+                        }
+                    }
+                    is_sorted = true;
+                }
+            }
+        }
+
+        if !is_sorted {
+            self.order.clear();
+            self.order.reserve(non_empty)?;
+            for (row, window) in windows.iter().enumerate() {
+                if !window.is_empty() {
+                    self.order.push(row as u32)?;
+                }
+            }
+            if max_start <= u32::MAX as usize {
+                // Stable 8-bit LSD radix sort on `window.start as u32`, skipping zero-variance bytes.
+                let mut hist = [0u32; 256];
+                self.tmp.resize(non_empty, 0)?;
+                let mut shift = 0u32;
+                let max_u32 = max_start as u32;
+                while shift < 32 && (max_u32 >> shift) != 0 {
+                    hist.fill(0);
+                    for &row in self.order.iter() {
+                        let byte = ((windows[row as usize].start as u32) >> shift) & 0xFF;
+                        hist[byte as usize] += 1;
+                    }
+                    let first_byte =
+                        ((windows[self.order[0] as usize].start as u32) >> shift) & 0xFF;
+                    if hist[first_byte as usize] as usize != non_empty {
+                        let mut sum = 0u32;
+                        for count in &mut hist {
+                            let n = *count;
+                            *count = sum;
+                            sum += n;
+                        }
+                        for &row in self.order.iter() {
+                            let byte = ((windows[row as usize].start as u32) >> shift) & 0xFF;
+                            let dst = hist[byte as usize] as usize;
+                            hist[byte as usize] = (dst + 1) as u32;
+                            self.tmp[dst] = row;
+                        }
+                        std::mem::swap(&mut self.order, &mut self.tmp);
+                    }
+                    shift += 8;
+                }
+            } else {
+                self.order.sort_by_key(|&row| windows[row as usize].start);
+            }
+        }
+
+        // Verify the strict `add_rising` precondition and sharing cost model on the ordered windows.
+        let most = if has_blocks { 3 * BLOCK } else { usize::MAX };
+        let (mut last, mut own, mut shared) = (0..0, 0usize, 0usize);
+        for &row in self.order.iter() {
+            let window = &windows[row as usize];
+            if window.start < last.start || window.end < last.end {
+                self.order.clear();
+                return Ok(false);
+            }
+            own += window.len().min(most);
+            shared += SHARING_COST + 2 * (window.end - window.start.max(last.end));
+            last = window.clone();
+        }
+        if shared < own.min(MOST_SHARED) {
+            Ok(true)
+        } else {
+            self.order.clear();
+            Ok(false)
+        }
+    }
+
+    pub fn rows(&self) -> &[u32] {
+        &self.order
+    }
 }
 
 /// The first failure encountered while scanning a left row's window for cell errors.
@@ -451,6 +631,8 @@ pub struct Ranges {
     /// The windows that share rows, with their states in `into`, and memory for states.
     rising: AcVec<Range<usize>>,
     front: AcVec<u64>,
+    /// Reusable ordering buffers for keyed long-window `add_rising` sharing.
+    keyed_order: KeyedOrderScratch,
     /// Whether the calls that add up ranges are through with the batch.
     is_shared: bool,
     step: Step,
@@ -462,8 +644,8 @@ pub struct Ranges {
 /// [`Ranges::restart`] forgets the rest.
 impl Renew for Ranges {
     fn renew(&mut self, excess: &mut Excess) {
-        let Self { piece, into, from, rising, front, .. } = self;
-        renew_all(&mut [piece, into, from, rising, front], excess);
+        let Self { piece, into, from, rising, front, keyed_order, .. } = self;
+        renew_all(&mut [piece, into, from, rising, front, keyed_order], excess);
     }
 }
 
@@ -475,6 +657,7 @@ impl Ranges {
             from: AcVec::new_in(allocator.clone()),
             rising: AcVec::new_in(allocator.clone()),
             front: AcVec::new_in(allocator.clone()),
+            keyed_order: KeyedOrderScratch::new(allocator),
             is_shared: false,
             step: Step::Done,
             row: 0,
@@ -519,6 +702,7 @@ impl Ranges {
     }
 
     /// Adds rows to the states of their windows, up to a bounded number of them.
+    #[allow(clippy::too_many_arguments)]
     pub fn advance(
         &mut self,
         spec: &WindowSpec,
@@ -526,6 +710,7 @@ impl Ranges {
         blocks: Option<&Blocks>,
         prevailing: Option<&PrevailingRows>,
         windows: &[Range<usize>],
+        key_ids: Option<(&[u32], usize)>,
         totals: &mut Totals,
     ) -> KernelResult<Rest> {
         let has_prefixes = blocks.is_some_and(|blocks| blocks.prefixes().is_some());
@@ -544,10 +729,19 @@ impl Ranges {
                     let has_fixed_ranges = spec
                         .fixed_scan_calls(has_prefixes)
                         .any(|(_, call)| call.over_ranges().is_some());
-                    self.is_shared =
-                        has_fixed_ranges && shares_rows(windows, tree_blocks.is_some());
-                    if self.is_shared {
+                    if has_fixed_ranges && shares_rows(windows, tree_blocks.is_some()) {
+                        self.is_shared = true;
                         self.add_shared(spec, right, windows, has_prefixes, totals)?;
+                    } else if has_fixed_ranges
+                        && spec.source.is_keyed()
+                        && self
+                            .keyed_order
+                            .try_order(windows, key_ids, tree_blocks.is_some())?
+                    {
+                        self.is_shared = true;
+                        self.add_shared_ordered(spec, right, windows, has_prefixes, totals)?;
+                    } else {
+                        self.is_shared = false;
                     }
                     self.begin(Step::First);
                     continue;
@@ -609,11 +803,46 @@ impl Ranges {
     ) -> KernelResult<()> {
         let Self { piece, into, rising, front, .. } = self;
         rising.clear();
+        into.clear();
         for (row, window) in windows.iter().enumerate() {
             if !window.is_empty() {
                 rising.push(window.clone())?;
                 into.push(totals.of_row(row))?;
             }
+        }
+        let rows = rising.last().map_or(0, |last| last.end);
+        for (at, call) in spec.fixed_scan_calls(has_prefixes) {
+            if let Some(ranges) = call.over_ranges() {
+                let args = piece.args.get_mut(at).ok_or_else(no_argument)?;
+                read_in_place(args, call, right, rows)?;
+                // SAFETY: each address is that of the states of a left row.
+                let states = unsafe { States::new(into, call.offset as u64) };
+                call.located(ranges.add_rising(args, rows, rising, states, front))?;
+            }
+        }
+        into.clear();
+        Ok(())
+    }
+
+    /// Adds the keyed batch's windows in the rising order recorded in `self.keyed_order`.
+    fn add_shared_ordered(
+        &mut self,
+        spec: &WindowSpec,
+        right: &Positions,
+        windows: &[Range<usize>],
+        has_prefixes: bool,
+        totals: &Totals,
+    ) -> KernelResult<()> {
+        let Self { piece, into, rising, front, keyed_order, .. } = self;
+        let order = keyed_order.rows();
+        rising.clear();
+        into.clear();
+        rising.reserve(order.len())?;
+        into.reserve(order.len())?;
+        for &row in order {
+            let row = row as usize;
+            rising.push(windows[row].clone())?;
+            into.push(totals.of_row(row))?;
         }
         let rows = rising.last().map_or(0, |last| last.end);
         for (at, call) in spec.fixed_scan_calls(has_prefixes) {
@@ -724,4 +953,145 @@ fn merge<'a>(
     into.clear();
     from.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn keyed_order_scratch_long_vs_short_radix_and_non_rising_rejection() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut scratch = KeyedOrderScratch::new(&alloc);
+
+        // 1. Short windows (< MIN_KEYED_SHARED_AVG) must return false immediately.
+        let short: Vec<Range<usize>> = (0..32)
+            .map(|i| {
+                let k = i % 4;
+                let base = k * 100 + (i / 4) * 2;
+                base..base + (MIN_KEYED_SHARED_AVG - 1).max(1)
+            })
+            .collect();
+        let short_keys: Vec<u32> = (0..32).map(|i| (i % 4) as u32).collect();
+        assert!(!scratch
+            .try_order(&short, Some((&short_keys, 4)), false)
+            .unwrap());
+        assert!(scratch.rows().is_empty());
+
+        // 2. Interleaved long rising windows across 4 keys with empty windows mixed in.
+        let win_len = MIN_KEYED_SHARED_AVG * 4;
+        let stride = 1_000usize;
+        let mut long = Vec::new();
+        let mut long_keys = Vec::new();
+        for step in 0..20usize {
+            for k in 0..4usize {
+                if step == 5 && k == 2 {
+                    long.push(0..0);
+                    long_keys.push(u32::MAX);
+                } else {
+                    let start = k * stride + step * 2;
+                    long.push(start..start + win_len);
+                    long_keys.push(k as u32);
+                }
+            }
+        }
+        assert!(!shares_rows(&long, false));
+
+        // 2a. Counting-sort path with `key_ids`.
+        assert!(scratch
+            .try_order(&long, Some((&long_keys, 4)), false)
+            .unwrap());
+        let ordered_by_key: Vec<u32> = scratch.rows().to_vec();
+        assert_eq!(ordered_by_key.len(), 79);
+        for pair in ordered_by_key.windows(2) {
+            let a = &long[pair[0] as usize];
+            let b = &long[pair[1] as usize];
+            assert!(a.start <= b.start && a.end <= b.end);
+        }
+
+        // 2b. Radix-sort path with `key_ids = None` (collected right side) matches exact order.
+        assert!(scratch.try_order(&long, None, false).unwrap());
+        assert_eq!(scratch.rows(), &ordered_by_key[..]);
+
+        // 2c. Radix-sort fallback when `key_count > MAX_KEYED_COUNT_SORT`.
+        assert!(scratch
+            .try_order(&long, Some((&long_keys, MAX_KEYED_COUNT_SORT + 10)), false)
+            .unwrap());
+        assert_eq!(scratch.rows(), &ordered_by_key[..]);
+
+        // 3. Non-rising / nested window within a key must be rejected cleanly.
+        let mut nested = long.clone();
+        // Shrink end of row 8 (same key 0, later start) below row 4's end.
+        nested[8] = nested[8].start..nested[4].end - 1;
+        assert!(!scratch
+            .try_order(&nested, Some((&long_keys, 4)), false)
+            .unwrap());
+        assert!(scratch.rows().is_empty());
+
+        // 4. Empty and single non-empty window return false.
+        assert!(!scratch.try_order(&[], None, false).unwrap());
+        assert!(!scratch
+            .try_order(std::slice::from_ref(&(0..win_len)), None, false)
+            .unwrap());
+
+        let mut excess = Excess::new(usize::MAX);
+        scratch.renew(&mut excess);
+        drop(scratch);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn keyed_order_scratch_degrades_on_oom_and_gates_small_batch_counting_sort() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let win_len = MIN_KEYED_SHARED_AVG * 4;
+
+        // 1. Small batch (`non_empty = 8`) with large `key_count = 2000` (> max(8*8, 256) = 256):
+        //    skips counting sort (does not allocate 2000-slot `counts`) and orders via radix sort.
+        let small = [
+            1_000..1_000 + win_len,
+            0..win_len,
+            1_002..1_002 + win_len,
+            2..2 + win_len,
+            1_004..1_004 + win_len,
+            4..4 + win_len,
+            1_006..1_006 + win_len,
+            6..6 + win_len,
+        ];
+        let small_keys = [1_500u32, 3, 1_500, 3, 1_500, 3, 1_500, 3];
+        let mut scratch = KeyedOrderScratch::new(&alloc);
+        assert!(scratch
+            .try_order(&small, Some((&small_keys, 2_000)), false)
+            .unwrap());
+        assert_eq!(scratch.counts.capacity(), 0);
+        assert_eq!(scratch.rows(), &[1, 3, 5, 7, 0, 2, 4, 6]);
+        drop(scratch);
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // 2. Under a tight query memory limit, OOM inside `try_order` degrades cleanly to
+        //    `Ok(false)` instead of aborting the query.
+        let mut long = Vec::new();
+        let mut long_keys = Vec::new();
+        for step in 0..64usize {
+            for k in 0..4usize {
+                let start = k * 1_000 + step * 2;
+                long.push(start..start + win_len);
+                long_keys.push(k as u32);
+            }
+        }
+        let tracked_tas = TestAllocatorState::new().with_memory_tracker();
+        tracked_tas.set_tracker_limit(64);
+        let tracked_alloc = tracked_tas.allocator();
+        let mut limited = KeyedOrderScratch::new(&tracked_alloc);
+        assert!(!limited
+            .try_order(&long, Some((&long_keys, 4)), false)
+            .unwrap());
+        assert!(limited.rows().is_empty());
+        assert!(!limited.try_order(&long, None, false).unwrap());
+        assert!(limited.rows().is_empty());
+        drop(limited);
+        assert_eq!(tracked_tas.rss_mem_used(), 0);
+    }
 }

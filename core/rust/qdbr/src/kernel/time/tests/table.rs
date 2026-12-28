@@ -27,6 +27,7 @@
 use super::asof::{AsofCase, Size};
 use super::window::Pairing;
 use super::*;
+use crate::allocator::AcVec;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::tests::layouts::utf16;
 use crate::kernel::key_columns::KeyPart;
@@ -36,6 +37,7 @@ use crate::kernel::time::asof::{AsofParts, Nearest};
 use crate::kernel::time::dense;
 use crate::kernel::time::reach::Reach;
 use crate::kernel::time::table::frames::{Frame, FrameDesc, FrameRows, Place, Table};
+use crate::kernel::time::table::keys::SearchKeys;
 use crate::kernel::time::table::pairs::PairColumns;
 use crate::kernel::time::table::search::{TableParts, TableSearch, TableSpec};
 use crate::kernel::time::table::slices::Slices;
@@ -3741,4 +3743,1642 @@ fn multi_part_asof_forget_notes_deduplicates_duplicate_kept_places() {
         drop((driver, outputs, table, table_spec));
         assert_eq!(tas.rss_mem_used(), 0);
     }
+}
+
+#[test]
+fn forward_sweep_and_sparse_symbol_scan_cover_dense_sparse_partitions_tolerance_nulls_and_eviction()
+{
+    let mut rng = StdRng::seed_from_u64(0x5A0F_2026);
+
+    // 1. Dense forward sweep across batches and partition boundaries for SYMBOL (DirectSymbol),
+    //    VARCHAR, INT, and composite (SYMBOL, INT) keys, covering ASOF & LT, is_null_equal true &
+    //    false, exact tolerance boundaries, NULL timestamps, duplicate timestamps, and cold start.
+    for keys in [
+        &[SqlType::SYMBOL][..],
+        &[SqlType::VARCHAR],
+        &[SqlType::INT],
+        &[SqlType::SYMBOL, SqlType::INT],
+    ] {
+        for nearest in [Nearest::NotAfter, Nearest::Before] {
+            for tolerance in [None, Some(0), Some(15)] {
+                let size = Size { left: 600, right: 2_400, keys: 12 };
+                let mut case = Case::new(keys, SAME_UNIT, size, 600, false, &mut rng);
+                case.asof.nearest = nearest;
+                case.asof.tolerance = tolerance;
+                let time_col = case.asof.time();
+                // Deterministic dense ascending timestamps (4 right rows per left row) with
+                // leading NULL_TIME, duplicates, and a mid-stream gap.
+                for (i, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+                    let ts = 10_000 + (i as i64 / 2) * 2;
+                    row[time_col] = long(ts);
+                }
+                case.table = TableCase::new(&mut case.asof.right, 600, false, &mut rng);
+                for (i, row) in case.asof.left.rows.iter_mut().enumerate() {
+                    let ts = match i {
+                        0 => i64::MIN, // NULL_TIME
+                        1 => 9_990,    // before first right row
+                        n => 10_000 + (n as i64) * 4,
+                    };
+                    row[time_col] = long(ts);
+                }
+                for is_null_equal in [false, true] {
+                    for k in &mut case.asof.right.keys {
+                        k.is_null_equal = is_null_equal;
+                    }
+                    case.check(&mut rng);
+                }
+            }
+        }
+    }
+
+    // 2. Sparse single-SYMBOL backward SIMD scan (64-at-a-time u32x16) across exact distances:
+    //    0, 1, 15, 16, 63, 64, 65, 511, 512, 1000, 4095, 4096, 5000 (fallback), missing key,
+    //    and NULL symbol, with and without tolerance, single frame and multi-frame.
+    for &frame_max in &[10_000usize, 2_200] {
+        for &tolerance in &[None, Some(6_000), Some(50)] {
+            for &is_null_equal in &[false, true] {
+                let right_rows = 6_000usize;
+                let distances = [
+                    0usize, 1, 15, 16, 63, 64, 65, 511, 512, 1_000, 4_095, 4_096, 5_000,
+                ];
+                let left_rows = distances.len() + 3;
+                let size = Size { left: left_rows, right: right_rows, keys: 32 };
+                let mut case = Case::new(
+                    &[SqlType::SYMBOL],
+                    SAME_UNIT,
+                    size,
+                    frame_max,
+                    false,
+                    &mut rng,
+                );
+                case.asof.nearest = Nearest::NotAfter;
+                case.asof.tolerance = tolerance;
+                case.asof.right.keys[0].is_null_equal = is_null_equal;
+                let time_col = case.asof.time();
+                // Fill right rows with symbol 1, then plant unique target symbols at exact distances
+                // behind row 5_500 so each left row lands at a known backward scan depth.
+                for (i, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+                    row[0] = value(SqlType::SYMBOL, 1, false);
+                    row[time_col] = long(1_000 + i as i64);
+                }
+                let anchor = 5_500usize;
+                for (idx, &dist) in distances.iter().enumerate() {
+                    let sym = (idx as u64) + 2;
+                    let target_row = anchor - dist;
+                    case.asof.right.relation.rows[target_row][0] =
+                        value(SqlType::SYMBOL, sym, false);
+                }
+                // Plant a NULL symbol at distance 120.
+                case.asof.right.relation.rows[anchor - 120][0] = null_of(SqlType::SYMBOL);
+                let r_types = case.asof.right.relation.types.clone();
+                let r_rows = std::mem::take(&mut case.asof.right.relation.rows);
+                case.asof.right.relation = Relation::new(r_types, r_rows, 2, &mut rng);
+                case.table = TableCase::new(&mut case.asof.right, frame_max, false, &mut rng);
+
+                for (idx, &_dist) in distances.iter().enumerate() {
+                    let sym = (idx as u64) + 2;
+                    case.asof.left.rows[idx][0] = value(SqlType::SYMBOL, sym, false);
+                    case.asof.left.rows[idx][time_col] = long(1_000 + anchor as i64);
+                }
+                // Extra rows: missing symbol, NULL symbol, and unsorted earlier timestamp.
+                case.asof.left.rows[distances.len()][0] = value(SqlType::SYMBOL, 30, false);
+                case.asof.left.rows[distances.len()][time_col] = long(1_000 + anchor as i64);
+                case.asof.left.rows[distances.len() + 1][0] = null_of(SqlType::SYMBOL);
+                case.asof.left.rows[distances.len() + 1][time_col] = long(1_000 + anchor as i64);
+                case.asof.left.rows[distances.len() + 2][0] = value(SqlType::SYMBOL, 3, false);
+                case.asof.left.rows[distances.len() + 2][time_col] = long(1_000 + 2_000);
+                let l_types = case.asof.left.types.clone();
+                let l_rows = std::mem::take(&mut case.asof.left.rows);
+                case.asof.left = Relation::new(l_types, l_rows, 1, &mut rng);
+                case.check(&mut rng);
+            }
+        }
+    }
+
+    // 3. Explicit frame eviction (`close_frame()`) between dense forward-sweep batches + OOM
+    //    (`breach_everywhere`) on both dense sweep and sparse SIMD paths with 0 RSS leaks.
+    for &(left, right, keys) in &[(400usize, 1_600usize, 8u64), (24, 3_000, 16)] {
+        let mut case = Case::new(
+            &[SqlType::SYMBOL],
+            SAME_UNIT,
+            Size { left, right, keys },
+            800,
+            false,
+            &mut rng,
+        );
+        case.asof.nearest = Nearest::NotAfter;
+        let time_col = case.asof.time();
+        for (i, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+            row[time_col] = long(10_000 + i as i64);
+        }
+        case.table = TableCase::new(&mut case.asof.right, 800, false, &mut rng);
+        for (i, row) in case.asof.left.rows.iter_mut().enumerate() {
+            row[time_col] = long(10_000 + (i * (right / left.max(1))) as i64);
+        }
+        // Evict open frame between batches and verify exact results against oracle.
+        let tas = TestAllocatorState::new();
+        let alloc = &tas.allocator();
+        let mut drivers = case.drivers(1, alloc).unwrap();
+        let table = case.table.open(&case.asof.right, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+        let mut actual = Vec::new();
+        for range in cut(case.asof.left.rows.len(), 64, &mut rng) {
+            let batch = case
+                .asof
+                .left
+                .batch(&case.asof.left.rows[range.clone()], &mut rng);
+            let (driver, memory) = &mut drivers[0];
+            case.join(
+                driver,
+                &table,
+                (&batch.descs, range.len()),
+                outputs.batch(),
+                memory,
+                &mut rng,
+            )
+            .unwrap();
+            actual.extend(outputs.take());
+            outputs.end();
+            batch.end();
+            // Force frame eviction between batches so sweep carry-over must handle reopen.
+            driver.search().close_frame();
+            *memory = None;
+        }
+        assert_eq!(actual, case.expected());
+        drop((drivers, outputs, table));
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        breach_everywhere(|tas| {
+            let alloc = &tas.allocator();
+            let mut r = StdRng::seed_from_u64(0x5A0F_2027);
+            let mut drvs = case.drivers(1, alloc)?;
+            let batches = cut(case.asof.left.rows.len(), 128, &mut r);
+            let mut out = Outputs::new(alloc);
+            case.join_all(&mut drvs, &batches, &mut out, &mut r, alloc)
+                .map(|_| ())
+        });
+    }
+}
+
+#[test]
+fn forward_sweep_unresolved_compaction_preserves_all_targets_with_non_monotone_and_equal_after() {
+    use crate::kernel::time::reach::Unit;
+
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xC072_2026);
+
+    // Two-frame SYMBOL right table:
+    // - Frame 0 (`ts = 1_000..1_063`, 64 rows): unique symbols `sym00..sym31` with payloads `100..131`.
+    // - Frame 1 (`ts = 2_000..2_063`, 64 rows): ONLY `sym_other` (none of `sym00..sym31`), so
+    //   every target in Frame 1 runs `run_forward_sweep` and leaves all 32 targets unresolved!
+    let mut right_rows = Vec::with_capacity(128);
+    for i in 0..32usize {
+        right_rows.push(vec![
+            Some(utf16(&format!("sym{i:02}"))),
+            long(1_000 + i as i64 * 2),
+            long(100 + i as i64),
+        ]);
+    }
+    for i in 32..64usize {
+        right_rows.push(vec![
+            Some(utf16("sym_other")),
+            long(1_064 + i as i64),
+            long(999),
+        ]);
+    }
+    for i in 0..64usize {
+        right_rows.push(vec![
+            Some(utf16("sym_other")),
+            long(2_000 + i as i64),
+            long(999),
+        ]);
+    }
+    let right_rel = Relation::new(
+        vec![SqlType::SYMBOL, MICRO, SqlType::LONG],
+        right_rows,
+        1,
+        &mut rng,
+    );
+
+    let frame_descs = [
+        FrameDesc {
+            first_time: 1_000,
+            last_time: 1_127,
+            rows: 64,
+            is_exact: 1,
+        },
+        FrameDesc {
+            first_time: 2_000,
+            last_time: 2_063,
+            rows: 64,
+            is_exact: 1,
+        },
+    ];
+    let table = unsafe { Table::new(&frame_descs, &[right_rel.symbol_map(0)], alloc) }.unwrap();
+    let f0_batch = right_rel.batch(&right_rel.rows[0..64], &mut rng);
+    let f1_batch = right_rel.batch(&right_rel.rows[64..128], &mut rng);
+    let f0_times: Vec<i64> = right_rel.rows[0..64]
+        .iter()
+        .map(|r| time_of(&r[1]))
+        .collect();
+    let f1_times: Vec<i64> = right_rel.rows[64..128]
+        .iter()
+        .map(|r| time_of(&r[1]))
+        .collect();
+    let mut f0_descs = f0_batch.descs.clone();
+    f0_descs[1] = dense(MICRO, &f0_times);
+    let mut f1_descs = f1_batch.descs.clone();
+    f1_descs[1] = dense(MICRO, &f1_times);
+    let lasting = [1u8; 3];
+
+    let table_spec = Arc::try_new_in(
+        TableSpec::new(
+            TableParts {
+                output: &[(2, SqlType::LONG)],
+                time: (1, MICRO),
+                keys: &[KeyPart { ty: SqlType::SYMBOL, is_null_equal: false }],
+                left_keys: &[0],
+                right_keys: &[0],
+                check: None,
+                is_filtered: false,
+            },
+            alloc,
+        )
+        .unwrap(),
+        alloc.clone(),
+    )
+    .unwrap();
+
+    // Case A: 32 unresolved targets with EQUAL `after` (identical left timestamps = 2_040,
+    // tolerance = 1_100). `sort_unstable_by_key` previously permuted equal keys and clobbered
+    // slots during in-place compaction.
+    {
+        let left_rows: Vec<Row> = (0..32usize)
+            .map(|i| vec![Some(utf16(&format!("sym{i:02}"))), long(2_040)])
+            .collect();
+        let left_rel = Relation::new(vec![SqlType::SYMBOL, MICRO], left_rows, 2, &mut rng);
+        let left_batch = left_rel.batch(&left_rel.rows, &mut rng);
+        let parts = AsofParts {
+            nearest: Nearest::NotAfter,
+            time: (1, MICRO),
+            before: Reach::Constant(0),
+            tolerance: Some(1_100),
+            check: None,
+        };
+        let mut driver = TableAsofDriver::new(&table_spec, &parts, None, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+        unsafe { driver.begin(&table, &left_batch.descs, 32) }.unwrap();
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => {
+                    let (descs, rows) = match driver.search().wanted() {
+                        0 => (&f0_descs[..], 64),
+                        1 => (&f1_descs[..], 64),
+                        w => panic!("unexpected wanted frame {w}"),
+                    };
+                    unsafe {
+                        driver
+                            .search()
+                            .open_frame(
+                                &table,
+                                FrameRows {
+                                    columns: descs,
+                                    rows,
+                                    lasting: &lasting,
+                                    passing: None,
+                                    is_decided: true,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let rows = outputs.take();
+        assert_eq!(rows.len(), 32);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                time_of(&row[2]),
+                100 + i as i64,
+                "equal-after target {i} lost or clobbered"
+            );
+        }
+        outputs.end();
+        left_batch.end();
+    }
+
+    // Case B: Non-monotone `after` with `Reach::Column` and tolerance where targets have
+    // different `through` and `after` values across ascending/unsorted rows (some within
+    // tolerance and some just outside tolerance).
+    {
+        let left_rows: Vec<Row> = (0..32usize)
+            .map(|i| {
+                // Alternate `before` reach between 0 and 40 while `ts` stays near 2_050 so
+                // `through` and `after` vary across targets (mixed hits & tolerance misses).
+                let before = if i % 2 == 0 { 0i64 } else { 40 };
+                let ts = 2_040 + (i as i64 % 5) * 3;
+                vec![Some(utf16(&format!("sym{i:02}"))), long(ts), long(before)]
+            })
+            .collect();
+        let left_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO, SqlType::LONG],
+            left_rows,
+            3,
+            &mut rng,
+        );
+        let left_batch = left_rel.batch(&left_rel.rows, &mut rng);
+        let parts = AsofParts {
+            nearest: Nearest::NotAfter,
+            time: (1, MICRO),
+            before: Reach::Column(2, Unit { length: 1, per: 1 }),
+            tolerance: Some(1_010),
+            check: None,
+        };
+        let mut driver = TableAsofDriver::new(&table_spec, &parts, None, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+        unsafe { driver.begin(&table, &left_batch.descs, 32) }.unwrap();
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => {
+                    let (descs, rows) = match driver.search().wanted() {
+                        0 => (&f0_descs[..], 64),
+                        1 => (&f1_descs[..], 64),
+                        w => panic!("unexpected wanted frame {w}"),
+                    };
+                    unsafe {
+                        driver
+                            .search()
+                            .open_frame(
+                                &table,
+                                FrameRows {
+                                    columns: descs,
+                                    rows,
+                                    lasting: &lasting,
+                                    passing: None,
+                                    is_decided: true,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let rows = outputs.take();
+        assert_eq!(rows.len(), 32);
+        for (i, row) in rows.iter().enumerate() {
+            let ts = time_of(&left_rel.rows[i][1]);
+            let before = time_of(&left_rel.rows[i][2]);
+            let eff = ts - before;
+            let right_ts = 1_000 + i as i64 * 2;
+            let expected = if right_ts >= eff - 1_010 {
+                100 + i as i64
+            } else {
+                i64::MIN
+            };
+            assert_eq!(
+                time_of(&row[3]),
+                expected,
+                "variable-reach target {i} mismatch"
+            );
+        }
+        outputs.end();
+        left_batch.end();
+    }
+
+    // Case C: Explicitly non-monotone `after` with ascending `through` on `TableSearch`, directly
+    // exercising `run_forward_sweep`'s out-of-place `entries` + `sort_run` compaction path.
+    {
+        let left_rows: Vec<Row> = (0..32usize)
+            .map(|i| vec![Some(utf16(&format!("sym{i:02}")))])
+            .collect();
+        let left_rel = Relation::new(vec![SqlType::SYMBOL], left_rows, 4, &mut rng);
+        let left_batch = left_rel.batch(&left_rel.rows, &mut rng);
+        let mut keys = SearchKeys::new_for_table(table_spec.keys(), alloc).unwrap();
+        let mut search = TableSearch::new(Arc::clone(&table_spec), &[], true, alloc).unwrap();
+        let err = unsafe { keys.read_left(table_spec.keys(), &table, &left_batch.descs, 32, true) }
+            .unwrap();
+        assert!(err.is_none());
+        let (through, after) = search.bounds();
+        for i in 0..32usize {
+            through.push(2_010 + i as i64).unwrap();
+            // Alternating low (950) and high (1_080) lower bounds: strictly non-monotone!
+            // Frame 0 holds `sym{i}` at `ts = 1_000 + 2*i` (1_000..1_062), so even targets pass
+            // (`ts > 950`) and odd targets fall outside tolerance (`ts <= 1_080`).
+            after.push(if i % 2 == 0 { 950 } else { 1_080 }).unwrap();
+        }
+        search.begin(&keys, &table, 0, 1, false).unwrap();
+        let mut scratch_batch = RowBatch::new(alloc);
+        loop {
+            match unsafe { search.next(&mut keys, &table, &mut scratch_batch) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => {
+                    let (descs, rows) = match search.wanted() {
+                        0 => (&f0_descs[..], 64),
+                        1 => (&f1_descs[..], 64),
+                        w => panic!("unexpected wanted frame {w}"),
+                    };
+                    unsafe {
+                        search
+                            .open_frame(
+                                &table,
+                                FrameRows {
+                                    columns: descs,
+                                    rows,
+                                    lasting: &lasting,
+                                    passing: None,
+                                    is_decided: true,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let mut outputs = Outputs::new(alloc);
+        let mut addresses = AcVec::new_in(alloc.clone());
+        let found = search.found();
+        assert_eq!(found.len(), 32);
+        unsafe {
+            search
+                .kept()
+                .share(
+                    found.iter().copied(),
+                    found.len(),
+                    &mut addresses,
+                    outputs.batch(),
+                )
+                .unwrap();
+        }
+        outputs.batch().end(32, None).unwrap();
+        let rows = outputs.take();
+        assert_eq!(rows.len(), 32);
+        for (i, row) in rows.iter().enumerate() {
+            let expected = if i % 2 == 0 { 100 + i as i64 } else { i64::MIN };
+            assert_eq!(
+                time_of(&row[0]),
+                expected,
+                "non-monotone after target {i} mismatch"
+            );
+        }
+        outputs.end();
+        left_batch.end();
+    }
+
+    f0_batch.end();
+    f1_batch.end();
+    drop((table, table_spec));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn oom_during_flush_sweep_forward_sweep_and_sparse_scan_allows_close_frame_and_reuse() {
+    let mut rng = StdRng::seed_from_u64(0xC073_2026);
+    // 2 frames of 400 rows each (800 right rows) with 32 SYMBOL keys.
+    // Batches:
+    // - Batch 0 (100 dense rows in Frame 0): populates forward sweep on Frame 0.
+    // - Batch 1 (100 dense rows in Frame 1): transitions Frame 0 -> Frame 1, triggering
+    //   `flush_sweep_to_track` AND `run_forward_sweep` on Frame 1.
+    // - Batch 2 (4 sparse rows in Frame 1): triggers `run_sparse_symbol_scan` on Frame 1.
+    let mut case = Case::new(
+        &[SqlType::SYMBOL],
+        SAME_UNIT,
+        Size { left: 204, right: 800, keys: 32 },
+        400,
+        false,
+        &mut rng,
+    );
+    case.asof.nearest = Nearest::NotAfter;
+    case.asof.tolerance = None;
+    let time_col = case.asof.time();
+    for (i, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+        row[time_col] = long(10_000 + i as i64);
+    }
+    case.table = TableCase::new(&mut case.asof.right, 400, false, &mut rng);
+    // Force exact two frames of 400 rows each.
+    case.table.frames = vec![0..400, 400..800];
+    for (i, row) in case.asof.left.rows.iter_mut().enumerate() {
+        let ts = if i < 100 {
+            10_000 + i as i64 * 4
+        } else if i < 200 {
+            10_400 + (i - 100) as i64 * 4
+        } else {
+            10_400 + (i - 200) as i64 * 99
+        };
+        row[time_col] = long(ts);
+    }
+    let expected = case.expected();
+    let batches = [0..100usize, 100..200, 200..204];
+
+    // Breach every single allocation point across Batch 0 -> Batch 1 (flush_sweep_to_track) ->
+    // Batch 2 (sparse scan), explicitly calling `close_frame()` on error, then renewing and
+    // reusing the SAME driver with a raised limit to verify zero torn state and zero leaks.
+    breach_everywhere(|tas| {
+        let alloc = &tas.allocator();
+        let mut r = StdRng::seed_from_u64(0xC073_2027);
+        let mut drivers = case.drivers(1, alloc)?;
+        let table = case.table.open(&case.asof.right, alloc)?;
+        let mut outputs = Outputs::new(alloc);
+        let run = (|| -> KernelResult<()> {
+            for range in &batches {
+                let batch = case
+                    .asof
+                    .left
+                    .batch(&case.asof.left.rows[range.clone()], &mut r);
+                let (driver, memory) = &mut drivers[0];
+                let res = case.join(
+                    driver,
+                    &table,
+                    (&batch.descs, range.len()),
+                    outputs.batch(),
+                    memory,
+                    &mut r,
+                );
+                if let Err(err) = res {
+                    // Must NOT panic on `debug_assert!(self.held.is_copied())`!
+                    driver.search().close_frame();
+                    *memory = None;
+                    outputs.end();
+                    batch.end();
+                    return Err(err);
+                }
+                let _ = outputs.take();
+                outputs.end();
+                batch.end();
+            }
+            Ok(())
+        })();
+        if let Err(err) = run {
+            // Restore memory budget, renew the SAME driver, and confirm it produces exact output.
+            tas.set_mem_rss_limit(usize::MAX);
+            tas.set_tracker_limit(usize::MAX);
+            let (driver, memory) = &mut drivers[0];
+            driver.search().close_frame();
+            *memory = None;
+            driver.renew(&mut Excess::new(0));
+            let mut recovered = Vec::new();
+            for range in &batches {
+                let batch = case
+                    .asof
+                    .left
+                    .batch(&case.asof.left.rows[range.clone()], &mut r);
+                case.join(
+                    driver,
+                    &table,
+                    (&batch.descs, range.len()),
+                    outputs.batch(),
+                    memory,
+                    &mut r,
+                )
+                .unwrap();
+                recovered.extend(outputs.take());
+                outputs.end();
+                batch.end();
+            }
+            assert_eq!(recovered, expected);
+            return Err(err);
+        }
+        Ok(())
+    });
+
+    // Also breach RSS limit directly right before the Frame 0 -> Frame 1 transition (without a
+    // query memory tracker, so `flush_sweep_to_track`'s pre-check passes and OOM occurs mid-flush
+    // after `held.take()`). Verify `flush_sweep_to_track` rolls back cleanly so `close_frame()`
+    // never panics on `debug_assert!(self.held.is_copied())` and driver reuse yields exact rows.
+    for extra in [0usize, 64, 256, 512, 1_024, 2_048] {
+        let tas = TestAllocatorState::new();
+        let alloc = &tas.allocator();
+        let mut r = StdRng::seed_from_u64(0xC073_2028);
+        let mut drivers = case.drivers(1, alloc).unwrap();
+        let table = case.table.open(&case.asof.right, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+
+        // Run Batch 0 with full memory to populate `self.sweep` on Frame 0.
+        let b0 = case.asof.left.batch(&case.asof.left.rows[0..100], &mut r);
+        let (driver, memory) = &mut drivers[0];
+        case.join(
+            driver,
+            &table,
+            (&b0.descs, 100),
+            outputs.batch(),
+            memory,
+            &mut r,
+        )
+        .unwrap();
+        let _ = outputs.take();
+        outputs.end();
+        b0.end();
+
+        // Clamp RSS tight before Batch 1 crosses into Frame 1 (triggers `flush_sweep_to_track`).
+        let used = tas.rss_mem_used();
+        tas.set_mem_rss_limit(used + extra);
+        let b1 = case.asof.left.batch(&case.asof.left.rows[100..200], &mut r);
+        let res = case.join(
+            driver,
+            &table,
+            (&b1.descs, 100),
+            outputs.batch(),
+            memory,
+            &mut r,
+        );
+        if res.is_err() {
+            driver.search().close_frame();
+            *memory = None;
+        }
+        outputs.end();
+        b1.end();
+
+        // Restore limit, renew driver, and verify exact end-to-end execution + 0 leaks.
+        tas.set_mem_rss_limit(usize::MAX);
+        driver.search().close_frame();
+        *memory = None;
+        driver.renew(&mut Excess::new(0));
+        let mut recovered = Vec::new();
+        for range in &batches {
+            let batch = case
+                .asof
+                .left
+                .batch(&case.asof.left.rows[range.clone()], &mut r);
+            case.join(
+                driver,
+                &table,
+                (&batch.descs, range.len()),
+                outputs.batch(),
+                memory,
+                &mut r,
+            )
+            .unwrap();
+            recovered.extend(outputs.take());
+            outputs.end();
+            batch.end();
+        }
+        assert_eq!(recovered, expected);
+        drop((drivers, outputs, table));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}
+
+#[test]
+fn flush_sweep_oom_followed_by_sparse_scan_and_settle_does_not_panic_oob() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xF105_0001);
+
+    // 1a. Single-SYMBOL sparse scan: Frame 0 populates `self.sweep` (64 symbols via warm
+    // `is_direct_frame` sweep so `HeldRows` stays near-zero capacity), then Batch 1 crosses
+    // Frame 0 -> Frame 1 with 0-headroom RSS so `flush_sweep_to_track()` deterministically OOMs
+    // inside `reach(1)`, followed on Frame 1 by a 1-row sparse lookup that runs
+    // `run_sparse_symbol_scan` and queries `self.track.latest(key, ...)` for an unresolved key.
+    {
+        let mut right_rows = Vec::with_capacity(65 + 2_048);
+        right_rows.push(vec![Some(utf16("sym_pad")), long(1_000), long(999)]);
+        for i in 0..64usize {
+            right_rows.push(vec![
+                Some(utf16(&format!("sym{i:02}"))),
+                long(1_001 + i as i64),
+                long(100 + i as i64),
+            ]);
+        }
+        for i in 0..2_048usize {
+            right_rows.push(vec![
+                Some(utf16("sym_pad")),
+                long(10_000 + i as i64),
+                long(999),
+            ]);
+        }
+        let right_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO, SqlType::LONG],
+            right_rows,
+            1,
+            &mut rng,
+        );
+        let frame_descs = [
+            FrameDesc {
+                first_time: 1_000,
+                last_time: 1_064,
+                rows: 65,
+                is_exact: 1,
+            },
+            FrameDesc {
+                first_time: 10_000,
+                last_time: 12_047,
+                rows: 2_048,
+                is_exact: 1,
+            },
+        ];
+        let table = unsafe { Table::new(&frame_descs, &[right_rel.symbol_map(0)], alloc) }.unwrap();
+        let f0_batch = right_rel.batch(&right_rel.rows[0..65], &mut rng);
+        let f1_batch = right_rel.batch(&right_rel.rows[65..65 + 2_048], &mut rng);
+        let f0_times: Vec<i64> = right_rel.rows[0..65]
+            .iter()
+            .map(|r| time_of(&r[1]))
+            .collect();
+        let f1_times: Vec<i64> = right_rel.rows[65..65 + 2_048]
+            .iter()
+            .map(|r| time_of(&r[1]))
+            .collect();
+        let f0_syms: Vec<i32> = right_rel.rows[0..65]
+            .iter()
+            .map(|r| {
+                right_rel.dictionaries[0]
+                    .as_ref()
+                    .unwrap()
+                    .key(r[0].as_ref().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let f1_syms: Vec<i32> = right_rel.rows[65..65 + 2_048]
+            .iter()
+            .map(|r| {
+                right_rel.dictionaries[0]
+                    .as_ref()
+                    .unwrap()
+                    .key(r[0].as_ref().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let f0_vals: Vec<i64> = right_rel.rows[0..65]
+            .iter()
+            .map(|r| time_of(&r[2]))
+            .collect();
+        let f1_vals: Vec<i64> = right_rel.rows[65..65 + 2_048]
+            .iter()
+            .map(|r| time_of(&r[2]))
+            .collect();
+        let mut f0_descs = f0_batch.descs.clone();
+        f0_descs[0] = dense(SqlType::SYMBOL, &f0_syms);
+        f0_descs[0].symbols = right_rel.dictionaries[0].as_ref().unwrap().address();
+        f0_descs[1] = dense(MICRO, &f0_times);
+        f0_descs[2] = dense(SqlType::LONG, &f0_vals);
+        let mut f1_descs = f1_batch.descs.clone();
+        f1_descs[0] = dense(SqlType::SYMBOL, &f1_syms);
+        f1_descs[0].symbols = right_rel.dictionaries[0].as_ref().unwrap().address();
+        f1_descs[1] = dense(MICRO, &f1_times);
+        f1_descs[2] = dense(SqlType::LONG, &f1_vals);
+        let lasting = [1u8; 3];
+
+        let table_spec = Arc::try_new_in(
+            TableSpec::new(
+                TableParts {
+                    output: &[(2, SqlType::LONG)],
+                    time: (1, MICRO),
+                    keys: &[KeyPart { ty: SqlType::SYMBOL, is_null_equal: false }],
+                    left_keys: &[0],
+                    right_keys: &[0],
+                    check: None,
+                    is_filtered: false,
+                },
+                alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let parts = AsofParts {
+            nearest: Nearest::NotAfter,
+            time: (1, MICRO),
+            before: Reach::Constant(0),
+            tolerance: None,
+            check: None,
+        };
+        let mut driver = TableAsofDriver::new(&table_spec, &parts, None, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+
+        let open_wanted = |driver: &mut TableAsofDriver| {
+            let (descs, rows) = match driver.search().wanted() {
+                0 => (&f0_descs[..], 65),
+                1 => (&f1_descs[..], 2_048),
+                w => panic!("unexpected wanted frame {w}"),
+            };
+            unsafe {
+                driver
+                    .search()
+                    .open_frame(
+                        &table,
+                        FrameRows {
+                            columns: descs,
+                            rows,
+                            lasting: &lasting,
+                            passing: None,
+                            is_decided: true,
+                        },
+                    )
+                    .unwrap();
+            }
+        };
+
+        // Batch 0a: seeds `self.sweep` at `origin = 1, pos = 1` on Frame 0.
+        let b0a_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO],
+            vec![vec![Some(utf16("sym_pad")), long(1_000)]],
+            2,
+            &mut rng,
+        );
+        let b0a = b0a_rel.batch(&b0a_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b0a.descs, 1) }.unwrap();
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => open_wanted(&mut driver),
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        assert_eq!(time_of(&outputs.take()[0][2]), 999);
+        outputs.end();
+        b0a.end();
+
+        // Batch 0b: warm forward sweep `1..65` populates `self.sweep` with 64 symbols via direct
+        // frame gather (no `HeldRows` growth).
+        let b0b_rows: Vec<Row> = (0..64usize)
+            .map(|i| vec![Some(utf16(&format!("sym{i:02}"))), long(1_001 + i as i64)])
+            .collect();
+        let b0b_rel = Relation::new(vec![SqlType::SYMBOL, MICRO], b0b_rows, 3, &mut rng);
+        let b0b = b0b_rel.batch(&b0b_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b0b.descs, 64) }.unwrap();
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => open_wanted(&mut driver),
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let rows0 = outputs.take();
+        assert_eq!(rows0.len(), 64);
+        for (i, row) in rows0.iter().enumerate() {
+            assert_eq!(time_of(&row[2]), 100 + i as i64);
+        }
+        outputs.end();
+        b0b.end();
+
+        // Batch 1: 2 sparse rows spanning 1_990 rows (> 2 * SWEEP_MAX_RATIO = 32) cross Frame 0 ->
+        // Frame 1. Zero-headroom RSS forces `flush_sweep_to_track()` to OOM inside `reach(1)`,
+        // then Frame 1 runs `run_sparse_symbol_scan` and calls `self.track.latest` for `sym05`.
+        let b1_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO],
+            vec![
+                vec![Some(utf16("sym05")), long(10_010)],
+                vec![Some(utf16("sym06")), long(12_000)],
+            ],
+            4,
+            &mut rng,
+        );
+        let b1 = b1_rel.batch(&b1_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b1.descs, 2) }.unwrap();
+        tas.set_mem_rss_limit(tas.rss_mem_used());
+        let first_step = unsafe { driver.next(&table, outputs.batch()) }.unwrap();
+        assert_eq!(first_step, Progress::NeedsInput);
+        assert_eq!(driver.search().wanted(), 1);
+        tas.set_mem_rss_limit(usize::MAX);
+
+        open_wanted(&mut driver);
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => open_wanted(&mut driver),
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let rows1 = outputs.take();
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(time_of(&rows1[0][2]), 105);
+        assert_eq!(time_of(&rows1[1][2]), 106);
+        outputs.end();
+        b1.end();
+        driver.search().close_frame();
+        f0_batch.end();
+        f1_batch.end();
+        drop((driver, outputs, table, table_spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // 1b. Non-SYMBOL LONG key hitting `settle()` on Frame 1 after `flush_sweep_to_track()` OOM.
+    {
+        let mut right_rows = Vec::with_capacity(65 + 2_048);
+        right_rows.push(vec![long(999), long(1_000), long(9_999)]);
+        for i in 0..64usize {
+            right_rows.push(vec![
+                long(i as i64),
+                long(1_001 + i as i64),
+                long(200 + i as i64),
+            ]);
+        }
+        for i in 0..2_048usize {
+            right_rows.push(vec![long(999), long(10_000 + i as i64), long(9_999)]);
+        }
+        let right_rel = Relation::new(
+            vec![SqlType::LONG, MICRO, SqlType::LONG],
+            right_rows,
+            10,
+            &mut rng,
+        );
+        let frame_descs = [
+            FrameDesc {
+                first_time: 1_000,
+                last_time: 1_064,
+                rows: 65,
+                is_exact: 1,
+            },
+            FrameDesc {
+                first_time: 10_000,
+                last_time: 12_047,
+                rows: 2_048,
+                is_exact: 1,
+            },
+        ];
+        let table = unsafe { Table::new(&frame_descs, &[], alloc) }.unwrap();
+        let f0_batch = right_rel.batch(&right_rel.rows[0..65], &mut rng);
+        let f1_batch = right_rel.batch(&right_rel.rows[65..65 + 2_048], &mut rng);
+        let f0_times: Vec<i64> = right_rel.rows[0..65]
+            .iter()
+            .map(|r| time_of(&r[1]))
+            .collect();
+        let f1_times: Vec<i64> = right_rel.rows[65..65 + 2_048]
+            .iter()
+            .map(|r| time_of(&r[1]))
+            .collect();
+        let f0_vals: Vec<i64> = right_rel.rows[0..65]
+            .iter()
+            .map(|r| time_of(&r[2]))
+            .collect();
+        let f1_vals: Vec<i64> = right_rel.rows[65..65 + 2_048]
+            .iter()
+            .map(|r| time_of(&r[2]))
+            .collect();
+        let mut f0_descs = f0_batch.descs.clone();
+        f0_descs[1] = dense(MICRO, &f0_times);
+        f0_descs[2] = dense(SqlType::LONG, &f0_vals);
+        let mut f1_descs = f1_batch.descs.clone();
+        f1_descs[1] = dense(MICRO, &f1_times);
+        f1_descs[2] = dense(SqlType::LONG, &f1_vals);
+        let lasting = [1u8; 3];
+
+        let table_spec = Arc::try_new_in(
+            TableSpec::new(
+                TableParts {
+                    output: &[(2, SqlType::LONG)],
+                    time: (1, MICRO),
+                    keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: false }],
+                    left_keys: &[0],
+                    right_keys: &[0],
+                    check: None,
+                    is_filtered: false,
+                },
+                alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let parts = AsofParts {
+            nearest: Nearest::NotAfter,
+            time: (1, MICRO),
+            before: Reach::Constant(0),
+            tolerance: None,
+            check: None,
+        };
+        let mut driver = TableAsofDriver::new(&table_spec, &parts, None, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+
+        let open_wanted = |driver: &mut TableAsofDriver| {
+            let (descs, rows) = match driver.search().wanted() {
+                0 => (&f0_descs[..], 65),
+                1 => (&f1_descs[..], 2_048),
+                w => panic!("unexpected wanted frame {w}"),
+            };
+            unsafe {
+                driver
+                    .search()
+                    .open_frame(
+                        &table,
+                        FrameRows {
+                            columns: descs,
+                            rows,
+                            lasting: &lasting,
+                            passing: None,
+                            is_decided: true,
+                        },
+                    )
+                    .unwrap();
+            }
+        };
+
+        // Batch 0a: seed `self.sweep` at `origin = 1, pos = 1`.
+        let b0a_rel = Relation::new(
+            vec![SqlType::LONG, MICRO],
+            vec![vec![long(999), long(1_000)]],
+            11,
+            &mut rng,
+        );
+        let b0a = b0a_rel.batch(&b0a_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b0a.descs, 1) }.unwrap();
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => open_wanted(&mut driver),
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let _ = outputs.take();
+        outputs.end();
+        b0a.end();
+
+        // Batch 0b: warm forward sweep `1..65` populates 64 keys in `self.sweep`.
+        let b0b_rows: Vec<Row> = (0..64usize)
+            .map(|i| vec![long(i as i64), long(1_001 + i as i64)])
+            .collect();
+        let b0b_rel = Relation::new(vec![SqlType::LONG, MICRO], b0b_rows, 12, &mut rng);
+        let b0b = b0b_rel.batch(&b0b_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b0b.descs, 64) }.unwrap();
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => open_wanted(&mut driver),
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        assert_eq!(outputs.take().len(), 64);
+        outputs.end();
+        b0b.end();
+
+        // Batch 1: 2 sparse LONG rows spanning 1_990 rows (> 2 * SWEEP_MAX_RATIO = 32) cross
+        // Frame 0 -> Frame 1 -> `flush_sweep_to_track()` OOMs inside `reach(1)`, then Frame 1
+        // falls back directly to backward search + `settle()` -> `track.latest`.
+        let b1_rel = Relation::new(
+            vec![SqlType::LONG, MICRO],
+            vec![vec![long(7), long(10_010)], vec![long(8), long(12_000)]],
+            13,
+            &mut rng,
+        );
+        let b1 = b1_rel.batch(&b1_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b1.descs, 2) }.unwrap();
+        tas.set_mem_rss_limit(tas.rss_mem_used());
+        let first_step = unsafe { driver.next(&table, outputs.batch()) }.unwrap();
+        assert_eq!(first_step, Progress::NeedsInput);
+        assert_eq!(driver.search().wanted(), 1);
+        tas.set_mem_rss_limit(usize::MAX);
+
+        open_wanted(&mut driver);
+        loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => open_wanted(&mut driver),
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        let rows1 = outputs.take();
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(time_of(&rows1[0][2]), 207);
+        assert_eq!(time_of(&rows1[1][2]), 208);
+        outputs.end();
+        b1.end();
+        driver.search().close_frame();
+        f0_batch.end();
+        f1_batch.end();
+        drop((driver, outputs, table, table_spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}
+
+#[test]
+fn flush_sweep_oom_preserves_track_next_first_preventing_future_rows() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xF105_0002);
+
+    // Frame 0 (`ts = 1_000..1_064`, 65 rows): row 0 padding, rows 1..65 keys `0..64` (`100 + k`).
+    // Frame 1 (`ts = 10_000..19_756`, 392 rows):
+    //   - row 135 (`ts = 19_500`): key `7`, payload `777` (future relative to `ts = 15_000`).
+    //   - rows 136..392 (`ts = 19_501..19_756`, 256 rows > FIRST_BLOCK + 2*FIRST_BLOCK = 192):
+    //     padding key `999`, so backward search for key `3` from `ts = 20_000` activates
+    //     `learns_before` BEFORE crossing row 135 and learns key `7` at `ts = 19_500`.
+    let mut right_rows = Vec::with_capacity(65 + 392);
+    right_rows.push(vec![long(999), long(1_000), long(9_999)]);
+    for i in 0..64usize {
+        right_rows.push(vec![
+            long(i as i64),
+            long(1_001 + i as i64),
+            long(100 + i as i64),
+        ]);
+    }
+    for i in 0..135usize {
+        right_rows.push(vec![long(999), long(10_000 + i as i64 * 50), long(9_999)]);
+    }
+    right_rows.push(vec![long(7), long(19_500), long(777)]);
+    for i in 0..256usize {
+        right_rows.push(vec![long(999), long(19_501 + i as i64), long(9_999)]);
+    }
+    let right_rel = Relation::new(
+        vec![SqlType::LONG, MICRO, SqlType::LONG],
+        right_rows,
+        20,
+        &mut rng,
+    );
+    let frame_descs = [
+        FrameDesc {
+            first_time: 1_000,
+            last_time: 1_064,
+            rows: 65,
+            is_exact: 1,
+        },
+        FrameDesc {
+            first_time: 10_000,
+            last_time: 19_756,
+            rows: 392,
+            is_exact: 1,
+        },
+    ];
+    let table = unsafe { Table::new(&frame_descs, &[], alloc) }.unwrap();
+    let f0_batch = right_rel.batch(&right_rel.rows[0..65], &mut rng);
+    let f1_batch = right_rel.batch(&right_rel.rows[65..65 + 392], &mut rng);
+    let f0_times: Vec<i64> = right_rel.rows[0..65]
+        .iter()
+        .map(|r| time_of(&r[1]))
+        .collect();
+    let f1_times: Vec<i64> = right_rel.rows[65..65 + 392]
+        .iter()
+        .map(|r| time_of(&r[1]))
+        .collect();
+    let f0_vals: Vec<i64> = right_rel.rows[0..65]
+        .iter()
+        .map(|r| time_of(&r[2]))
+        .collect();
+    let f1_vals: Vec<i64> = right_rel.rows[65..65 + 392]
+        .iter()
+        .map(|r| time_of(&r[2]))
+        .collect();
+    let mut f0_descs = f0_batch.descs.clone();
+    f0_descs[1] = dense(MICRO, &f0_times);
+    f0_descs[2] = dense(SqlType::LONG, &f0_vals);
+    let mut f1_descs = f1_batch.descs.clone();
+    f1_descs[1] = dense(MICRO, &f1_times);
+    f1_descs[2] = dense(SqlType::LONG, &f1_vals);
+    let lasting = [1u8; 3];
+
+    let table_spec = Arc::try_new_in(
+        TableSpec::new(
+            TableParts {
+                output: &[(2, SqlType::LONG)],
+                time: (1, MICRO),
+                keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: false }],
+                left_keys: &[0],
+                right_keys: &[0],
+                check: None,
+                is_filtered: false,
+            },
+            alloc,
+        )
+        .unwrap(),
+        alloc.clone(),
+    )
+    .unwrap();
+    let parts = AsofParts {
+        nearest: Nearest::NotAfter,
+        time: (1, MICRO),
+        before: Reach::Constant(0),
+        tolerance: None,
+        check: None,
+    };
+    let mut driver = TableAsofDriver::new(&table_spec, &parts, None, alloc).unwrap();
+    let mut outputs = Outputs::new(alloc);
+
+    let run_to_output = |driver: &mut TableAsofDriver, outputs: &mut Outputs| loop {
+        match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+            Progress::HasOutput => break,
+            Progress::NeedsInput => {
+                let (descs, rows) = match driver.search().wanted() {
+                    0 => (&f0_descs[..], 65),
+                    1 => (&f1_descs[..], 392),
+                    w => panic!("unexpected wanted frame {w}"),
+                };
+                unsafe {
+                    driver
+                        .search()
+                        .open_frame(
+                            &table,
+                            FrameRows {
+                                columns: descs,
+                                rows,
+                                lasting: &lasting,
+                                passing: None,
+                                is_decided: true,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            other => panic!("unexpected progress {other:?}"),
+        }
+    };
+
+    // Batch 0a + 0b: warm sweep populates 64 keys on Frame 0 while `HeldRows` stays tiny.
+    let b0a_rel = Relation::new(
+        vec![SqlType::LONG, MICRO],
+        vec![vec![long(999), long(1_000)]],
+        21,
+        &mut rng,
+    );
+    let b0a = b0a_rel.batch(&b0a_rel.rows, &mut rng);
+    unsafe { driver.begin(&table, &b0a.descs, 1) }.unwrap();
+    run_to_output(&mut driver, &mut outputs);
+    let _ = outputs.take();
+    outputs.end();
+    b0a.end();
+
+    let b0b_rows: Vec<Row> = (0..64usize)
+        .map(|i| vec![long(i as i64), long(1_001 + i as i64)])
+        .collect();
+    let b0b_rel = Relation::new(vec![SqlType::LONG, MICRO], b0b_rows, 22, &mut rng);
+    let b0b = b0b_rel.batch(&b0b_rel.rows, &mut rng);
+    unsafe { driver.begin(&table, &b0b.descs, 64) }.unwrap();
+    run_to_output(&mut driver, &mut outputs);
+    assert_eq!(outputs.take().len(), 64);
+    outputs.end();
+    b0b.end();
+
+    // Batch 1 (`ts = 20_000`, key `3`): crosses Frame 0 -> Frame 1 with zero-headroom RSS so
+    // `flush_sweep_to_track()` deterministically OOMs inside `reach(1)`. After lifting RSS,
+    // Frame 1 backward search learns `(key = 7, ts = 19_500, payload = 777)` and returns `103`.
+    let b1_rel = Relation::new(
+        vec![SqlType::LONG, MICRO],
+        vec![vec![long(3), long(20_000)]],
+        23,
+        &mut rng,
+    );
+    let b1 = b1_rel.batch(&b1_rel.rows, &mut rng);
+    unsafe { driver.begin(&table, &b1.descs, 1) }.unwrap();
+    tas.set_mem_rss_limit(tas.rss_mem_used());
+    let step = unsafe { driver.next(&table, outputs.batch()) }.unwrap();
+    assert_eq!(step, Progress::NeedsInput);
+    assert_eq!(driver.search().wanted(), 1);
+    tas.set_mem_rss_limit(usize::MAX);
+    unsafe {
+        driver
+            .search()
+            .open_frame(
+                &table,
+                FrameRows {
+                    columns: &f1_descs,
+                    rows: 392,
+                    lasting: &lasting,
+                    passing: None,
+                    is_decided: true,
+                },
+            )
+            .unwrap();
+    }
+    run_to_output(&mut driver, &mut outputs);
+    let rows1 = outputs.take();
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(time_of(&rows1[0][2]), 103);
+    outputs.end();
+    b1.end();
+
+    // Batch 2 (earlier timestamp `ts = 15_000`, key `7`): `track.next_first()` MUST remain
+    // `20_000` so `15_000 < 20_000` forgets the learned `19_500` row and returns Frame 0's `107`.
+    let b2_rel = Relation::new(
+        vec![SqlType::LONG, MICRO],
+        vec![vec![long(7), long(15_000)]],
+        24,
+        &mut rng,
+    );
+    let b2 = b2_rel.batch(&b2_rel.rows, &mut rng);
+    unsafe { driver.begin(&table, &b2.descs, 1) }.unwrap();
+    run_to_output(&mut driver, &mut outputs);
+    let rows2 = outputs.take();
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(
+        time_of(&rows2[0][2]),
+        107,
+        "returned future row from ts=19_500 after flush_sweep_to_track OOM"
+    );
+    outputs.end();
+    b2.end();
+
+    driver.search().close_frame();
+    f0_batch.end();
+    f1_batch.end();
+    drop((driver, outputs, table, table_spec));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn flush_sweep_oom_reclaims_prior_notes_and_texts_across_batches() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xF105_0003);
+
+    // 3 frames with non-lasting VARCHAR payloads:
+    // - Frame 0: 601 rows (row 0 padding + 600 keys `k0000..k0599`, 64-byte VARCHARs).
+    // - Frame 1: 901 rows (row 0 padding + 900 keys `k0000..k0899`, 128-byte VARCHARs).
+    //   `b1b` queries only 100 rows spanning Frame 1 (`span = 900 <= 100 * 16`), so `HeldRows`
+    //   only holds Frame 0's 600 `Use::Notes` + 100 `Use::Search` (`free` after `b2.begin()` has
+    //   only 100 slots), while `self.sweep` accumulates all 900 keys of Frame 1!
+    // - Frame 2: 601 rows (row 0 padding + 600 keys `k0000..k0599`, 64-byte VARCHARs).
+    // On Frame 1 -> Frame 2, `flush_sweep_to_track()` tries to flush 900 keys (> COPIED = 512)
+    // with only 100 free slots: clamping RSS guarantees OOM mid-flush (testing both pre-COPIED
+    // `extra = 0` and post-COPIED `extra = 80_000` after the first 512-row `copy_taken`), then
+    // Batch 2 matches & notes a row on Frame 2, and Batch 3 runs `HeldRows::begin()`, which MUST
+    // reclaim all 600+ demoted `Use::Notes` slots and compact their dropped VARCHAR text arenas.
+    const F0_KEYS: usize = 600;
+    const F1_KEYS: usize = 900;
+    const F2_KEYS: usize = 600;
+    const F0_ROWS: usize = F0_KEYS + 1;
+    const F1_ROWS: usize = F1_KEYS + 1;
+    const F2_ROWS: usize = F2_KEYS + 1;
+
+    let payload = |frame: usize, k: usize| -> Vec<u8> {
+        if frame == 1 {
+            format!(
+                "frame{frame}_key{k:04}_wide_payload_0123456789abcdef_0123456789abcdef_\
+                 0123456789abcdef_0123456789abcdef_0123456789abcdef"
+            )
+            .into_bytes()
+        } else {
+            format!("frame{frame}_key{k:04}_payload_padding_0123456789_abcdef0123456789")
+                .into_bytes()
+        }
+    };
+    let mut right_rows = Vec::with_capacity(F0_ROWS + F1_ROWS + F2_ROWS);
+    for (frame, keys) in [(0usize, F0_KEYS), (1, F1_KEYS), (2, F2_KEYS)] {
+        let base_ts = (frame as i64 + 1) * 10_000;
+        right_rows.push(vec![
+            Some(utf16("k_pad")),
+            long(base_ts),
+            Some(b"pad".to_vec()),
+        ]);
+        for k in 0..keys {
+            right_rows.push(vec![
+                Some(utf16(&format!("k{k:04}"))),
+                long(base_ts + 1 + k as i64),
+                Some(payload(frame, k)),
+            ]);
+        }
+    }
+    let right_rel = Relation::new(
+        vec![SqlType::SYMBOL, MICRO, SqlType::VARCHAR],
+        right_rows,
+        30,
+        &mut rng,
+    );
+    let frame_descs = [
+        FrameDesc {
+            first_time: 10_000,
+            last_time: 10_000 + F0_KEYS as i64,
+            rows: F0_ROWS as u64,
+            is_exact: 1,
+        },
+        FrameDesc {
+            first_time: 20_000,
+            last_time: 20_000 + F1_KEYS as i64,
+            rows: F1_ROWS as u64,
+            is_exact: 1,
+        },
+        FrameDesc {
+            first_time: 30_000,
+            last_time: 30_000 + F2_KEYS as i64,
+            rows: F2_ROWS as u64,
+            is_exact: 1,
+        },
+    ];
+    let f0_slice = &right_rel.rows[0..F0_ROWS];
+    let f1_slice = &right_rel.rows[F0_ROWS..F0_ROWS + F1_ROWS];
+    let f2_slice = &right_rel.rows[F0_ROWS + F1_ROWS..F0_ROWS + F1_ROWS + F2_ROWS];
+    let f0_batch = right_rel.batch(f0_slice, &mut rng);
+    let f1_batch = right_rel.batch(f1_slice, &mut rng);
+    let f2_batch = right_rel.batch(f2_slice, &mut rng);
+    let times_of = |slice: &[Row]| slice.iter().map(|r| time_of(&r[1])).collect::<Vec<_>>();
+    let syms_of = |slice: &[Row]| -> Vec<i32> {
+        let dict = right_rel.dictionaries[0].as_ref().unwrap();
+        slice
+            .iter()
+            .map(|r| dict.key(r[0].as_ref().unwrap()).unwrap())
+            .collect()
+    };
+    let f0_syms = syms_of(f0_slice);
+    let f1_syms = syms_of(f1_slice);
+    let f2_syms = syms_of(f2_slice);
+    let sym_addr = right_rel.dictionaries[0].as_ref().unwrap().address();
+    let f0_times = times_of(f0_slice);
+    let f1_times = times_of(f1_slice);
+    let f2_times = times_of(f2_slice);
+    let mut f0_descs = f0_batch.descs.clone();
+    f0_descs[0] = dense(SqlType::SYMBOL, &f0_syms);
+    f0_descs[0].symbols = sym_addr;
+    f0_descs[1] = dense(MICRO, &f0_times);
+    let mut f1_descs = f1_batch.descs.clone();
+    f1_descs[0] = dense(SqlType::SYMBOL, &f1_syms);
+    f1_descs[0].symbols = sym_addr;
+    f1_descs[1] = dense(MICRO, &f1_times);
+    let mut f2_descs = f2_batch.descs.clone();
+    f2_descs[0] = dense(SqlType::SYMBOL, &f2_syms);
+    f2_descs[0].symbols = sym_addr;
+    f2_descs[1] = dense(MICRO, &f2_times);
+    // Column 2 (VARCHAR) is non-lasting (`0`) so `KeptRows` copies VARCHAR texts into its arena.
+    let lasting = [1u8, 1u8, 0u8];
+
+    // Run twice: `extra = 0` OOMs on slot 101 (pre-COPIED), `extra = 80_000` allows the first
+    // `COPIED = 512` rows to copy into `HeldRows` and OOMs before completing all 900 keys.
+    for extra in [0usize, 80_000] {
+        let table = unsafe { Table::new(&frame_descs, &[right_rel.symbol_map(0)], alloc) }.unwrap();
+        let table_spec = Arc::try_new_in(
+            TableSpec::new(
+                TableParts {
+                    output: &[(2, SqlType::VARCHAR)],
+                    time: (1, MICRO),
+                    keys: &[KeyPart { ty: SqlType::SYMBOL, is_null_equal: false }],
+                    left_keys: &[0],
+                    right_keys: &[0],
+                    check: None,
+                    is_filtered: false,
+                },
+                alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let parts = AsofParts {
+            nearest: Nearest::NotAfter,
+            time: (1, MICRO),
+            before: Reach::Constant(0),
+            tolerance: None,
+            check: None,
+        };
+        let mut driver = TableAsofDriver::new(&table_spec, &parts, None, alloc).unwrap();
+        let mut outputs = Outputs::new(alloc);
+
+        let run_to_output = |driver: &mut TableAsofDriver, outputs: &mut Outputs| loop {
+            match unsafe { driver.next(&table, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => break,
+                Progress::NeedsInput => {
+                    let (descs, rows) = match driver.search().wanted() {
+                        0 => (&f0_descs[..], F0_ROWS),
+                        1 => (&f1_descs[..], F1_ROWS),
+                        2 => (&f2_descs[..], F2_ROWS),
+                        w => panic!("unexpected wanted frame {w}"),
+                    };
+                    unsafe {
+                        driver
+                            .search()
+                            .open_frame(
+                                &table,
+                                FrameRows {
+                                    columns: descs,
+                                    rows,
+                                    lasting: &lasting,
+                                    passing: None,
+                                    is_decided: true,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected progress {other:?}"),
+            }
+        };
+
+        // Batch 0a + 0b: warm sweep populates Frame 0's 600 keys in `self.sweep`.
+        let b0a_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO],
+            vec![vec![Some(utf16("k_pad")), long(10_000)]],
+            31,
+            &mut rng,
+        );
+        let b0a = b0a_rel.batch(&b0a_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b0a.descs, 1) }.unwrap();
+        run_to_output(&mut driver, &mut outputs);
+        let _ = outputs.take();
+        outputs.end();
+        b0a.end();
+
+        let b0b_rows: Vec<Row> = (0..F0_KEYS)
+            .map(|k| vec![Some(utf16(&format!("k{k:04}"))), long(10_001 + k as i64)])
+            .collect();
+        let b0b_rel = Relation::new(vec![SqlType::SYMBOL, MICRO], b0b_rows, 32, &mut rng);
+        let b0b = b0b_rel.batch(&b0b_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b0b.descs, F0_KEYS) }.unwrap();
+        run_to_output(&mut driver, &mut outputs);
+        assert_eq!(outputs.take().len(), F0_KEYS);
+        outputs.end();
+        b0b.end();
+
+        // Batch 1a: crosses Frame 0 -> Frame 1, flushing Frame 0's 600 keys into `HeldRows` as
+        // `Use::Notes` (> 30 KiB VARCHARs).
+        let b1a_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO],
+            vec![vec![Some(utf16("k_pad")), long(20_000)]],
+            33,
+            &mut rng,
+        );
+        let b1a = b1a_rel.batch(&b1a_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b1a.descs, 1) }.unwrap();
+        run_to_output(&mut driver, &mut outputs);
+        let _ = outputs.take();
+        outputs.end();
+        b1a.end();
+
+        // Batch 1b: 100 targets spanning Frame 1 (`20_001..20_900`) sweep all 900 Frame 1 keys
+        // into `self.sweep` while only taking 100 rows into `HeldRows` (`Use::Search`).
+        let b1b_rows: Vec<Row> = (0..100usize)
+            .map(|i| {
+                let k = (i * F1_KEYS) / 100;
+                let ts = if i == 99 {
+                    20_000 + F1_KEYS as i64
+                } else {
+                    20_001 + k as i64
+                };
+                vec![Some(utf16(&format!("k{k:04}"))), long(ts)]
+            })
+            .collect();
+        let b1b_rel = Relation::new(vec![SqlType::SYMBOL, MICRO], b1b_rows, 34, &mut rng);
+        let b1b = b1b_rel.batch(&b1b_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b1b.descs, 100) }.unwrap();
+        assert!(
+            driver.search().kept().text_bytes() > 30_000,
+            "expected Frame 0 flush to retain >30 KiB VARCHAR notes after begin(), got {}",
+            driver.search().kept().text_bytes()
+        );
+        run_to_output(&mut driver, &mut outputs);
+        let rows1 = outputs.take();
+        assert_eq!(rows1.len(), 100);
+        assert_eq!(rows1[0][2], Some(payload(1, 0)));
+        outputs.end();
+        b1b.end();
+
+        // Batch 2: crosses Frame 1 -> Frame 2 with tight RSS (`+extra`) so `flush_sweep_to_track()`
+        // OOMs mid-flush while Frame 0's 600 `Use::Notes` (and, for `extra = 80_000`, the first
+        // `COPIED = 512` Frame 1 notes) reside in `HeldRows`. After lifting RSS, Batch 2 matches
+        // and notes `k0599` (last row of Frame 2) so only 1 key is noted on Frame 2.
+        let b2_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO],
+            vec![vec![Some(utf16("k0599")), long(30_000 + F2_KEYS as i64)]],
+            35,
+            &mut rng,
+        );
+        let b2 = b2_rel.batch(&b2_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b2.descs, 1) }.unwrap();
+        tas.set_mem_rss_limit(tas.rss_mem_used() + extra);
+        let step = unsafe { driver.next(&table, outputs.batch()) }.unwrap();
+        assert_eq!(step, Progress::NeedsInput);
+        assert_eq!(driver.search().wanted(), 2);
+        tas.set_mem_rss_limit(usize::MAX);
+        unsafe {
+            driver
+                .search()
+                .open_frame(
+                    &table,
+                    FrameRows {
+                        columns: &f2_descs,
+                        rows: F2_ROWS,
+                        lasting: &lasting,
+                        passing: None,
+                        is_decided: true,
+                    },
+                )
+                .unwrap();
+        }
+        run_to_output(&mut driver, &mut outputs);
+        let rows2 = outputs.take();
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0][2], Some(payload(2, F2_KEYS - 1)));
+        outputs.end();
+        b2.end();
+
+        // Batch 3: runs `HeldRows::begin()` (with `track.is_empty() == false`), which MUST free
+        // all 600+ demoted `Use::Notes` slots and compact dropped VARCHAR texts down to only
+        // the single newly noted key (`k0599`, ~58 bytes).
+        let b3_rel = Relation::new(
+            vec![SqlType::SYMBOL, MICRO],
+            vec![vec![Some(utf16("k0598")), long(30_000 + F2_KEYS as i64)]],
+            36,
+            &mut rng,
+        );
+        let b3 = b3_rel.batch(&b3_rel.rows, &mut rng);
+        unsafe { driver.begin(&table, &b3.descs, 1) }.unwrap();
+        run_to_output(&mut driver, &mut outputs);
+        let rows3 = outputs.take();
+        assert_eq!(rows3.len(), 1);
+        assert_eq!(rows3[0][2], Some(payload(2, F2_KEYS - 2)));
+        let text_bytes_after_reclaim = driver.search().kept().text_bytes();
+        assert!(
+            text_bytes_after_reclaim < 512,
+            "extra={extra}: dropped Use::Notes VARCHAR texts were orphaned ({text_bytes_after_reclaim} bytes retained)"
+        );
+        outputs.end();
+        b3.end();
+
+        driver.search().close_frame();
+        drop((driver, outputs, table, table_spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    f0_batch.end();
+    f1_batch.end();
+    f2_batch.end();
+    assert_eq!(tas.rss_mem_used(), 0);
 }

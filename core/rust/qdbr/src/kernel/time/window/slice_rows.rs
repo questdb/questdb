@@ -54,7 +54,7 @@ use crate::kernel::time::table::search::list_rows;
 use crate::kernel::time::table::slices::Slices;
 use crate::kernel::time::window::blocks::{Blocks, BLOCK};
 use crate::kernel::time::window::prefix::PrefixPlan;
-use crate::kernel::time::window::ranges::shares_rows;
+use crate::kernel::time::window::ranges::{shares_rows, KeyedOrderScratch};
 use crate::kernel::time::window::summary::{has_blocks, has_prefixes, BlockDriver};
 use crate::kernel::time::window::WindowSpec;
 use crate::kernel::BATCH_ROWS;
@@ -179,6 +179,8 @@ pub struct SliceRows {
     key_columns: AcVec<ColumnDesc>,
     kept: AcVec<u32>,
     selected: Option<Box<RowBatch, QdbAllocator>>,
+    /// Reusable scratch for checking keyed long-window `add_rising` sharing before building blocks.
+    keyed_order: KeyedOrderScratch,
     tier: Tier,
 }
 
@@ -217,8 +219,15 @@ impl Renew for SliceRows {
         } = self;
         spares.iter_mut().for_each(|own| own.renew(excess));
         renew_all(&mut [keys, places, counts, failed, errors, texts], excess);
-        let Self { columns, by_position, key_columns, kept, .. } = self;
-        renew_all(&mut [key_columns, kept], excess);
+        let Self {
+            columns,
+            by_position,
+            key_columns,
+            kept,
+            keyed_order,
+            ..
+        } = self;
+        renew_all(&mut [key_columns, kept, keyed_order], excess);
         for (own, described) in columns.iter_mut().zip(by_position.iter_mut()) {
             own.symbols = 0;
             renew_all(&mut [&mut own.reader, &mut own.values], excess);
@@ -288,6 +297,7 @@ impl SliceRows {
             key_columns: AcVec::new_in(allocator.clone()),
             kept: AcVec::new_in(allocator.clone()),
             selected: None,
+            keyed_order: KeyedOrderScratch::new(allocator),
             tier: Tier::detect(),
         };
         own.describe()?;
@@ -791,13 +801,20 @@ impl SliceRows {
                 .map(Range::len)
                 .filter(|&rows| rows >= 2 * BLOCK)
                 .sum();
-            let is_shared = || {
-                shares_rows(windows, true)
-                    && spec
-                        .block_calls()
-                        .all(|(_, call)| call.over_ranges().is_some())
+            let is_all_over_ranges = spec
+                .block_calls()
+                .all(|(_, call)| call.over_ranges().is_some());
+            let is_shared = if !is_all_over_ranges {
+                false
+            } else if shares_rows(windows, true) {
+                true
+            } else if spec.source.is_keyed() {
+                let left_keys = (self.keys.left(), self.keys.count());
+                self.keyed_order.try_order(windows, Some(left_keys), true)?
+            } else {
+                false
             };
-            if long_sum > self.rows && !is_shared() {
+            if long_sum > self.rows && !is_shared {
                 let fits = {
                     let allocator = self.by_position.allocator();
                     allocator.query_limit().is_none_or(|limit| {
@@ -878,6 +895,11 @@ impl SliceRows {
     /// [`SliceRows::begin_blocks`].
     pub fn blocks(&self) -> Option<&Blocks> {
         Some(&self.blocks)
+    }
+
+    /// Left-batch key numbers and total key count for keyed window reordering.
+    pub fn left_keys(&self) -> (&[u32], usize) {
+        (self.keys.left(), self.keys.count())
     }
 
     /// The positions of the rows of the key of each left row, none for a key without rows.

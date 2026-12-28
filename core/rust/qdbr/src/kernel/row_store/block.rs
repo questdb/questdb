@@ -308,6 +308,42 @@ impl RowArray {
         self.rows = kept;
     }
 
+    /// Copies row `from` into row `to`.
+    #[inline(always)]
+    pub fn copy_row(&mut self, from: usize, to: usize) {
+        assert!(from < self.rows && to < self.rows);
+        if from == to || self.stride == 0 {
+            return;
+        }
+        // SAFETY: both rows lie within `self.rows` and are distinct (`from != to`).
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.row(from) as *const u8,
+                self.row(to) as *mut u8,
+                self.stride,
+            );
+        }
+    }
+
+    /// Copies the contiguous rows in `from` to start at `to` (ranges may overlap).
+    #[inline(always)]
+    pub fn copy_range(&mut self, from: std::ops::Range<usize>, to: usize) {
+        assert!(from.start <= from.end && from.end <= self.rows);
+        let count = from.end - from.start;
+        assert!(to <= self.rows && count <= self.rows - to);
+        if count == 0 || from.start == to || self.stride == 0 {
+            return;
+        }
+        // SAFETY: both `[from.start..from.end]` and `[to..to + count]` lie within `self.rows`.
+        unsafe {
+            ptr::copy(
+                self.row(from.start) as *const u8,
+                self.row(to) as *mut u8,
+                count * self.stride,
+            );
+        }
+    }
+
     /// Drops the rows from the number `rows` on.
     pub fn truncate(&mut self, rows: usize) {
         self.rows = self.rows.min(rows);

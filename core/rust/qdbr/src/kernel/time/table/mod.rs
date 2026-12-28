@@ -130,7 +130,7 @@ impl TableAsofDriver {
         Ok(Self {
             spec: Arc::clone(spec),
             bounds: Bounds::new(parts, spec.time_type(), allocator)?,
-            keys: SearchKeys::new(spec.keys(), allocator)?,
+            keys: SearchKeys::new_for_table(spec.keys(), allocator)?,
             search,
             pairs,
             has_pairs: false,
@@ -186,6 +186,7 @@ impl TableAsofDriver {
         let most = if self.pairs.is_none()
             && self.search.is_rising()
             && (self.search.is_keyed() || self.search.is_filtered())
+            && self.columns.allocator().query_limit().is_some()
         {
             READ_ROWS
         } else {

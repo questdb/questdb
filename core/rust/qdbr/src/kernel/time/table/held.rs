@@ -89,6 +89,9 @@ pub struct HeldRows {
     selected: Option<Box<RowBatch, QdbAllocator>>,
     /// The bytes of the texts when the driver last dropped some.
     text_bytes: usize,
+    /// Whether [`HeldRows::discard_taken_and_notes`] demoted `Use::Notes` slots that are not in
+    /// `loose` and must be reclaimed on the next [`HeldRows::begin`].
+    has_dropped_notes: bool,
 }
 
 impl Renew for HeldRows {
@@ -105,8 +108,10 @@ impl Renew for HeldRows {
             can_gather_direct: _,
             selected,
             text_bytes,
+            has_dropped_notes,
         } = self;
         *text_bytes = 0;
+        *has_dropped_notes = false;
         if let Some(own) = selected {
             own.renew(excess);
             if excess.takes(size_of::<RowBatch>()) {
@@ -141,6 +146,7 @@ impl HeldRows {
             can_gather_direct,
             selected: None,
             text_bytes: 0,
+            has_dropped_notes: false,
         })
     }
 
@@ -162,17 +168,29 @@ impl HeldRows {
     pub fn begin(&mut self) -> KernelResult<()> {
         debug_assert!(self.is_copied());
         // Pre-reserve `free` before changing `uses` so OOM cannot orphan any slot.
-        let to_free = self
-            .loose
-            .iter()
-            .filter(|&&place| self.uses[place as usize] == Use::Search)
-            .count();
-        self.free.reserve(to_free)?;
-        for &place in self.loose.iter() {
-            let own = &mut self.uses[place as usize];
-            if *own == Use::Search {
-                *own = Use::None;
-                self.free.push(place)?;
+        if self.has_dropped_notes {
+            let to_free = self.uses.iter().filter(|&&own| own == Use::Search).count();
+            self.free.reserve(to_free)?;
+            self.has_dropped_notes = false;
+            for (place, own) in self.uses.iter_mut().enumerate() {
+                if *own == Use::Search {
+                    *own = Use::None;
+                    self.free.push(place as u32)?;
+                }
+            }
+        } else {
+            let to_free = self
+                .loose
+                .iter()
+                .filter(|&&place| self.uses[place as usize] == Use::Search)
+                .count();
+            self.free.reserve(to_free)?;
+            for &place in self.loose.iter() {
+                let own = &mut self.uses[place as usize];
+                if *own == Use::Search {
+                    *own = Use::None;
+                    self.free.push(place)?;
+                }
             }
         }
         // those that got free have none
@@ -200,6 +218,7 @@ impl HeldRows {
         self.places.clear();
         self.place_rows.clear();
         self.text_bytes = 0;
+        self.has_dropped_notes = false;
         self.rows.clear()
     }
 
@@ -223,6 +242,7 @@ impl HeldRows {
         self.free.reserve(len.saturating_sub(self.free.len()))?;
         self.uses.fill(Use::None);
         self.loose.clear();
+        self.has_dropped_notes = false;
         for &place in keep {
             if let Some(own) = self.uses.get_mut(place as usize) {
                 if *own == Use::None {
@@ -321,6 +341,21 @@ impl HeldRows {
         }
         self.taken.clear();
         self.places.clear();
+    }
+
+    /// Discards pending uncopied `taken` entries and demotes every `Use::Notes` slot to
+    /// `Use::Search` without allocating, so the next [`HeldRows::begin`] reclaims them while
+    /// preserving any `Use::Search` rows still referenced by an in-progress multi-part search.
+    pub fn discard_taken_and_notes(&mut self) {
+        for own in self.uses.iter_mut() {
+            if *own == Use::Notes {
+                *own = Use::Search;
+            }
+        }
+        self.taken.clear();
+        self.places.clear();
+        self.has_dropped_notes = true;
+        self.text_bytes = 0;
     }
 
     /// Copies only `Use::Notes` rows from `taken` into `rows`, freeing `Use::Search`-only places
@@ -510,6 +545,71 @@ mod tests {
         assert_eq!(held.loose.len(), loose_len);
 
         tas.set_tracker_limit(0);
+        drop((frame, held));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn discard_taken_and_notes_demotes_and_reclaims_atomically_on_oom() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut held = HeldRows::new(&[(0, SqlType::LONG)], &[], false, &alloc).unwrap();
+        let frame = Frame::new(&alloc);
+
+        // Simulate 4 pre-existing `Use::Notes` slots from a prior batch (no longer in `loose`)
+        // plus 2 `Use::Search` slots from an in-progress multi-part search, plus 2 uncopied
+        // `taken` slots (`p6` noted, `p7` search).
+        for row in 0..4usize {
+            let p = unsafe { held.take(&frame, row) }.unwrap();
+            held.note(u32::MAX, p).unwrap();
+        }
+        held.taken.clear();
+        held.places.clear();
+        // `begin()` clears `loose` while keeping `0..4` as `Use::Notes`.
+        held.begin().unwrap();
+        assert!(held.loose.is_empty());
+        assert_eq!(held.uses[0..4], [Use::Notes; 4]);
+
+        // Multi-part `Use::Search` slots `4..6` and uncopied `taken` slots `6..8`.
+        let p4 = unsafe { held.take(&frame, 4) }.unwrap();
+        let p5 = unsafe { held.take(&frame, 5) }.unwrap();
+        held.taken.clear();
+        held.places.clear();
+        let p6 = unsafe { held.take(&frame, 6) }.unwrap();
+        let p7 = unsafe { held.take(&frame, 7) }.unwrap();
+        held.note(u32::MAX, p6).unwrap();
+        assert_eq!((p4, p5, p6, p7), (4, 5, 6, 7));
+
+        // Zero-allocation rollback: demotes all `Use::Notes` (`0..4` and `6`) to `Use::Search`,
+        // preserves `4..6`, clears `taken`/`places`, sets `has_dropped_notes`.
+        tas.set_tracker_limit(tas.tracker_used());
+        held.discard_taken_and_notes();
+        assert!(held.is_copied());
+        assert!(held.has_dropped_notes);
+        assert!(held.uses.iter().all(|&u| u == Use::Search));
+
+        // OOM in `begin()` while `free` has 0 capacity must stay atomic (keep `has_dropped_notes`
+        // true and leave all `uses` as `Use::Search`).
+        assert_eq!(held.free.capacity(), 0);
+        let err = held.begin().unwrap_err();
+        assert!(err.is_out_of_memory(), "expected OOM in begin, got {err}");
+        assert!(held.has_dropped_notes);
+        assert!(held.free.is_empty());
+        assert!(held.uses.iter().all(|&u| u == Use::Search));
+
+        // Lift limit, note a new slot `8`, then run `begin()`: `0..8` are reclaimed into `free`
+        // while newly noted `8` stays `Use::Notes` and `has_dropped_notes` clears.
+        tas.set_tracker_limit(0);
+        let p8 = unsafe { held.take(&frame, 8) }.unwrap();
+        held.note(u32::MAX, p8).unwrap();
+        held.taken.clear();
+        held.places.clear();
+        held.begin().unwrap();
+        assert!(!held.has_dropped_notes);
+        assert_eq!(held.free.len(), 8);
+        assert_eq!(held.uses[0..8], [Use::None; 8]);
+        assert_eq!(held.uses[8], Use::Notes);
+
         drop((frame, held));
         assert_eq!(tas.rss_mem_used(), 0);
     }

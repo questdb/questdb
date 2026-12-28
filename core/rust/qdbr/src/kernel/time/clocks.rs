@@ -50,6 +50,9 @@ pub struct Clocks {
 }
 
 impl Clocks {
+    /// Identity clock mapping when left and right use the same timestamp unit.
+    pub const SAME: Self = Self { is_left_coarse: false, is_right_coarse: false };
+
     /// The clocks of two TIMESTAMP columns.
     pub fn new(left: SqlType, right: SqlType) -> KernelResult<Self> {
         for ty in [left, right] {

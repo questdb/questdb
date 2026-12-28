@@ -90,8 +90,9 @@ use std::ops::{Deref, DerefMut};
 use std::simd::num::SimdUint;
 use std::simd::u8x16;
 use std::slice;
-use symbols::Translation;
-pub use symbols::{has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translator};
+pub use symbols::{
+    has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translation, Translator,
+};
 
 /// A column of a key.
 #[derive(Copy, Clone, Debug)]

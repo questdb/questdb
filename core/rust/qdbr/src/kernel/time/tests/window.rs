@@ -2839,3 +2839,200 @@ fn window_driver_and_ffi_reject_rows_exceeding_batch_rows() {
     drop((held_drv, held_side, side_drv, spec, right_spec));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn keyed_long_and_short_double_windows_match_oracle_with_special_floats_and_prevailing() {
+    let mut rng = StdRng::seed_from_u64(0xD00B_2026);
+    let calls = [
+        call(Function::CountStar, &[], SqlType::LONG),
+        call(Function::Count, &[1], SqlType::LONG),
+        call(Function::Sum, &[1], SqlType::DOUBLE),
+        call(Function::Avg, &[1], SqlType::DOUBLE),
+        call(Function::Min, &[1], SqlType::DOUBLE),
+        call(Function::Max, &[1], SqlType::DOUBLE),
+        call(Function::First, &[1], SqlType::DOUBLE),
+        call(Function::Last, &[1], SqlType::DOUBLE),
+    ];
+
+    // Exercise both long keyed DOUBLE windows (avg >= 200 rows -> keyed `add_rising` path,
+    // skipping segment-tree `Blocks` on sliced tables) and short windows (< BLOCK rows),
+    // with INCLUDE PREVAILING and EXCLUDE PREVAILING across SYMBOL, INT, and VARCHAR keys.
+    for key in [SqlType::SYMBOL, SqlType::INT, SqlType::VARCHAR] {
+        for &(before, after, right_rows, keys) in &[
+            (250i64, 0i64, 1_600usize, 4u64), // long keyed windows (~200+ rows/window)
+            (4, 2, 1_200, 10),                // short keyed windows (< BLOCK)
+        ] {
+            for has_prevailing in [false, true] {
+                let mut case = WindowCase::new(
+                    Some(key),
+                    SAME_UNIT,
+                    (200, right_rows, keys),
+                    &calls,
+                    &mut rng,
+                );
+                case.before = Reach::Constant(before);
+                case.after = Reach::Constant(after);
+                case.has_prevailing = has_prevailing;
+                case.most = 100;
+
+                // Strictly ascending timestamps and deterministic special DOUBLE values
+                // (NULL/NaN, -0.0, +0.0, subnormals, small/large finite values).
+                for (i, row) in case.right.relation.rows.iter_mut().enumerate() {
+                    row[1] = long(10_000 + i as i64);
+                    let val = match i % 11 {
+                        0 => f64::NAN,
+                        1 => -0.0,
+                        2 => 0.0,
+                        3 => f64::MIN_POSITIVE,
+                        4 => -1e-6,
+                        _ => ((i as i64 % 25) - 12) as f64 * 0.25,
+                    };
+                    row[3] = long(val.to_bits() as i64);
+                }
+                for (i, row) in case.left.rows.iter_mut().enumerate() {
+                    row[1] = long(10_000 + (i as i64) * (right_rows as i64 / 200));
+                }
+
+                // 1. Collected right side.
+                case.check(&mut rng);
+
+                // 2. Sliced table right side (also exercises ASOF forward sweep for prevailing).
+                let mut sliced = SlicedCase::new(case, false, &mut rng);
+                sliced.most = 100;
+                sliced.check(&mut rng);
+            }
+        }
+    }
+
+    // Exercise extreme finite values (`f64::MAX`, `f64::MIN`, `MIN_POSITIVE`, `-0.0`, `NaN`) on
+    // keyed long windows across Collected & Sliced table right sides, and separately verify
+    // QuestDB's `Numbers.isNull(double)` semantics for `+/-Inf` (treated as NULL by `Count`/`Min`/`Max`).
+    let extreme_calls = [
+        call(Function::CountStar, &[], SqlType::LONG),
+        call(Function::Count, &[1], SqlType::LONG),
+        call(Function::Min, &[1], SqlType::DOUBLE),
+        call(Function::Max, &[1], SqlType::DOUBLE),
+        call(Function::First, &[1], SqlType::DOUBLE),
+        call(Function::Last, &[1], SqlType::DOUBLE),
+    ];
+    let mut extreme_case = WindowCase::new(
+        Some(SqlType::SYMBOL),
+        SAME_UNIT,
+        (120, 1_200, 3),
+        &extreme_calls,
+        &mut rng,
+    );
+    extreme_case.before = Reach::Constant(300);
+    extreme_case.after = Reach::Constant(0);
+    extreme_case.has_prevailing = true;
+    for (i, row) in extreme_case.right.relation.rows.iter_mut().enumerate() {
+        row[1] = long(1_000 + i as i64);
+        let val = match i % 7 {
+            0 => f64::NAN,
+            1 => f64::MAX / 4.0,
+            2 => f64::MIN / 4.0,
+            3 => -0.0,
+            4 => f64::MIN_POSITIVE,
+            _ => (i % 13) as f64 - 6.0,
+        };
+        row[3] = long(val.to_bits() as i64);
+    }
+    for (i, row) in extreme_case.left.rows.iter_mut().enumerate() {
+        row[1] = long(1_000 + i as i64 * 10);
+    }
+    extreme_case.check(&mut rng);
+    let mut extreme_sliced = SlicedCase::new(extreme_case, false, &mut rng);
+    extreme_sliced.most = 120;
+    extreme_sliced.check(&mut rng);
+
+    // Explicitly verify `+/-Inf` on keyed long DOUBLE windows matches QuestDB's `!is_finite()` NULL rule.
+    {
+        let tas = TestAllocatorState::new();
+        let mut inf_case = WindowCase::new(
+            Some(SqlType::SYMBOL),
+            SAME_UNIT,
+            (60, 600, 2),
+            &[
+                call(Function::CountStar, &[], SqlType::LONG),
+                call(Function::Count, &[1], SqlType::LONG),
+                call(Function::Min, &[1], SqlType::DOUBLE),
+                call(Function::Max, &[1], SqlType::DOUBLE),
+            ],
+            &mut rng,
+        );
+        inf_case.before = Reach::Constant(200);
+        inf_case.after = Reach::Constant(0);
+        inf_case.has_prevailing = false;
+        for (i, row) in inf_case.right.relation.rows.iter_mut().enumerate() {
+            row[0] = value(SqlType::SYMBOL, (i % 2) as u64, false);
+            row[1] = long(1_000 + i as i64);
+            // Only rows with i % 4 == 3 are finite (value = 42.0); others are NaN, +Inf, -Inf.
+            let val = match i % 4 {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                _ => 42.0,
+            };
+            row[3] = long(val.to_bits() as i64);
+        }
+        for (i, row) in inf_case.left.rows.iter_mut().enumerate() {
+            row[0] = value(SqlType::SYMBOL, (i % 2) as u64, false);
+            row[1] = long(1_200 + i as i64 * 6);
+        }
+        let l_types = inf_case.left.types.clone();
+        let l_rows = std::mem::take(&mut inf_case.left.rows);
+        inf_case.left = Relation::new(l_types, l_rows, 1, &mut rng);
+        let r_types = inf_case.right.relation.types.clone();
+        let r_rows = std::mem::take(&mut inf_case.right.relation.rows);
+        inf_case.right.relation = Relation::new(r_types, r_rows, 2, &mut rng);
+        let mut sliced = SlicedCase::new(inf_case, false, &mut rng);
+        sliced.most = 60;
+        let (rows, has_failed, _) = sliced.run(&mut rng, &tas).unwrap();
+        assert!(!has_failed);
+        assert_eq!(rows.len(), 60);
+        for (idx, row) in rows.iter().enumerate() {
+            let count_star = time_of(&row[6]);
+            let count_finite = time_of(&row[7]);
+            let min_val = f64::from_bits(time_of(&row[8]) as u64);
+            let max_val = f64::from_bits(time_of(&row[9]) as u64);
+            assert!(
+                count_star >= 90,
+                "row {idx}: expected long window, got {count_star}"
+            );
+            if idx % 2 == 0 {
+                // Even key has only i % 4 == 0 (NaN) and i % 4 == 2 (-Inf) -> all NULL!
+                assert_eq!(count_finite, 0, "row {idx}: -Inf/NaN must be NULL");
+                assert!(min_val.is_nan() && max_val.is_nan());
+            } else {
+                // Odd key has i % 4 == 1 (+Inf, NULL) and i % 4 == 3 (42.0, finite).
+                assert!(count_finite > 0 && count_finite < count_star);
+                assert_eq!(min_val, 42.0);
+                assert_eq!(max_val, 42.0);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // OOM check on keyed long DOUBLE window (`KeyedOrderScratch` + `add_shared_ordered`).
+    let mut oom_case = WindowCase::new(
+        Some(SqlType::SYMBOL),
+        SAME_UNIT,
+        (80, 600, 4),
+        &calls[..6],
+        &mut rng,
+    );
+    oom_case.before = Reach::Constant(200);
+    oom_case.after = Reach::Constant(0);
+    oom_case.has_prevailing = true;
+    for (i, row) in oom_case.right.relation.rows.iter_mut().enumerate() {
+        row[1] = long(5_000 + i as i64);
+    }
+    for (i, row) in oom_case.left.rows.iter_mut().enumerate() {
+        row[1] = long(5_000 + i as i64 * 7);
+    }
+    let oom_sliced = SlicedCase::new(oom_case, false, &mut rng);
+    breach_everywhere(|tas| {
+        let mut r = StdRng::seed_from_u64(0xD00B_2027);
+        oom_sliced.run(&mut r, tas).map(|_| ())
+    });
+}

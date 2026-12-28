@@ -297,7 +297,7 @@ impl HorizonDriver {
         for (at, (side, _)) in spec.sides.iter().enumerate() {
             keys.push(match side {
                 HorizonSide::Table(table) if spec.key_sides[at] == at => {
-                    Some(SearchKeys::new(table.keys(), allocator)?)
+                    Some(SearchKeys::new_for_table(table.keys(), allocator)?)
                 }
                 _ => None,
             })?;

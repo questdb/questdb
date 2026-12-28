@@ -54,18 +54,52 @@ use crate::kernel::sort::run::{sort_run, KeyOrder, Loop, Scratch};
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::kept::{dense_fixed_src, KeptRows, NO_ROW};
 use crate::kernel::time::lookup::RowCheck;
-use crate::kernel::time::search::{count_all, is_ascending};
+use crate::kernel::time::search::{
+    count_all, count_all_in_place, count_through_tiered, is_ascending,
+};
 use crate::kernel::time::table::frames::{Frame, FrameRows, Passing, Place, Table};
 use crate::kernel::time::table::held::HeldRows;
-use crate::kernel::time::table::keys::{SearchKeys, TableKeySpec, READ_ROWS};
+use crate::kernel::time::table::keys::{
+    dense_symbol_slice, DirectSymbolInfo, SearchKeys, TableKeySpec, NULL_SYMBOL_CODE, READ_ROWS,
+};
 use crate::kernel::time::table::track::Track;
 use crate::kernel::time::table::waiting::Waiting;
 use crate::kernel::time::SIGN;
 use alloc_checked::claim::Claim;
+use std::hint::select_unpredictable;
 use std::ops::Range;
-use std::simd::u32x8;
+use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdInt, SimdUint};
+use std::simd::{i64x8, u32x16, u32x8, u64x8, Mask};
 use std::sync::Arc;
 use std::{mem, slice};
+
+/// Maximum right-rows-per-target ratio for the dense forward sweep.
+const SWEEP_MAX_RATIO: usize = 16;
+
+/// Maximum span (right rows) for the high-cardinality direct-symbol forward sweep.
+const SWEEP_HIGH_CARD_MAX_SPAN: usize = if cfg!(test) { 1 << 14 } else { 1 << 19 };
+
+/// Minimum targets in the open frame before triggering the high-cardinality forward sweep.
+const SWEEP_HIGH_CARD_MIN_TARGETS: usize = 64;
+
+/// Maximum keys learned into `KeyMap` during a general (non-direct-symbol) forward sweep.
+const MAX_SWEEP_LEARN_KEYS: usize = if cfg!(test) { 512 } else { 1 << 16 };
+
+/// Maximum counting-sort bucket span for HORIZON JOIN place ordering.
+const HORIZON_CSORT_MAX_RANGE: usize = if cfg!(test) { 1 << 14 } else { 1 << 19 };
+
+/// Maximum counting-sort buckets per active HORIZON target.
+const HORIZON_CSORT_MAX_RATIO: usize = 8;
+
+/// Maximum symbol key count using the direct per-key deduplication table on non-direct sweeps.
+const MAX_DIRECT_KEY_PLACE: usize = 16_384;
+
+/// Maximum backward SIMD scan depth for sparse single-`SYMBOL` lookups with <= 4,096 symbols.
+const SPARSE_SCAN_SMALL_KEYS: usize = 4_096;
+
+/// Maximum backward SIMD scan depth for sparse single-`SYMBOL` lookups with > 4,096 symbols.
+const SPARSE_SCAN_LARGE_KEYS: usize = 512;
 
 /// The rows that a search reads at once after a jump. It doubles them up to [`READ_ROWS`]. With 10
 /// keys and a left row per 100 right ones a left row takes 400 ns when it begins with 16 rows,
@@ -200,6 +234,96 @@ impl MergeScratch {
     }
 }
 
+/// Deferred HORIZON JOIN group inputs and reusable counting-sort buffers.
+///
+/// Stores the compact `(V, K)` grid instead of materializing an `O(V * K log K)` loser-tree
+/// merge upfront. When the open frame holds all active targets with a dense place span,
+/// `TableSearch::try_horizon_csort` computes places offset-by-offset via `count_all`, orders
+/// targets in `O(V * K + range)` with counting sort, and sweeps forward once.
+struct PendingHorizon {
+    is_active: bool,
+    v_times: AcVec<i64>,
+    v_keys: AcVec<u32>,
+    /// Empty when every input left row is valid with no skipped leading NULLs.
+    v_orig_rows: AcVec<u32>,
+    offsets: AcVec<i64>,
+    clocks: Clocks,
+    base: usize,
+    first_time: i64,
+    next_first: i64,
+    min_ts: i64,
+    max_ts: i64,
+    // Counting-sort scratch buffers (reused across groups).
+    lane_times: AcVec<i64>,
+    lane_u64: AcVec<u64>,
+    lane_places: AcVec<u32>,
+    lane_starts: AcVec<u32>,
+    counts: AcVec<u32>,
+    ord_pairs: AcVec<u64>,
+    unresolved_pairs: AcVec<u64>,
+}
+
+impl Renew for PendingHorizon {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.is_active = false;
+        let Self {
+            v_times,
+            v_keys,
+            v_orig_rows,
+            offsets,
+            lane_times,
+            lane_u64,
+            lane_places,
+            lane_starts,
+            counts,
+            ord_pairs,
+            unresolved_pairs,
+            ..
+        } = self;
+        renew_all(
+            &mut [
+                v_times,
+                v_keys,
+                v_orig_rows,
+                offsets,
+                lane_times,
+                lane_u64,
+                lane_places,
+                lane_starts,
+                counts,
+                ord_pairs,
+                unresolved_pairs,
+            ],
+            excess,
+        );
+    }
+}
+
+impl PendingHorizon {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            is_active: false,
+            v_times: AcVec::new_in(allocator.clone()),
+            v_keys: AcVec::new_in(allocator.clone()),
+            v_orig_rows: AcVec::new_in(allocator.clone()),
+            offsets: AcVec::new_in(allocator.clone()),
+            clocks: Clocks::SAME,
+            base: 0,
+            first_time: i64::MIN,
+            next_first: i64::MIN,
+            min_ts: i64::MIN,
+            max_ts: i64::MIN,
+            lane_times: AcVec::new_in(allocator.clone()),
+            lane_u64: AcVec::new_in(allocator.clone()),
+            lane_places: AcVec::new_in(allocator.clone()),
+            lane_starts: AcVec::new_in(allocator.clone()),
+            counts: AcVec::new_in(allocator.clone()),
+            ord_pairs: AcVec::new_in(allocator.clone()),
+            unresolved_pairs: AcVec::new_in(allocator.clone()),
+        }
+    }
+}
+
 /// Reusable scratch buffers for monotone HORIZON JOIN target generation and K-way merging.
 /// Lazily boxed inside [`Targets`] so non-horizon callers pay zero heap allocations.
 struct HorizonScratch {
@@ -207,12 +331,22 @@ struct HorizonScratch {
     valid_keys: AcVec<u32>,
     valid_rows: AcVec<u32>,
     merge: MergeScratch,
+    pending: PendingHorizon,
 }
 
 impl Renew for HorizonScratch {
     fn renew(&mut self, excess: &mut Excess) {
-        let Self { valid_times, valid_keys, valid_rows, merge } = self;
-        renew_all(&mut [valid_times, valid_keys, valid_rows, merge], excess);
+        let Self {
+            valid_times,
+            valid_keys,
+            valid_rows,
+            merge,
+            pending,
+        } = self;
+        renew_all(
+            &mut [valid_times, valid_keys, valid_rows, merge, pending],
+            excess,
+        );
     }
 }
 
@@ -223,7 +357,122 @@ impl HorizonScratch {
             valid_keys: AcVec::new_in(allocator.clone()),
             valid_rows: AcVec::new_in(allocator.clone()),
             merge: MergeScratch::new(allocator),
+            pending: PendingHorizon::new(allocator),
         }
+    }
+}
+
+/// Reusable state for the dense forward sweep on an open unfiltered frame.
+///
+/// Tracks `latest[key] = frame_row` (or [`NO_ROW`]) for every right row in `[origin, pos)` of
+/// `frame`. Subsequent batches in the same frame resume at `pos` without re-reading earlier rows
+/// or copying intermediate rows into [`HeldRows`]. On a forward transition to a later frame,
+/// `TableSearch::flush_sweep_to_track` copies surviving `latest[key]` rows into [`HeldRows`] and
+/// records them in [`Track`].
+struct Sweep {
+    /// Open frame number that `latest` refers to, or `None` when inactive.
+    frame: Option<usize>,
+    /// First row in `frame` from which `latest` has been populated (frame-local).
+    origin: usize,
+    /// One past the last row in `frame` folded into `latest` (frame-local).
+    pos: usize,
+    /// Timestamp of row `pos - 1` when `pos > origin`, else `i64::MIN`.
+    last_time: i64,
+    /// `latest[key]` holds the latest frame-local row in `[origin, pos)` for `key`, or [`NO_ROW`].
+    /// Includes one trailing dummy sink slot so updates stay bounds-safe and branchless.
+    latest: AcVec<u32>,
+    /// Snapshot of `latest` at `r_next_first` for carrying HORIZON state across overlapping groups.
+    snap_latest: AcVec<u32>,
+    /// True when every right key in `[origin, pos)` was mapped (not capped/dropped).
+    is_complete: bool,
+    /// Direct-symbol metadata when `latest` is indexed directly by `DirectSymbol`.
+    direct: Option<DirectSymbolInfo>,
+    /// Scratch: chunk of right-frame key numbers for the general `KeyMap` forward sweep.
+    chunk_keys: AcVec<u32>,
+    /// Scratch: target indices (or `(target, lo)` pairs) unresolved after the forward or sparse pass.
+    unresolved: AcVec<u32>,
+    /// Scratch: per-unresolved lowered bound (`lo` in frame) for sparse scan handoff.
+    unresolved_lo: AcVec<u32>,
+    /// Scratch: packed `(frame_row << 32) | out_row` pairs for deduplicated `HeldRows` copies.
+    pairs: AcVec<u64>,
+    /// Scratch: per-key `(frame_row << 32) | held_place` deduplication cache for `!can_direct_frame`.
+    key_place: AcVec<u64>,
+    /// Scratch: sparse scan matched frame rows (`NO_ROW` when missed or out of tolerance).
+    sparse_matched: AcVec<u32>,
+}
+
+impl Renew for Sweep {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.clear();
+        let Self {
+            latest,
+            snap_latest,
+            chunk_keys,
+            unresolved,
+            unresolved_lo,
+            pairs,
+            key_place,
+            sparse_matched,
+            ..
+        } = self;
+        renew_all(
+            &mut [
+                latest,
+                snap_latest,
+                chunk_keys,
+                unresolved,
+                unresolved_lo,
+                pairs,
+                key_place,
+                sparse_matched,
+            ],
+            excess,
+        );
+    }
+}
+
+impl Sweep {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            frame: None,
+            origin: 0,
+            pos: 0,
+            last_time: i64::MIN,
+            latest: AcVec::new_in(allocator.clone()),
+            snap_latest: AcVec::new_in(allocator.clone()),
+            is_complete: false,
+            direct: None,
+            chunk_keys: AcVec::new_in(allocator.clone()),
+            unresolved: AcVec::new_in(allocator.clone()),
+            unresolved_lo: AcVec::new_in(allocator.clone()),
+            pairs: AcVec::new_in(allocator.clone()),
+            key_place: AcVec::new_in(allocator.clone()),
+            sparse_matched: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.frame = None;
+        self.origin = 0;
+        self.pos = 0;
+        self.last_time = i64::MIN;
+        self.is_complete = false;
+        self.direct = None;
+    }
+
+    /// Ensures `latest` has at least `key_count + 1` slots (the last slot is the dummy sink),
+    /// clearing the previous dummy sink before growing so newly assigned keys never read stale data.
+    #[inline(always)]
+    fn ensure_latest_len(&mut self, key_count: usize) -> KernelResult<()> {
+        let needed = key_count + 1;
+        if self.latest.len() < needed {
+            if let Some(last) = self.latest.last_mut() {
+                *last = NO_ROW;
+            }
+            self.latest.resize(needed, NO_ROW)?;
+        }
+        Ok(())
     }
 }
 
@@ -370,14 +619,7 @@ impl Targets {
     ) -> KernelResult<()> {
         self.rows.clear();
         self.keys.clear();
-        if check.is_none()
-            && dispatch(
-                tier,
-                Loop(
-                    #[inline(always)]
-                    || all_count(keys, &self.through, first_time),
-                ),
-            )
+        if check.is_none() && dispatch(tier, AllCount { keys, through: &self.through, first_time })
         {
             return self.take_all(tier, keys, lanes, base);
         }
@@ -411,27 +653,21 @@ impl Targets {
         lanes: usize,
         base: usize,
     ) -> KernelResult<()> {
-        self.rows
-            .extend(base as u32..(base + self.through.len()) as u32)?;
+        let count = self.through.len();
+        self.rows.resize(count, 0)?;
+        dispatch(
+            tier,
+            FillIotaU32 { start: base as u32, out: &mut self.rows },
+        );
         if lanes == 1 {
             self.keys.extend_from_slice(keys)?;
         } else {
+            self.keys.reserve(count)?;
             for &key in keys {
                 self.keys.extend_with(lanes, key)?;
             }
         }
-        let through = &self.through[..];
-        let latest = #[inline(always)]
-        || {
-            let mut latest = i64::MIN;
-            let mut at = 0;
-            while at < through.len() {
-                latest = latest.max(through[at]);
-                at += lanes;
-            }
-            latest
-        };
-        self.next_first = dispatch(tier, Loop(latest));
+        self.next_first = dispatch(tier, MaxI64Stride { values: &self.through, step: lanes });
         Ok(())
     }
 
@@ -545,7 +781,7 @@ impl Targets {
             return Ok(());
         }
 
-        let all_valid = check.is_none() && keys.iter().all(|&key| key != NO_NUMBER);
+        let is_all_valid = check.is_none() && dispatch(tier, AllValidKeys { keys });
         let allocator = self.rows.allocator().clone();
         let scratch = match &mut self.horizon {
             Some(scratch) => scratch,
@@ -554,7 +790,7 @@ impl Targets {
                 allocator.clone(),
             )?),
         };
-        if !all_valid {
+        if !is_all_valid {
             scratch.valid_times.clear();
             scratch.valid_keys.clear();
             scratch.valid_rows.clear();
@@ -576,8 +812,8 @@ impl Targets {
             }
         }
 
-        let HorizonScratch { valid_times, valid_keys, valid_rows, merge } = &mut **scratch;
-        let v_times: &[i64] = if all_valid { times } else { valid_times };
+        let HorizonScratch { valid_times, valid_keys, valid_rows, merge, .. } = &mut **scratch;
+        let v_times: &[i64] = if is_all_valid { times } else { valid_times };
         if !is_ascending(tier, offsets) || !is_ascending(tier, v_times) {
             // Safe fallback for unsorted left timestamps: fill row-major bounds and sort generically.
             let total_bounds = times.len() * lanes;
@@ -604,35 +840,14 @@ impl Targets {
         }
 
         let v = v_times.len();
-        let v_keys: &[u32] = if all_valid { keys } else { valid_keys };
-        let v_rows: Option<&[u32]> = if all_valid { None } else { Some(valid_rows) };
+        let v_keys: &[u32] = if is_all_valid { keys } else { valid_keys };
+        let v_rows: Option<&[u32]> = if is_all_valid { None } else { Some(valid_rows) };
         self.next_first = eval_horizon_bound(v_times[v - 1], offsets[0], clocks);
 
-        // Choose lane-oriented vs row-oriented monotone runs:
-        // - Single row or single lane emits directly in O(G).
-        // - Disjoint lanes (wide-span offsets) or disjoint rows (sparse timestamps) emit in O(G).
-        // - Otherwise choose the smaller run count `min(K, V)` so merge height is `log(min(K, V))`.
-        let by_lanes = if lanes == 1 {
-            true
-        } else if v == 1 {
-            false
-        } else {
-            let lanes_disjoint = (0..lanes - 1).all(|lane| {
-                eval_horizon_bound(v_times[v - 1], offsets[lane], clocks)
-                    <= eval_horizon_bound(v_times[0], offsets[lane + 1], clocks)
-            });
-            if lanes_disjoint {
-                true
-            } else {
-                let rows_disjoint = (0..v - 1).all(|row| {
-                    eval_horizon_bound(v_times[row], offsets[lanes - 1], clocks)
-                        <= eval_horizon_bound(v_times[row + 1], offsets[0], clocks)
-                });
-                !rows_disjoint && lanes <= v
-            }
-        };
+        // Choose lane-oriented vs row-oriented monotone runs.
+        let is_by_lanes = is_horizon_by_lanes(v_times, offsets, clocks);
 
-        let result = if by_lanes {
+        let result = if is_by_lanes {
             build_horizon_by_lanes(
                 v_times,
                 v_keys,
@@ -690,22 +905,13 @@ impl Targets {
     /// Gives the targets that lie in a frame their places, given its times and the place of its
     /// first row. The cursor of the search is `near` rows behind that.
     fn place_in(&mut self, tier: Tier, times: &[i64], start: u64, near: usize) {
-        const PART: usize = 64;
         let through = &mut self.through[..self.placed];
         let first_time = times.first().copied().unwrap_or(i64::MAX);
         if through.last().is_none_or(|&time| time < first_time) {
             return;
         }
         let first = through.partition_point(|&time| time < first_time);
-        let mut near = near.min(times.len());
-        let mut places = [0; PART];
-        for own in through[first..].chunks_mut(PART) {
-            let places = &mut places[..own.len()];
-            near = count_all(tier, times, own, near, places);
-            for (own, place) in own.iter_mut().zip(places) {
-                *own = (start + *place) as i64;
-            }
-        }
+        count_all_in_place(tier, times, start, near, &mut through[first..]);
         self.placed = first;
     }
 
@@ -752,18 +958,348 @@ impl Targets {
     }
 }
 
-/// Whether each row has a key, and no bound lies before `first_time`.
+/// Checks whether every key in `keys` is valid (`!= NO_NUMBER`) using explicit `u32x16` SIMD.
+struct AllValidKeys<'a> {
+    keys: &'a [u32],
+}
+
 #[inline(always)]
-fn all_count(keys: &[u32], through: &[i64], first_time: i64) -> bool {
-    let mut have_keys = true;
-    for &key in keys {
-        have_keys &= key != NO_NUMBER;
+fn has_all_valid_keys_simd(keys: &[u32]) -> bool {
+    let no_v = u32x16::splat(NO_NUMBER);
+    let mut bad = Mask::<i32, 16>::splat(false);
+    let (chunks, tail) = keys.as_chunks::<16>();
+    for c in chunks {
+        bad |= u32x16::from_array(*c).simd_eq(no_v);
     }
-    let mut are_late = true;
-    for &time in through {
-        are_late &= time >= first_time;
+    !bad.any() && tail.iter().fold(true, |all, &k| all & (k != NO_NUMBER))
+}
+
+impl SimdTask for AllValidKeys<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        has_all_valid_keys_simd(self.keys)
     }
-    have_keys & are_late
+}
+
+/// Checks whether every left row has a valid key and every bound is `>= first_time` using
+/// explicit `u32x16` and `i64x8` SIMD masks.
+struct AllCount<'a> {
+    keys: &'a [u32],
+    through: &'a [i64],
+    first_time: i64,
+}
+
+impl SimdTask for AllCount<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        if !has_all_valid_keys_simd(self.keys) {
+            return false;
+        }
+        let first_v = i64x8::splat(self.first_time);
+        let mut early = Mask::<i64, 8>::splat(false);
+        let (chunks, tail) = self.through.as_chunks::<8>();
+        for c in chunks {
+            early |= i64x8::from_array(*c).simd_lt(first_v);
+        }
+        !early.any()
+            && tail
+                .iter()
+                .fold(true, |all, &t| all & (t >= self.first_time))
+    }
+}
+
+/// Fills `out` with `start, start + 1, ...` using explicit `u32x16` SIMD stores.
+struct FillIotaU32<'a> {
+    start: u32,
+    out: &'a mut [u32],
+}
+
+impl SimdTask for FillIotaU32<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let mut cur = u32x16::from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+            + u32x16::splat(self.start);
+        let step = u32x16::splat(16);
+        let (chunks, tail) = self.out.as_chunks_mut::<16>();
+        let base = self.start.wrapping_add((chunks.len() * 16) as u32);
+        for dst in chunks {
+            *dst = cur.to_array();
+            cur += step;
+        }
+        for (i, dst) in tail.iter_mut().enumerate() {
+            *dst = base.wrapping_add(i as u32);
+        }
+    }
+}
+
+/// Computes the maximum `i64` in `values` stepping by `step` (`>= 1`), using explicit `i64x8` SIMD
+/// when `step == 1`.
+struct MaxI64Stride<'a> {
+    values: &'a [i64],
+    step: usize,
+}
+
+impl SimdTask for MaxI64Stride<'_> {
+    type Output = i64;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> i64 {
+        if self.step == 1 {
+            let mut acc = i64x8::splat(i64::MIN);
+            let (chunks, tail) = self.values.as_chunks::<8>();
+            for c in chunks {
+                acc = acc.simd_max(i64x8::from_array(*c));
+            }
+            let mut latest = acc.reduce_max();
+            for &time in tail {
+                latest = latest.max(time);
+            }
+            latest
+        } else {
+            self.values
+                .iter()
+                .step_by(self.step)
+                .fold(i64::MIN, |latest, &time| latest.max(time))
+        }
+    }
+}
+
+/// Scans `data` backward for the last occurrence of `needle`, probing 16 elements first for
+/// short-distance hits and then striding backward 64 elements at a time with full-width SIMD.
+#[inline(always)]
+fn find_last_u32_simd(data: &[u32], needle: u32) -> Option<usize> {
+    let len = data.len();
+    let base = data.as_ptr();
+    let needle_v = u32x16::splat(needle);
+    let mut end = len;
+
+    // Probe the final 16 elements first so low-cardinality hits (e.g., 10 keys) touch 1 cache line.
+    if end >= 16 {
+        end -= 16;
+        // SAFETY: `end + 16 <= len`.
+        let v = unsafe { base.add(end).cast::<u32x16>().read_unaligned() };
+        let m = v.simd_eq(needle_v);
+        if m.any() {
+            let b = m.to_bitmask();
+            return Some(end + (63 - b.leading_zeros() as usize));
+        }
+    }
+
+    // 64-at-a-time backward stride: combine 4 masks before branching so misses do 1 horizontal check.
+    while end >= 64 {
+        end -= 64;
+        // SAFETY: `end + 64 <= len`.
+        let (m0, m1, m2, m3) = unsafe {
+            let p = base.add(end);
+            let v0 = p.cast::<u32x16>().read_unaligned();
+            let v1 = p.add(16).cast::<u32x16>().read_unaligned();
+            let v2 = p.add(32).cast::<u32x16>().read_unaligned();
+            let v3 = p.add(48).cast::<u32x16>().read_unaligned();
+            (
+                v0.simd_eq(needle_v),
+                v1.simd_eq(needle_v),
+                v2.simd_eq(needle_v),
+                v3.simd_eq(needle_v),
+            )
+        };
+        if (m0 | m1 | m2 | m3).any() {
+            let b3 = m3.to_bitmask();
+            if b3 != 0 {
+                return Some(end + 48 + (63 - b3.leading_zeros() as usize));
+            }
+            let b2 = m2.to_bitmask();
+            if b2 != 0 {
+                return Some(end + 32 + (63 - b2.leading_zeros() as usize));
+            }
+            let b1 = m1.to_bitmask();
+            if b1 != 0 {
+                return Some(end + 16 + (63 - b1.leading_zeros() as usize));
+            }
+            let b0 = m0.to_bitmask();
+            if b0 != 0 {
+                return Some(end + (63 - b0.leading_zeros() as usize));
+            }
+        }
+    }
+
+    while end >= 16 {
+        end -= 16;
+        // SAFETY: `end + 16 <= len`.
+        let v = unsafe { base.add(end).cast::<u32x16>().read_unaligned() };
+        let m = v.simd_eq(needle_v);
+        if m.any() {
+            let b = m.to_bitmask();
+            return Some(end + (63 - b.leading_zeros() as usize));
+        }
+    }
+
+    while end > 0 {
+        end -= 1;
+        // SAFETY: `end < len`.
+        if unsafe { *base.add(end) } == needle {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Scans a whole batch of sparse single-`SYMBOL` targets backward against `raw_right` inside a
+/// single [`SimdTask`] dispatch so AVX2/AVX-512 codegen compiles straight-line across all targets.
+struct SparseSymbolScan<'a, const HAS_AFTER: bool> {
+    raw_right: &'a [u32],
+    times: &'a [i64],
+    frame_start: u64,
+    info: DirectSymbolInfo,
+    places: &'a [i64],
+    keys: &'a [u32],
+    after: &'a [i64],
+    max_scan: usize,
+    /// Output matched frame-local row, or [`NO_ROW`] if missed/proven-none.
+    matched: &'a mut [u32],
+    /// Output lowered frame-local `lo` bound for unresolved targets, or `u32::MAX` when resolved.
+    unresolved_lo: &'a mut [u32],
+}
+
+impl<const HAS_AFTER: bool> SimdTask for SparseSymbolScan<'_, HAS_AFTER> {
+    /// `(rows_scanned, unresolved_count)`.
+    type Output = (u64, usize);
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> (u64, usize) {
+        let frame_rows = self.raw_right.len();
+        let mut scanned = 0u64;
+        let mut unresolved = 0usize;
+        for i in 0..self.places.len() {
+            let place = self.places[i] as u64;
+            let hi = (place.saturating_sub(self.frame_start) as usize).min(frame_rows);
+            if hi == 0 {
+                self.matched[i] = NO_ROW;
+                if self.frame_start == 0 {
+                    self.unresolved_lo[i] = u32::MAX;
+                } else {
+                    self.unresolved_lo[i] = 0;
+                    unresolved += 1;
+                }
+                continue;
+            }
+            let mut lo = hi.saturating_sub(self.max_scan);
+            let mut is_tolerance_bound = false;
+            if HAS_AFTER {
+                let after = self.after[i];
+                if self.times[hi - 1] <= after {
+                    self.matched[i] = NO_ROW;
+                    self.unresolved_lo[i] = u32::MAX;
+                    continue;
+                }
+                if self.times[lo] <= after {
+                    lo += self.times[lo..hi].partition_point(|&t| t <= after);
+                    is_tolerance_bound = true;
+                }
+            }
+            let needle = self.info.key_to_raw(self.keys[i]);
+            match find_last_u32_simd(&self.raw_right[lo..hi], needle) {
+                Some(rel) => {
+                    let row = lo + rel;
+                    scanned += (hi - row) as u64;
+                    self.matched[i] = row as u32;
+                    self.unresolved_lo[i] = u32::MAX;
+                }
+                None => {
+                    scanned += (hi - lo) as u64;
+                    self.matched[i] = NO_ROW;
+                    if is_tolerance_bound || (lo == 0 && self.frame_start == 0) {
+                        self.unresolved_lo[i] = u32::MAX;
+                    } else {
+                        self.unresolved_lo[i] = lo as u32;
+                        unresolved += 1;
+                    }
+                }
+            }
+        }
+        (scanned, unresolved)
+    }
+}
+
+/// Evaluates `lane_times[j] = v_times[j].wrapping_add(offset)` using explicit `i64x8` SIMD.
+struct AddOffsetI64<'a> {
+    src: &'a [i64],
+    offset: i64,
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for AddOffsetI64<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let off = self.offset;
+        let off_v = i64x8::splat(off);
+        let (src_chunks, src_tail) = self.src.as_chunks::<8>();
+        let (dst_chunks, dst_tail) = self.dst.as_chunks_mut::<8>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+            *d = (i64x8::from_array(*s) + off_v).to_array();
+        }
+        for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+            *d = s.wrapping_add(off);
+        }
+    }
+}
+
+/// Computes `dst[i] = (src[i] - lo) as u32` using explicit `u64x8 -> u32x8` SIMD narrowing.
+struct SubLoNarrowU32<'a> {
+    src: &'a [u64],
+    lo: u64,
+    dst: &'a mut [u32],
+}
+
+impl SimdTask for SubLoNarrowU32<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let lo_v = u64x8::splat(self.lo);
+        let (src_chunks, src_tail) = self.src.as_chunks::<8>();
+        let (dst_chunks, dst_tail) = self.dst.as_chunks_mut::<8>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+            *d = (u64x8::from_array(*s) - lo_v).cast::<u32>().to_array();
+        }
+        for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+            *d = (s - self.lo) as u32;
+        }
+    }
+}
+
+/// Chooses lane-oriented (`true`) vs row-oriented (`false`) monotone runs for HORIZON merge:
+/// - Single lane or disjoint lanes (wide-span offsets) emit in `O(G)` by lanes.
+/// - Single row or disjoint rows (sparse timestamps) emit in `O(G)` by rows.
+/// - Otherwise picks the smaller run count `min(K, V)` so merge height is `log(min(K, V))`.
+fn is_horizon_by_lanes(v_times: &[i64], offsets: &[i64], clocks: Clocks) -> bool {
+    let v = v_times.len();
+    let lanes = offsets.len();
+    if lanes == 1 {
+        return true;
+    }
+    if v == 1 {
+        return false;
+    }
+    let is_lanes_disjoint = (0..lanes - 1).all(|lane| {
+        eval_horizon_bound(v_times[v - 1], offsets[lane], clocks)
+            <= eval_horizon_bound(v_times[0], offsets[lane + 1], clocks)
+    });
+    if is_lanes_disjoint {
+        return true;
+    }
+    let is_rows_disjoint = (0..v - 1).all(|row| {
+        eval_horizon_bound(v_times[row], offsets[lanes - 1], clocks)
+            <= eval_horizon_bound(v_times[row + 1], offsets[0], clocks)
+    });
+    !is_rows_disjoint && lanes <= v
 }
 
 /// Emits ordered HORIZON JOIN targets by partitioning ascending offset lanes into disjoint
@@ -1279,7 +1815,11 @@ pub struct TableSearch {
     read_below: u64,
     read_back: u64,
     pub(super) found: AcVec<u32>,
-    /// True when `next_neighbours` stored direct frame row indices in `found` (skipping `HeldRows`).
+    /// Reusable forward-sweep and sparse-scan state for unfiltered keyed searches.
+    sweep: Sweep,
+    /// True once the current search has already attempted or declined the forward/sparse fast paths.
+    has_tried_fast: bool,
+    /// True when `next_neighbours` or a fast path stored direct frame row indices in `found`.
     is_direct_frame: bool,
     /// True when `end` deferred copying `Use::Notes` so the caller can gather directly from `frame`.
     is_direct_taken: bool,
@@ -1295,16 +1835,20 @@ impl Renew for TableSearch {
         self.forget();
         (self.block_rows, self.rows_read, self.has_learned) = (FIRST_BLOCK, 0, false);
         (
+            self.has_tried_fast,
             self.is_direct_frame,
             self.is_direct_taken,
             self.from_other_frame,
-        ) = (false, false, false);
+        ) = (false, false, false, false);
         self.targets.is_rising = true;
         let Self { check, filter, track, held, frame, key_descs, .. } = self;
         renew_all(&mut [check, filter, track, held, frame, key_descs], excess);
-        let Self { targets, waiting, block, found, failure, .. } = self;
+        let Self { targets, waiting, block, found, sweep, failure, .. } = self;
         let Block { keys, rows, .. } = block;
-        renew_all(&mut [targets, waiting, keys, rows, found, failure], excess);
+        renew_all(
+            &mut [targets, waiting, keys, rows, found, sweep, failure],
+            excess,
+        );
     }
 }
 
@@ -1361,6 +1905,8 @@ impl TableSearch {
             read_below: 0,
             read_back: 0,
             found: AcVec::new_in(allocator.clone()),
+            sweep: Sweep::new(allocator),
+            has_tried_fast: false,
             is_direct_frame: false,
             is_direct_taken: false,
             from_other_frame: false,
@@ -1402,6 +1948,7 @@ impl TableSearch {
     /// Forgets what the search knows of all keys, as the driver [did](SearchKeys::forget).
     pub fn forget(&mut self) {
         self.track.forget();
+        self.sweep.clear();
         (self.read_back, self.read_below) = (0, 0);
     }
 
@@ -1480,25 +2027,177 @@ impl TableSearch {
         let actual_base = self.begin_reset(go_on);
         debug_assert_eq!(actual_base, base);
         let left_keys = &keys.left()[first..end];
+        let first_time = table.first_time();
+        // Defer target merging for unfiltered keyed HORIZON groups when ascending offsets and
+        // timestamps qualify for offset-by-offset place counting sort + forward sweep.
+        if self.spec.is_keyed()
+            && !self.spec.is_filtered
+            && !go_on
+            && lanes >= 2
+            && times.len() >= 2
+            && is_ascending(self.tier, offsets)
+        {
+            if let Some(deferred) = self.try_defer_horizon(
+                left_keys,
+                times,
+                offsets,
+                clocks,
+                base,
+                first..end,
+                first_time,
+            )? {
+                let Some((min_ts, next_first)) = deferred else {
+                    self.targets.rows.clear();
+                    self.targets.keys.clear();
+                    self.targets.through.clear();
+                    self.targets.after.clear();
+                    (
+                        self.targets.placed,
+                        self.targets.left,
+                        self.targets.first_lanes,
+                    ) = (0, 0, 0);
+                    self.targets.is_rising = true;
+                    return self.begin_finalize(keys, total_found, go_on);
+                };
+                let first_active = min_ts.max(first_time);
+                self.track.begin(first_active, next_first.max(first_active));
+                if first_active < self.sweep.last_time {
+                    self.sweep.clear();
+                }
+                if self.track.is_empty() {
+                    self.held.clear()?;
+                } else {
+                    self.held.begin()?;
+                }
+                self.targets.rows.clear();
+                self.targets.keys.clear();
+                self.targets.through.clear();
+                self.targets.after.clear();
+                (
+                    self.targets.placed,
+                    self.targets.left,
+                    self.targets.first_lanes,
+                ) = (0, 0, 0);
+                self.targets.is_rising = true;
+                self.make_room(keys)?;
+                self.read_back += self.read_below;
+                self.read_below = 0;
+                self.learns_before = None;
+                self.may_learn = true;
+                self.is_filtering = false;
+                self.has_tried_fast = false;
+                return Ok(self.found.resize(total_found, NO_ROW)?);
+            }
+        }
         let check = match self.check.as_deref() {
             Some(check) => Some(&check.values()?[first..end]),
             None => None,
         };
         self.targets.begin_horizon(
-            self.tier,
-            left_keys,
-            times,
-            offsets,
-            clocks,
-            base,
-            check,
-            table.first_time(),
+            self.tier, left_keys, times, offsets, clocks, base, check, first_time,
         )?;
         self.begin_finalize(keys, total_found, go_on)
     }
 
+    /// Populates `PendingHorizon` when `times` ascend and leading NULLs can be skipped safely.
+    /// Returns `Ok(None)` to fall back to `Targets::begin_horizon`, `Ok(Some(None))` when all
+    /// rows are filtered out, or `Ok(Some(Some((min_ts, next_first))))` when `pending` is active.
+    #[allow(clippy::too_many_arguments)]
+    fn try_defer_horizon(
+        &mut self,
+        keys: &[u32],
+        times: &[i64],
+        offsets: &[i64],
+        clocks: Clocks,
+        base: usize,
+        check_range: Range<usize>,
+        first_time: i64,
+    ) -> KernelResult<Option<Option<(i64, i64)>>> {
+        let check = match self.check.as_deref() {
+            Some(check) => Some(&check.values()?[check_range]),
+            None => None,
+        };
+        let is_all_valid = check.is_none() && dispatch(self.tier, AllValidKeys { keys });
+        if is_all_valid && !is_ascending(self.tier, times) {
+            return Ok(None);
+        }
+        let allocator = self.found.allocator().clone();
+        let scratch = match &mut self.targets.horizon {
+            Some(scratch) => scratch,
+            none => none.insert(Box::try_new_in(
+                HorizonScratch::new(&allocator),
+                allocator.clone(),
+            )?),
+        };
+        let pending = &mut scratch.pending;
+        pending.v_times.clear();
+        pending.v_keys.clear();
+        pending.v_orig_rows.clear();
+        if is_all_valid {
+            let valid_start = if times[0] == NULL_TIME {
+                times.partition_point(|&t| t == NULL_TIME)
+            } else {
+                0
+            };
+            if valid_start == times.len() {
+                return Ok(Some(None));
+            }
+            let len = times.len() - valid_start;
+            pending.v_times.extend_from_slice(&times[valid_start..])?;
+            pending.v_keys.extend_from_slice(&keys[valid_start..])?;
+            if valid_start > 0 {
+                pending.v_orig_rows.resize(len, 0)?;
+                dispatch(
+                    self.tier,
+                    FillIotaU32 {
+                        start: valid_start as u32,
+                        out: &mut pending.v_orig_rows,
+                    },
+                );
+            }
+        } else {
+            for (row, (&key, &time)) in keys.iter().zip(times).enumerate() {
+                if key != NO_NUMBER && check.is_none_or(|c| c[row] != 0) {
+                    if time == NULL_TIME {
+                        continue;
+                    }
+                    pending.v_times.push(time)?;
+                    pending.v_keys.push(key)?;
+                    pending.v_orig_rows.push(row as u32)?;
+                }
+            }
+            if pending.v_times.is_empty() {
+                return Ok(Some(None));
+            }
+            if !is_ascending(self.tier, &pending.v_times) {
+                return Ok(None);
+            }
+        }
+        let v = pending.v_times.len();
+        let lanes = offsets.len();
+        let max_ts = eval_horizon_bound(pending.v_times[v - 1], offsets[lanes - 1], clocks);
+        if max_ts < first_time {
+            return Ok(Some(None));
+        }
+        let min_ts = eval_horizon_bound(pending.v_times[0], offsets[0], clocks);
+        let next_first = eval_horizon_bound(pending.v_times[v - 1], offsets[0], clocks);
+        pending.offsets.clear();
+        pending.offsets.extend_from_slice(offsets)?;
+        pending.clocks = clocks;
+        pending.base = base;
+        pending.first_time = first_time;
+        pending.next_first = next_first;
+        pending.min_ts = min_ts;
+        pending.max_ts = max_ts;
+        pending.is_active = true;
+        Ok(Some(Some((min_ts, next_first))))
+    }
+
     /// Resets per-search output state before populating targets and returns the output base row.
     fn begin_reset(&mut self, go_on: bool) -> usize {
+        if let Some(scratch) = self.targets.horizon.as_deref_mut() {
+            scratch.pending.is_active = false;
+        }
         if !go_on {
             self.found.clear();
             self.failure.clear();
@@ -1525,6 +2224,9 @@ impl TableSearch {
             // it may learn rows up to its first target, which is a later lane when those of the
             // first one lie before the table
             self.track.begin(first, self.targets.next_first.max(first));
+            if first < self.sweep.last_time {
+                self.sweep.clear();
+            }
         }
         match (go_on, self.track.is_empty()) {
             (false, true) => self.held.clear()?,
@@ -1539,6 +2241,7 @@ impl TableSearch {
         self.learns_before = None;
         self.may_learn = true;
         self.is_filtering = false;
+        self.has_tried_fast = false;
         Ok(self.found.resize(total_found, NO_ROW)?)
     }
 
@@ -1555,6 +2258,11 @@ impl TableSearch {
         keys: &SearchKeys,
         rows: impl Iterator<Item = u32>,
     ) -> KernelResult<()> {
+        if let Some(scratch) = self.targets.horizon.as_deref_mut() {
+            scratch.pending.is_active = false;
+        }
+        self.sweep.clear();
+        self.has_tried_fast = false;
         self.learns_before = None;
         let targets = &mut self.targets;
         targets.rows.clear();
@@ -1604,9 +2312,41 @@ impl TableSearch {
         unsafe { self.next_inner(keys, table, batch, allow_direct) }
     }
 
+    /// Restores consistent invariants after any error in `next_inner` or `resolve` so subsequent
+    /// `close_frame()`, `open_frame()`, or driver reuse never sees uncopied `HeldRows` or torn state.
+    fn abort_error_state(&mut self) {
+        self.is_direct_frame = false;
+        self.is_direct_taken = false;
+        if !self.held.is_copied() {
+            self.held.discard_taken();
+        }
+        self.track.forget();
+        self.sweep.clear();
+        if let Some(h) = self.targets.horizon.as_deref_mut() {
+            h.pending.is_active = false;
+        }
+    }
+
     /// # Safety
     /// As for [`TableSearch::next`].
     unsafe fn next_inner(
+        &mut self,
+        keys: &mut SearchKeys,
+        table: &Table,
+        batch: &mut RowBatch,
+        allow_direct: bool,
+    ) -> KernelResult<Progress> {
+        // SAFETY: forwarded to the caller.
+        let result = unsafe { self.next_inner_body(keys, table, batch, allow_direct) };
+        if result.is_err() {
+            self.abort_error_state();
+        }
+        result
+    }
+
+    /// # Safety
+    /// As for [`TableSearch::next`].
+    unsafe fn next_inner_body(
         &mut self,
         keys: &mut SearchKeys,
         table: &Table,
@@ -1620,6 +2360,38 @@ impl TableSearch {
                 true => unsafe { self.next_neighbours::<true>(table, allow_direct) },
                 false => unsafe { self.next_neighbours::<false>(table, allow_direct) },
             };
+        }
+        if self
+            .targets
+            .horizon
+            .as_deref()
+            .is_some_and(|h| h.pending.is_active)
+        {
+            // SAFETY: forwarded to the caller.
+            if let Some(progress) = unsafe { self.next_pending_horizon(keys, table, allow_direct) }?
+            {
+                return Ok(progress);
+            }
+        }
+        if !self.has_tried_fast && self.spec.is_keyed() && !self.spec.is_filtered {
+            if let Some(last) = self.targets.left.checked_sub(1) {
+                // SAFETY: forwarded to the caller.
+                if !unsafe { self.reach_target(table, last) }? {
+                    return Ok(Progress::NeedsInput);
+                }
+                self.has_tried_fast = true;
+                if self.targets.left > self.targets.placed {
+                    let fast = match self.targets.has_after() {
+                        true => unsafe { self.try_keyed_fast::<true>(keys, allow_direct) }?,
+                        false => unsafe { self.try_keyed_fast::<false>(keys, allow_direct) }?,
+                    };
+                    if let Some(progress) = fast {
+                        return Ok(progress);
+                    }
+                }
+            } else {
+                self.has_tried_fast = true;
+            }
         }
         loop {
             if self.is_filtering {
@@ -1748,6 +2520,7 @@ impl TableSearch {
     pub fn close_frame(&mut self) {
         debug_assert!(self.held.is_copied());
         self.frame.close();
+        self.sweep.clear();
     }
 
     /// Takes the value of the filter for each row of [`Progress::Evaluate`], a BOOLEAN column.
@@ -1755,6 +2528,17 @@ impl TableSearch {
     /// # Safety
     /// As for [`ColumnReader::read`](crate::kernel::row_store::ColumnReader::read), and the memory of the open frame is still readable.
     pub unsafe fn resolve(&mut self, column: &ColumnDesc) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        let result = unsafe { self.resolve_body(column) };
+        if result.is_err() {
+            self.abort_error_state();
+        }
+        result
+    }
+
+    /// # Safety
+    /// As for [`TableSearch::resolve`].
+    unsafe fn resolve_body(&mut self, column: &ColumnDesc) -> KernelResult<()> {
         let first = self.block.done;
         let rows = self.block.rows.len() - first;
         let filter = self.filter.as_mut();
@@ -1866,6 +2650,26 @@ impl TableSearch {
     /// As for [`TableSearch::next`].
     pub(super) unsafe fn reach(&mut self, frame: usize) -> KernelResult<bool> {
         if self.frame.number() != Some(frame) {
+            if let Some(old_frame) = self.sweep.frame {
+                if old_frame < frame
+                    && self.frame.number() == Some(old_frame)
+                    && self.held.is_copied()
+                    && self.sweep.pos > self.sweep.origin
+                    && self.sweep.is_complete
+                    && self.sweep.last_time <= self.track.next_first()
+                    && self.track.is_at_end()
+                    && self.targets.left == self.targets.rows.len()
+                {
+                    // Flushing the forward sweep into `Track` is a pure optimization; roll back
+                    // cleanly on OOM so `close_frame()` and subsequent searches stay consistent.
+                    // SAFETY: `self.frame` is still open and readable before `close()`.
+                    if unsafe { self.flush_sweep_to_track() }.is_err() {
+                        self.held.discard_taken_and_notes();
+                        self.track.reset_entries();
+                    }
+                }
+                self.sweep.clear();
+            }
             if !self.held.is_copied() {
                 self.from_other_frame = true;
                 // SAFETY: forwarded to the caller, here and below.
@@ -1881,6 +2685,1387 @@ impl TableSearch {
         self.targets
             .place_in(self.tier, times, self.frame_start, near);
         Ok(true)
+    }
+
+    /// Flushes surviving `sweep.latest` entries into [`Track`] and [`HeldRows`] before moving
+    /// forward from the current open frame to a later frame.
+    ///
+    /// # Safety
+    /// The open frame memory is still readable.
+    unsafe fn flush_sweep_to_track(&mut self) -> KernelResult<()> {
+        let key_count = self.sweep.latest.len().saturating_sub(1);
+        if key_count == 0 {
+            return Ok(());
+        }
+        if let Some(limit) = self.found.allocator().query_limit() {
+            let active = self.sweep.latest[..key_count]
+                .iter()
+                .filter(|&&r| r != NO_ROW)
+                .count();
+            let est = key_count
+                .saturating_mul(16)
+                .saturating_add(active.saturating_mul(64));
+            if !self
+                .found
+                .allocator()
+                .has_room(est.saturating_add(limit / 4))
+            {
+                return Ok(());
+            }
+        }
+        self.track.grow(key_count)?;
+        let end_place = self.frame_start + self.sweep.pos as u64;
+        let origin_place = self.frame_start + self.sweep.origin as u64;
+        let last_place = end_place.saturating_sub(1);
+        for key in 0..key_count {
+            let row = self.sweep.latest[key];
+            if row == NO_ROW || self.track.is_known(key as u32, last_place) {
+                continue;
+            }
+            // SAFETY: forwarded to the caller.
+            let place = unsafe { self.held.take(&self.frame, row as usize) }?;
+            if let Some(old) = self.track.note(key as u32, end_place, place) {
+                self.held.note(old, place)?;
+            }
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.held.copy_taken(&self.frame) }?;
+        let learn_start = origin_place.max(self.track.next_learned());
+        if learn_start < end_place {
+            self.track.learn(learn_start..end_place)?;
+            self.track.sync_ahead();
+        }
+        Ok(())
+    }
+
+    /// Drives a deferred HORIZON JOIN group via offset-by-offset `count_all` + counting sort by
+    /// place + forward sweep, falling back cleanly to `Targets::begin_horizon` if targets straddle
+    /// frames or span too wide a right-row range.
+    ///
+    /// # Safety
+    /// As for [`TableSearch::next`].
+    unsafe fn next_pending_horizon(
+        &mut self,
+        keys: &mut SearchKeys,
+        table: &Table,
+        allow_direct: bool,
+    ) -> KernelResult<Option<Progress>> {
+        let max_ts = self
+            .targets
+            .horizon
+            .as_deref()
+            .map_or(i64::MIN, |h| h.pending.max_ts);
+        let frame_num = loop {
+            match table.find(max_ts) {
+                Place::Frame(f) => {
+                    // SAFETY: forwarded to the caller.
+                    if !unsafe { self.reach(f) }? {
+                        return Ok(Some(Progress::NeedsInput));
+                    }
+                    break f;
+                }
+                Place::Ask(f) => {
+                    // SAFETY: forwarded to the caller.
+                    if !unsafe { self.reach(f) }? {
+                        return Ok(Some(Progress::NeedsInput));
+                    }
+                }
+                Place::Nowhere => {
+                    if let Some(h) = self.targets.horizon.as_deref_mut() {
+                        h.pending.is_active = false;
+                    }
+                    self.has_tried_fast = true;
+                    return Ok(Some(Progress::HasOutput));
+                }
+            }
+        };
+
+        // SAFETY: frame `frame_num` is open and readable.
+        let times = unsafe { self.frame.times() };
+        let frame_rows = times.len();
+        let (min_ts, next_first, v, lanes) = {
+            let Some(h) = self.targets.horizon.as_deref() else {
+                return Ok(None);
+            };
+            (
+                h.pending.min_ts,
+                h.pending.next_first,
+                h.pending.v_times.len(),
+                h.pending.offsets.len(),
+            )
+        };
+        if frame_rows == 0 || (frame_num > 0 && min_ts < times[0]) {
+            self.materialize_pending_horizon(keys)?;
+            return Ok(None);
+        }
+
+        let near = self.cursor.saturating_sub(self.frame_start) as usize;
+        let lo_end = if min_ts < times[0] {
+            0
+        } else {
+            count_through_tiered(self.tier, times, min_ts, near)
+        };
+        let hi_end = count_through_tiered(self.tier, times, max_ts, lo_end);
+        let range = hi_end.saturating_sub(lo_end);
+        let direct_info = keys.direct_symbol();
+        let raw_right = direct_info.and_then(|_| {
+            self.spec
+                .right_keys
+                .first()
+                .and_then(|&c| self.frame.columns().get(c as usize))
+                .and_then(|desc| dense_symbol_slice(desc, frame_rows))
+        });
+        let is_warm = self.sweep.frame == Some(frame_num)
+            && self.sweep.is_complete
+            && self.sweep.pos <= lo_end
+            && self.sweep.direct == direct_info;
+        let active_upper = v.saturating_mul(lanes);
+        let start_pos = if is_warm {
+            self.sweep.pos
+        } else if self.track.is_empty() && lo_end <= active_upper.saturating_mul(2).max(64) {
+            0
+        } else {
+            lo_end
+        };
+        let sweep_span = hi_end.saturating_sub(start_pos);
+        let is_dense = if let (Some(info), Some(_)) = (direct_info, raw_right) {
+            sweep_span <= active_upper.saturating_mul(SWEEP_MAX_RATIO)
+                || (active_upper >= SWEEP_HIGH_CARD_MIN_TARGETS
+                    && sweep_span.saturating_mul(SWEEP_MAX_RATIO)
+                        <= active_upper.saturating_mul(info.key_count())
+                    && sweep_span <= SWEEP_HIGH_CARD_MAX_SPAN)
+        } else {
+            sweep_span <= active_upper.saturating_mul(SWEEP_MAX_RATIO)
+        };
+        let is_csort_ok = range <= HORIZON_CSORT_MAX_RANGE
+            && range <= active_upper.saturating_mul(HORIZON_CSORT_MAX_RATIO)
+            && is_dense;
+        let has_mem_room = if is_csort_ok {
+            self.found.allocator().query_limit().is_none_or(|limit| {
+                let need = (range + 2)
+                    .saturating_mul(4)
+                    .saturating_add(active_upper.saturating_mul(12))
+                    .saturating_add(keys.count().saturating_mul(8));
+                self.found
+                    .allocator()
+                    .has_room(need.saturating_add(limit / 4))
+            })
+        } else {
+            false
+        };
+        if !is_csort_ok || !has_mem_room {
+            self.materialize_pending_horizon(keys)?;
+            return Ok(None);
+        }
+
+        // SAFETY: `frame_num` is open and readable.
+        let progress = unsafe {
+            self.run_horizon_csort(
+                keys,
+                frame_num,
+                lo_end,
+                hi_end,
+                start_pos,
+                is_warm,
+                next_first,
+                allow_direct,
+            )
+        }?;
+        Ok(progress)
+    }
+
+    /// Materializes `PendingHorizon` into `self.targets` using `Targets::begin_horizon`.
+    fn materialize_pending_horizon(&mut self, keys: &SearchKeys) -> KernelResult<()> {
+        let Some(scratch) = self.targets.horizon.as_deref_mut() else {
+            return Ok(());
+        };
+        scratch.pending.is_active = false;
+        let PendingHorizon {
+            v_times,
+            v_keys,
+            v_orig_rows,
+            offsets,
+            clocks,
+            base,
+            first_time,
+            next_first,
+            ..
+        } = &mut scratch.pending;
+        let v_rows: Option<&[u32]> = (!v_orig_rows.is_empty()).then_some(&v_orig_rows[..]);
+        let is_by_lanes = is_horizon_by_lanes(v_times, offsets, *clocks);
+        let result = if is_by_lanes {
+            build_horizon_by_lanes(
+                v_times,
+                v_keys,
+                v_rows,
+                offsets,
+                *clocks,
+                *base,
+                *first_time,
+                &mut scratch.merge,
+                &mut self.targets.rows,
+                &mut self.targets.keys,
+                &mut self.targets.through,
+            )
+        } else {
+            build_horizon_by_rows(
+                v_times,
+                v_keys,
+                v_rows,
+                offsets,
+                *clocks,
+                *base,
+                *first_time,
+                &mut scratch.merge,
+                &mut self.targets.rows,
+                &mut self.targets.keys,
+                &mut self.targets.through,
+            )
+        };
+        if let Err(err) = result {
+            self.targets.rows.clear();
+            self.targets.keys.clear();
+            self.targets.through.clear();
+            (
+                self.targets.placed,
+                self.targets.left,
+                self.targets.first_lanes,
+            ) = (0, 0, 0);
+            return Err(err);
+        }
+        let count = self.targets.rows.len();
+        let nf = *next_first;
+        // When earlier offset lanes fell below `first_time`, `self.targets.through[0]` can exceed
+        // `self.track.next_first()`. Advance `track.next_first` so backward learning up to `first`
+        // cannot serve future rows to a subsequent group with an intermediate timestamp.
+        if let Some(&first) = self.targets.through.first() {
+            if first > self.track.next_first() {
+                self.track.begin(first, nf.max(first));
+            }
+            if first < self.sweep.last_time {
+                self.sweep.clear();
+            }
+        }
+        self.targets.next_first = nf;
+        self.targets.is_rising = true;
+        (self.targets.placed, self.targets.left) = (count, count);
+        self.targets.first_lanes = self.targets.through.partition_point(|&time| time <= nf);
+        self.waiting.begin(count)?;
+        self.make_room(keys)?;
+        Ok(())
+    }
+
+    /// Executes offset-by-offset `count_all`, counting sort by place, and forward sweep with
+    /// `next_first` snapshot carry-over for a deferred HORIZON group.
+    ///
+    /// # Safety
+    /// Frame `frame_num` is open and readable.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_horizon_csort(
+        &mut self,
+        keys: &mut SearchKeys,
+        frame_num: usize,
+        lo_end: usize,
+        hi_end: usize,
+        start_pos: usize,
+        is_warm: bool,
+        next_first: i64,
+        allow_direct: bool,
+    ) -> KernelResult<Option<Progress>> {
+        // SAFETY: forwarded to the caller.
+        let times = unsafe { self.frame.times() };
+        let frame_rows = times.len();
+        let range = hi_end - lo_end;
+        let tier = self.tier;
+
+        // Pass 1-3: offset-by-offset `count_all`, prefix sum, scatter packed `(key, out_row)`.
+        {
+            let Some(scratch) = self.targets.horizon.as_deref_mut() else {
+                return Ok(None);
+            };
+            let p = &mut scratch.pending;
+            let v = p.v_times.len();
+            let lanes = p.offsets.len();
+            p.lane_times.resize(v, 0)?;
+            p.lane_u64.resize(v, 0)?;
+            p.lane_places.resize(v * lanes, 0)?;
+            p.lane_starts.resize(lanes, 0)?;
+            p.counts.clear();
+            p.counts.resize(range + 1, 0)?;
+
+            let first_frame_time = times[0];
+            let mut near = lo_end;
+            let mut active = 0usize;
+            for lane in 0..lanes {
+                let off = p.offsets[lane];
+                if p.clocks.is_same() {
+                    dispatch(
+                        tier,
+                        AddOffsetI64 {
+                            src: &p.v_times,
+                            offset: off,
+                            dst: &mut p.lane_times,
+                        },
+                    );
+                } else {
+                    for (dst, &t) in p.lane_times.iter_mut().zip(p.v_times.iter()) {
+                        *dst = eval_horizon_bound(t, off, p.clocks);
+                    }
+                }
+                let start_j = if p.lane_times[0] >= first_frame_time {
+                    0
+                } else {
+                    p.lane_times.partition_point(|&t| t < first_frame_time)
+                };
+                p.lane_starts[lane] = start_j as u32;
+                if start_j == v {
+                    continue;
+                }
+                let t_slice = &p.lane_times[start_j..v];
+                let u_slice = &mut p.lane_u64[start_j..v];
+                count_all(tier, times, t_slice, near, u_slice);
+                near = u_slice[0] as usize;
+                let dst_places = &mut p.lane_places[lane * v + start_j..(lane + 1) * v];
+                dispatch(
+                    tier,
+                    SubLoNarrowU32 { src: u_slice, lo: lo_end as u64, dst: dst_places },
+                );
+                for &rel in dst_places.iter() {
+                    p.counts[rel as usize] += 1;
+                }
+                active += v - start_j;
+            }
+            if active == 0 {
+                p.is_active = false;
+                self.has_tried_fast = true;
+                return Ok(Some(Progress::HasOutput));
+            }
+
+            // Single-pass exclusive prefix sum over `counts[0..=range]`: each slot holds the
+            // bucket start before Pass 3 and advances to the exact bucket end during scatter.
+            let mut sum = 0u32;
+            for c in &mut p.counts[..=range] {
+                let n = *c;
+                *c = sum;
+                sum += n;
+            }
+
+            p.ord_pairs.resize(active, 0)?;
+            let ord_ptr = p.ord_pairs.as_mut_ptr();
+            let base = p.base;
+            for lane in 0..lanes {
+                let start_j = p.lane_starts[lane] as usize;
+                if start_j == v {
+                    continue;
+                }
+                let rels = &p.lane_places[lane * v + start_j..(lane + 1) * v];
+                if p.v_orig_rows.is_empty() {
+                    let mut out_row = (base + start_j * lanes + lane) as u64;
+                    let step = lanes as u64;
+                    for (&rel, &key) in rels.iter().zip(&p.v_keys[start_j..v]) {
+                        let c = &mut p.counts[rel as usize];
+                        let dst = *c as usize;
+                        *c = (dst + 1) as u32;
+                        // SAFETY: prefix sum ensures `dst < active == p.ord_pairs.len()`.
+                        unsafe { *ord_ptr.add(dst) = ((key as u64) << 32) | out_row };
+                        out_row += step;
+                    }
+                } else {
+                    for ((&rel, &key), &orig) in rels
+                        .iter()
+                        .zip(&p.v_keys[start_j..v])
+                        .zip(&p.v_orig_rows[start_j..v])
+                    {
+                        let out_row = (base + orig as usize * lanes + lane) as u64;
+                        let c = &mut p.counts[rel as usize];
+                        let dst = *c as usize;
+                        *c = (dst + 1) as u32;
+                        // SAFETY: prefix sum ensures `dst < active == p.ord_pairs.len()`.
+                        unsafe { *ord_ptr.add(dst) = ((key as u64) << 32) | out_row };
+                    }
+                }
+            }
+            p.unresolved_pairs.clear();
+        }
+
+        // Prepare Sweep state.
+        let direct_info = keys.direct_symbol();
+        let raw_right = direct_info.and_then(|_| {
+            self.spec
+                .right_keys
+                .first()
+                .and_then(|&c| self.frame.columns().get(c as usize))
+                .and_then(|desc| dense_symbol_slice(desc, frame_rows))
+        });
+        if !is_warm {
+            self.sweep.frame = Some(frame_num);
+            self.sweep.origin = start_pos;
+            self.sweep.pos = start_pos;
+            self.sweep.last_time = i64::MIN;
+            self.sweep.direct = direct_info;
+            self.sweep.is_complete = true;
+            self.sweep.latest.clear();
+            self.sweep.latest.resize(keys.count() + 1, NO_ROW)?;
+        } else {
+            self.sweep.ensure_latest_len(keys.count())?;
+        }
+
+        let r_next_first =
+            count_through_tiered(tier, times, next_first, lo_end).clamp(start_pos, hi_end);
+        let is_snap_needed = r_next_first < hi_end;
+        let is_direct_eligible = allow_direct
+            && !self.from_other_frame
+            && self.held.is_copied()
+            && self.frame_can_gather_direct();
+        let key_count = keys.count();
+        let is_using_key_place = !is_direct_eligible && key_count <= MAX_DIRECT_KEY_PLACE;
+        if is_using_key_place {
+            self.sweep.key_place.resize(key_count, u64::MAX)?;
+            self.sweep.key_place.fill(u64::MAX);
+        }
+        self.sweep.pairs.clear();
+
+        let origin_place = self.frame_start + self.sweep.origin as u64;
+        let is_proven_from_start = self.sweep.origin == 0 && self.frame_start == 0;
+        let mut pos = self.sweep.pos;
+        let mut chunk_start = 0usize;
+        let mut chunk_end = 0usize;
+        let mut has_snap = false;
+        let mut bucket_start = 0usize;
+
+        // Pass 4: forward sweep over counting-sort buckets `0..=range`.
+        for rel in 0..=range {
+            let bucket_end = self
+                .targets
+                .horizon
+                .as_deref()
+                .map_or(0, |h| h.pending.counts[rel] as usize);
+            let target_end = lo_end + rel;
+            if is_snap_needed && !has_snap && target_end >= r_next_first {
+                // Advance to exact `r_next_first` and snapshot `latest` for the next HORIZON group.
+                if pos < r_next_first {
+                    // SAFETY: frame is open and readable.
+                    unsafe {
+                        self.advance_sweep_to(
+                            keys,
+                            direct_info,
+                            raw_right,
+                            hi_end,
+                            &mut pos,
+                            r_next_first,
+                            &mut chunk_start,
+                            &mut chunk_end,
+                        )
+                    }?;
+                }
+                if self.sweep.is_complete {
+                    self.sweep.snap_latest.clear();
+                    self.sweep
+                        .snap_latest
+                        .extend_from_slice(&self.sweep.latest)?;
+                }
+                has_snap = true;
+            }
+            if bucket_start == bucket_end {
+                continue;
+            }
+            if pos < target_end {
+                // SAFETY: frame is open and readable.
+                unsafe {
+                    self.advance_sweep_to(
+                        keys,
+                        direct_info,
+                        raw_right,
+                        hi_end,
+                        &mut pos,
+                        target_end,
+                        &mut chunk_start,
+                        &mut chunk_end,
+                    )
+                }?;
+            }
+            if is_using_key_place && self.sweep.key_place.len() < self.sweep.latest.len() - 1 {
+                self.sweep
+                    .key_place
+                    .resize(self.sweep.latest.len() - 1, u64::MAX)?;
+            }
+            let Some(scratch) = self.targets.horizon.as_deref_mut() else {
+                break;
+            };
+            let pairs_slice = &scratch.pending.ord_pairs[bucket_start..bucket_end];
+            let latest = &self.sweep.latest[..];
+            if is_direct_eligible {
+                for &pair in pairs_slice {
+                    let key = (pair >> 32) as usize;
+                    let out_row = pair as u32 as usize;
+                    // SAFETY: `key < latest.len() - 1`.
+                    let row = unsafe { *latest.get_unchecked(key) };
+                    if row != NO_ROW {
+                        // SAFETY: `out_row < self.found.len()`.
+                        unsafe { *self.found.get_unchecked_mut(out_row) = row };
+                    } else if !is_proven_from_start {
+                        scratch.pending.unresolved_pairs.push(pair)?;
+                    }
+                }
+            } else if is_using_key_place && self.sweep.key_place.len() >= latest.len() - 1 {
+                for &pair in pairs_slice {
+                    let key = (pair >> 32) as usize;
+                    let out_row = pair as u32 as usize;
+                    // SAFETY: `key < latest.len() - 1`.
+                    let row = unsafe { *latest.get_unchecked(key) };
+                    if row != NO_ROW {
+                        let cached = self.sweep.key_place[key];
+                        let place = if (cached >> 32) as u32 == row {
+                            cached as u32
+                        } else {
+                            self.from_other_frame |= self.held.is_full();
+                            // SAFETY: frame is open and readable.
+                            let p = unsafe { self.held.take(&self.frame, row as usize) }?;
+                            self.sweep.key_place[key] = ((row as u64) << 32) | (p as u64);
+                            p
+                        };
+                        // SAFETY: `out_row < self.found.len()`.
+                        unsafe { *self.found.get_unchecked_mut(out_row) = place };
+                    } else if !is_proven_from_start {
+                        scratch.pending.unresolved_pairs.push(pair)?;
+                    }
+                }
+            } else {
+                for &pair in pairs_slice {
+                    let key = (pair >> 32) as usize;
+                    let out_row = pair as u32;
+                    // SAFETY: `key < latest.len() - 1`.
+                    let row = unsafe { *latest.get_unchecked(key) };
+                    if row != NO_ROW {
+                        self.sweep
+                            .pairs
+                            .push(((row as u64) << 32) | (out_row as u64))?;
+                    } else if !is_proven_from_start {
+                        scratch.pending.unresolved_pairs.push(pair)?;
+                    }
+                }
+            }
+            bucket_start = bucket_end;
+        }
+
+        // Restore snapshot at `r_next_first` so the next overlapping HORIZON group starts warm.
+        if self.sweep.is_complete {
+            if is_snap_needed && has_snap {
+                mem::swap(&mut self.sweep.latest, &mut self.sweep.snap_latest);
+                self.sweep.pos = r_next_first;
+            } else {
+                self.sweep.pos = pos;
+            }
+            self.sweep.last_time = if self.sweep.pos > self.sweep.origin {
+                // SAFETY: frame is open and readable.
+                let times = unsafe { self.frame.times() };
+                times[self.sweep.pos - 1]
+            } else {
+                i64::MIN
+            };
+            self.cursor = self.frame_start + self.sweep.pos as u64;
+        } else {
+            self.sweep.clear();
+        }
+
+        let has_unresolved = self
+            .targets
+            .horizon
+            .as_deref()
+            .is_some_and(|h| !h.pending.unresolved_pairs.is_empty());
+
+        if is_direct_eligible && !has_unresolved {
+            if let Some(h) = self.targets.horizon.as_deref_mut() {
+                h.pending.is_active = false;
+            }
+            self.has_tried_fast = true;
+            self.is_direct_frame = true;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        // If `is_direct_eligible` wrote raw frame rows into `self.found` and now has unresolved keys,
+        // move those frame rows into `self.sweep.pairs` and clear `self.found` before materializing.
+        if is_direct_eligible && has_unresolved {
+            for (out_row, slot) in self.found.iter_mut().enumerate() {
+                let row = *slot;
+                if row != NO_ROW {
+                    *slot = NO_ROW;
+                    self.sweep
+                        .pairs
+                        .push(((row as u64) << 32) | (out_row as u64))?;
+                }
+            }
+        }
+        // SAFETY: frame is open and readable.
+        unsafe { self.materialize_frame_pairs() }?;
+
+        // Settle unresolved keys against `Track`; collect remaining keys for backward search.
+        let mut remaining = 0usize;
+        if has_unresolved {
+            self.make_room(keys)?;
+            if let Some(scratch) = self.targets.horizon.as_deref_mut() {
+                let pairs = &mut scratch.pending.unresolved_pairs;
+                for i in 0..pairs.len() {
+                    let pair = pairs[i];
+                    let key = (pair >> 32) as u32;
+                    let out_row = pair as u32;
+                    match self.track.latest(key, origin_place) {
+                        Ok(NO_ROW) => {}
+                        Ok(held_row) => {
+                            self.from_other_frame = true;
+                            self.found[out_row as usize] = held_row;
+                        }
+                        Err(_) => {
+                            pairs[remaining] = pair;
+                            remaining += 1;
+                        }
+                    }
+                }
+                pairs.truncate(remaining);
+            }
+        }
+
+        if let Some(h) = self.targets.horizon.as_deref_mut() {
+            h.pending.is_active = false;
+        }
+        self.has_tried_fast = true;
+
+        if remaining == 0 {
+            if self.sweep.frame.is_some() {
+                // SAFETY: frame is open and readable.
+                unsafe { self.held.copy_taken(&self.frame) }?;
+                return Ok(Some(Progress::HasOutput));
+            }
+            // SAFETY: frame is open and readable.
+            unsafe { self.end(allow_direct) }?;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        // Hand off only the remaining unresolved targets at `origin_place` to backward search.
+        self.targets.rows.clear();
+        self.targets.keys.clear();
+        self.targets.through.clear();
+        self.targets.after.clear();
+        self.targets.rows.reserve(remaining)?;
+        self.targets.keys.reserve(remaining)?;
+        self.targets.through.reserve(remaining)?;
+        if let Some(scratch) = self.targets.horizon.as_deref() {
+            for &pair in scratch.pending.unresolved_pairs.iter() {
+                self.targets.keys.push((pair >> 32) as u32)?;
+                self.targets.rows.push(pair as u32)?;
+                self.targets.through.push(origin_place as i64)?;
+            }
+            self.targets.next_first = scratch.pending.next_first;
+        }
+        self.targets.placed = 0;
+        self.targets.first_lanes = remaining;
+        self.waiting.begin(remaining)?;
+        self.make_room(keys)?;
+        if origin_place == self.frame_start && self.frame_start > 0 {
+            self.waiting.push(&self.targets.keys[0..remaining], 0);
+            self.targets.left = 0;
+            self.cursor = self.frame_start;
+        } else {
+            self.targets.left = remaining;
+            self.cursor = origin_place;
+        }
+        self.bound = i64::MAX;
+        self.block_rows = FIRST_BLOCK;
+        Ok(None)
+    }
+
+    /// Advances the forward sweep from `*pos` up to `target_end` on the open frame.
+    ///
+    /// # Safety
+    /// The open frame memory is still readable and `target_end <= max_end <= self.frame.row_count()`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn advance_sweep_to(
+        &mut self,
+        keys: &mut SearchKeys,
+        direct_info: Option<DirectSymbolInfo>,
+        raw_right: Option<&[u32]>,
+        max_end: usize,
+        pos: &mut usize,
+        target_end: usize,
+        chunk_start: &mut usize,
+        chunk_end: &mut usize,
+    ) -> KernelResult<()> {
+        if let (Some(info), Some(raw)) = (direct_info, raw_right) {
+            let start = *pos;
+            let count = target_end - start;
+            let sym_count = info.sym_count;
+            let latest = &mut self.sweep.latest[..];
+            if !info.is_null_equal {
+                for (r, &code) in raw[start..target_end].iter().enumerate() {
+                    // SAFETY: `code.min(sym_count) <= sym_count < latest.len()`.
+                    unsafe {
+                        *latest.get_unchecked_mut(code.min(sym_count) as usize) = (start + r) as u32
+                    };
+                }
+            } else {
+                let sink = sym_count + 1;
+                for (r, &code) in raw[start..target_end].iter().enumerate() {
+                    let fallback = select_unpredictable(code == NULL_SYMBOL_CODE, sym_count, sink);
+                    let slot = select_unpredictable(code < sym_count, code, fallback) as usize;
+                    // SAFETY: `slot <= sink < latest.len()`.
+                    unsafe { *latest.get_unchecked_mut(slot) = (start + r) as u32 };
+                }
+            }
+            self.rows_read += count as u64;
+            *pos = target_end;
+            return Ok(());
+        }
+
+        // General `KeyMap` (or non-dense `SYMBOL`): read frame keys in full `READ_ROWS` chunks.
+        while *pos < target_end {
+            if *pos >= *chunk_end {
+                let read_len = (max_end - *pos).min(READ_ROWS);
+                let is_learning = self.sweep.is_complete
+                    && keys.count() < MAX_SWEEP_LEARN_KEYS
+                    && !keys.is_full();
+                if !is_learning {
+                    self.sweep.is_complete = false;
+                }
+                self.key_descs.clear();
+                for &column in self.spec.right_keys.iter() {
+                    self.key_descs.push(self.frame.column_from(column, *pos)?)?;
+                }
+                self.sweep.chunk_keys.resize(read_len, 0)?;
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    keys.read_frame(
+                        &self.spec.keys,
+                        &self.key_descs,
+                        is_learning,
+                        &mut self.sweep.chunk_keys,
+                    )
+                }?;
+                self.rows_read += read_len as u64;
+                self.sweep.ensure_latest_len(keys.count())?;
+                *chunk_start = *pos;
+                *chunk_end = *pos + read_len;
+            }
+            let step_end = target_end.min(*chunk_end);
+            let start = *pos;
+            let latest = &mut self.sweep.latest[..];
+            let sink = (latest.len() - 1) as u32;
+            let keys_slice = &self.sweep.chunk_keys[start - *chunk_start..step_end - *chunk_start];
+            for (r, &k) in keys_slice.iter().enumerate() {
+                // SAFETY: `k.min(sink) <= sink == latest.len() - 1`.
+                unsafe { *latest.get_unchecked_mut(k.min(sink) as usize) = (start + r) as u32 };
+            }
+            *pos = step_end;
+        }
+        Ok(())
+    }
+
+    /// Dispatches a keyed unfiltered search on the open frame to either the dense forward sweep
+    /// (Finding #1) or the sparse single-`SYMBOL` 64-at-a-time SIMD backward scan (Finding #3).
+    /// Returns `Ok(Some(Progress::HasOutput))` when every target is resolved, or `Ok(None)` when
+    /// the standard backward search should finish remaining/declined targets.
+    ///
+    /// # Safety
+    /// The open frame memory is still readable and `self.targets.placed < self.targets.left`.
+    unsafe fn try_keyed_fast<const HAS_AFTER: bool>(
+        &mut self,
+        keys: &mut SearchKeys,
+        allow_direct: bool,
+    ) -> KernelResult<Option<Progress>> {
+        let Some(frame_num) = self.frame.number() else {
+            return Ok(None);
+        };
+        // SAFETY: forwarded to the caller.
+        let times = unsafe { self.frame.times() };
+        let frame_rows = times.len();
+        if frame_rows == 0 {
+            self.cursor = self.targets.place(self.targets.left - 1);
+            self.bound = i64::MAX;
+            self.block_rows = FIRST_BLOCK;
+            return Ok(None);
+        }
+
+        let placed = self.targets.placed;
+        let total = self.targets.left;
+        // Let standard backward search handle frame-straddling batches (rare: at most once per
+        // partition) so `Track` notes cover all frames cleanly and no forward sweep is discarded.
+        if placed > 0 {
+            self.sweep.clear();
+            self.cursor = self.targets.place(total - 1);
+            self.bound = i64::MAX;
+            self.block_rows = FIRST_BLOCK;
+            return Ok(None);
+        }
+        let in_frame = total - placed;
+        let first_end = ((self.targets.place(placed) - self.frame_start) as usize).min(frame_rows);
+        let last_end =
+            ((self.targets.place(total - 1) - self.frame_start) as usize).min(frame_rows);
+
+        let direct_info = keys.direct_symbol();
+        let raw_right = direct_info.and_then(|_| {
+            self.spec
+                .right_keys
+                .first()
+                .and_then(|&c| self.frame.columns().get(c as usize))
+                .and_then(|desc| dense_symbol_slice(desc, frame_rows))
+        });
+
+        let direct_warmup = if let (Some(info), Some(_)) = (direct_info, raw_right) {
+            if in_frame >= SWEEP_HIGH_CARD_MIN_TARGETS {
+                info.key_count()
+                    .saturating_mul(6)
+                    .min(SWEEP_HIGH_CARD_MAX_SPAN)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let is_warm = self.sweep.frame == Some(frame_num)
+            && self.sweep.is_complete
+            && self.sweep.pos <= first_end
+            && self.sweep.direct == direct_info
+            && (direct_warmup == 0
+                || first_end - self.sweep.pos <= direct_warmup.max(in_frame.saturating_mul(4)));
+        let start_pos = if is_warm {
+            self.sweep.pos
+        } else if direct_warmup > 0
+            && (self.track.is_empty() || self.sweep.frame == Some(frame_num))
+        {
+            first_end.saturating_sub(direct_warmup.max(in_frame.saturating_mul(2)))
+        } else if self.track.is_empty() && first_end <= in_frame.saturating_mul(2).max(64) {
+            0
+        } else {
+            first_end
+        };
+        let span = last_end.saturating_sub(start_pos);
+        let is_dense = if let (Some(info), Some(_)) = (direct_info, raw_right) {
+            span <= in_frame.saturating_mul(SWEEP_MAX_RATIO)
+                || (in_frame >= SWEEP_HIGH_CARD_MIN_TARGETS
+                    && span.saturating_mul(SWEEP_MAX_RATIO)
+                        <= in_frame.saturating_mul(info.key_count())
+                    && span <= SWEEP_HIGH_CARD_MAX_SPAN)
+        } else {
+            span <= in_frame.saturating_mul(SWEEP_MAX_RATIO)
+        };
+
+        if is_dense {
+            let has_mem_room = is_warm
+                || self.found.allocator().query_limit().is_none_or(|limit| {
+                    let need = (keys.count() + 1).saturating_mul(4);
+                    need <= self.sweep.latest.capacity().saturating_mul(4)
+                        || self
+                            .found
+                            .allocator()
+                            .has_room(need.saturating_add(limit / 8))
+                });
+            if has_mem_room {
+                // SAFETY: forwarded to the caller.
+                return unsafe {
+                    self.run_forward_sweep::<HAS_AFTER>(
+                        keys,
+                        frame_num,
+                        direct_info,
+                        raw_right,
+                        start_pos,
+                        last_end,
+                        is_warm,
+                        allow_direct,
+                    )
+                };
+            }
+        }
+
+        // Sparse range: clear any stale sweep and try the 64-at-a-time SIMD symbol scan.
+        self.sweep.clear();
+        if let (Some(info), Some(raw)) = (direct_info, raw_right) {
+            // SAFETY: forwarded to the caller.
+            return unsafe {
+                self.run_sparse_symbol_scan::<HAS_AFTER>(keys, info, raw, allow_direct)
+            };
+        }
+
+        // Fall back to standard backward search starting from the highest placed target.
+        self.cursor = self.targets.place(total - 1);
+        self.bound = i64::MAX;
+        self.block_rows = FIRST_BLOCK;
+        Ok(None)
+    }
+
+    /// Runs the dense forward sweep over `self.targets[placed..total]` on open frame `frame_num`.
+    ///
+    /// # Safety
+    /// Frame `frame_num` is open and readable.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_forward_sweep<const HAS_AFTER: bool>(
+        &mut self,
+        keys: &mut SearchKeys,
+        frame_num: usize,
+        direct_info: Option<DirectSymbolInfo>,
+        raw_right: Option<&[u32]>,
+        start_pos: usize,
+        last_end: usize,
+        is_warm: bool,
+        allow_direct: bool,
+    ) -> KernelResult<Option<Progress>> {
+        let frame_rows = self.frame.row_count();
+        let placed = self.targets.placed;
+        let total = self.targets.left;
+
+        if !is_warm {
+            self.sweep.frame = Some(frame_num);
+            self.sweep.origin = start_pos;
+            self.sweep.pos = start_pos;
+            self.sweep.last_time = i64::MIN;
+            self.sweep.direct = direct_info;
+            self.sweep.is_complete = true;
+            self.sweep.latest.clear();
+            self.sweep.latest.resize(keys.count() + 1, NO_ROW)?;
+        } else {
+            self.sweep.ensure_latest_len(keys.count())?;
+        }
+
+        let is_direct_eligible = allow_direct
+            && !self.from_other_frame
+            && placed == 0
+            && self.held.is_copied()
+            && self.frame_can_gather_direct();
+        let key_count = keys.count();
+        let is_using_key_place = !is_direct_eligible && key_count <= MAX_DIRECT_KEY_PLACE;
+        if is_using_key_place {
+            self.sweep.key_place.resize(key_count, u64::MAX)?;
+            self.sweep.key_place.fill(u64::MAX);
+        }
+        self.sweep.unresolved.clear();
+        self.sweep.pairs.clear();
+
+        let origin_place = self.frame_start + self.sweep.origin as u64;
+        let is_proven_from_start = self.sweep.origin == 0 && self.frame_start == 0;
+        let mut pos = self.sweep.pos;
+        let mut chunk_start = 0usize;
+        let mut chunk_end = 0usize;
+
+        for target in placed..total {
+            let target_end =
+                ((self.targets.place(target) - self.frame_start) as usize).min(frame_rows);
+            if pos < target_end {
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    self.advance_sweep_to(
+                        keys,
+                        direct_info,
+                        raw_right,
+                        last_end,
+                        &mut pos,
+                        target_end,
+                        &mut chunk_start,
+                        &mut chunk_end,
+                    )
+                }?;
+                if is_using_key_place && self.sweep.key_place.len() < self.sweep.latest.len() - 1 {
+                    self.sweep
+                        .key_place
+                        .resize(self.sweep.latest.len() - 1, u64::MAX)?;
+                }
+            }
+            let key = self.targets.keys[target] as usize;
+            let out_row = self.targets.rows[target];
+            // SAFETY: `key < self.sweep.latest.len() - 1`.
+            let row = unsafe { *self.sweep.latest.get_unchecked(key) };
+            if row != NO_ROW {
+                let row_time = if HAS_AFTER {
+                    // SAFETY: forwarded to the caller.
+                    let times = unsafe { self.frame.times() };
+                    times[row as usize]
+                } else {
+                    0
+                };
+                if !HAS_AFTER || self.targets.is_near::<HAS_AFTER>(target, row_time) {
+                    if is_direct_eligible {
+                        self.found[out_row as usize] = row;
+                    } else if is_using_key_place
+                        && self.sweep.key_place.len() >= self.sweep.latest.len() - 1
+                    {
+                        let cached = self.sweep.key_place[key];
+                        let place = if (cached >> 32) as u32 == row {
+                            cached as u32
+                        } else {
+                            self.from_other_frame |= self.held.is_full();
+                            // SAFETY: forwarded to the caller.
+                            let p = unsafe { self.held.take(&self.frame, row as usize) }?;
+                            self.sweep.key_place[key] = ((row as u64) << 32) | (p as u64);
+                            p
+                        };
+                        self.found[out_row as usize] = place;
+                    } else {
+                        self.sweep
+                            .pairs
+                            .push(((row as u64) << 32) | (out_row as u64))?;
+                    }
+                }
+            } else if !is_proven_from_start {
+                self.sweep.unresolved.push(target as u32)?;
+            }
+        }
+
+        if self.sweep.is_complete {
+            self.sweep.pos = pos;
+            self.sweep.last_time = if pos > self.sweep.origin {
+                // SAFETY: forwarded to the caller.
+                let times = unsafe { self.frame.times() };
+                times[pos - 1]
+            } else {
+                i64::MIN
+            };
+            self.cursor = self.frame_start + pos as u64;
+        } else {
+            self.sweep.clear();
+        }
+
+        // Ultra-fast zero-copy exit when every target resolved directly on the open frame.
+        if is_direct_eligible && self.sweep.unresolved.is_empty() {
+            self.targets.left = 0;
+            self.is_direct_frame = true;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        // If `is_direct_eligible` wrote raw frame rows into `self.found` and hit unresolved targets,
+        // transfer them to `self.sweep.pairs` and clear `self.found` before taking into `HeldRows`.
+        if is_direct_eligible && !self.sweep.unresolved.is_empty() {
+            for target in placed..total {
+                let out_row = self.targets.rows[target];
+                let row = self.found[out_row as usize];
+                if row != NO_ROW {
+                    self.found[out_row as usize] = NO_ROW;
+                    self.sweep
+                        .pairs
+                        .push(((row as u64) << 32) | (out_row as u64))?;
+                }
+            }
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.materialize_frame_pairs() }?;
+
+        // Settle unresolved targets against `Track` at `origin_place`.
+        let mut remaining = 0usize;
+        if !self.sweep.unresolved.is_empty() {
+            self.make_room(keys)?;
+            for i in 0..self.sweep.unresolved.len() {
+                let target = self.sweep.unresolved[i] as usize;
+                let key = self.targets.keys[target];
+                match self.track.latest(key, origin_place) {
+                    Ok(NO_ROW) => {}
+                    Ok(held_row) => {
+                        self.from_other_frame = true;
+                        let time = if HAS_AFTER {
+                            self.held.time_of(held_row)
+                        } else {
+                            0
+                        };
+                        if self.targets.is_near::<HAS_AFTER>(target, time) {
+                            self.found[self.targets.rows[target] as usize] = held_row;
+                        }
+                    }
+                    Err(_) => {
+                        self.sweep.unresolved[remaining] = target as u32;
+                        remaining += 1;
+                    }
+                }
+            }
+            self.sweep.unresolved.truncate(remaining);
+        }
+
+        if remaining == 0 && placed == 0 {
+            self.targets.left = 0;
+            if self.sweep.frame.is_some() {
+                // SAFETY: forwarded to the caller.
+                unsafe { self.held.copy_taken(&self.frame) }?;
+                return Ok(Some(Progress::HasOutput));
+            }
+            // SAFETY: forwarded to the caller.
+            unsafe { self.end(allow_direct) }?;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        // Compact `self.targets` in strictly ascending `src` order first so `src >= dst` always
+        // holds and `src < old_first_lanes` entries stay in the prefix `placed..new_first_lanes`.
+        let old_first_lanes = self.targets.first_lanes;
+        let mut new_first_lanes = placed.min(old_first_lanes);
+        let mut dst = placed;
+        for i in 0..remaining {
+            let src = self.sweep.unresolved[i] as usize;
+            debug_assert!(src >= dst);
+            if src < old_first_lanes {
+                new_first_lanes += 1;
+            }
+            self.targets.rows[dst] = self.targets.rows[src];
+            self.targets.keys[dst] = self.targets.keys[src];
+            self.targets.through[dst] = origin_place as i64;
+            if HAS_AFTER {
+                self.targets.after[dst] = self.targets.after[src];
+            }
+            dst += 1;
+        }
+        self.targets.rows.truncate(dst);
+        self.targets.keys.truncate(dst);
+        self.targets.through.truncate(dst);
+        if HAS_AFTER {
+            self.targets.after.truncate(dst);
+            // All unresolved targets share `origin_place`; reorder out-of-place via `entries`
+            // only when `after` does not already ascend across `placed..dst`.
+            if remaining > 1 && !is_ascending(self.tier, &self.targets.after[placed..dst]) {
+                self.targets.entries.clear();
+                self.targets.entries.reserve(remaining)?;
+                for idx in placed..dst {
+                    self.targets.entries.push(TimeEntry {
+                        words: [self.targets.after[idx] as u64 ^ SIGN],
+                        row: ((self.targets.keys[idx] as u64) << 32)
+                            | (self.targets.rows[idx] as u64),
+                    })?;
+                }
+                sort_run(
+                    &mut self.targets.entries,
+                    &mut self.targets.sort,
+                    true,
+                    KeyOrder::Unknown,
+                );
+                for (idx, entry) in (placed..dst).zip(self.targets.entries.iter()) {
+                    self.targets.rows[idx] = entry.row as u32;
+                    self.targets.keys[idx] = (entry.row >> 32) as u32;
+                    self.targets.after[idx] = (entry.words[0] ^ SIGN) as i64;
+                }
+                if new_first_lanes < dst {
+                    new_first_lanes = placed.min(old_first_lanes);
+                }
+            }
+        }
+        self.targets.first_lanes = new_first_lanes;
+        self.waiting.begin(dst)?;
+        self.make_room(keys)?;
+        if remaining > 0 && origin_place == self.frame_start && self.frame_start > 0 {
+            self.waiting.push(&self.targets.keys[placed..dst], placed);
+            self.targets.left = placed;
+            self.cursor = self.frame_start;
+        } else if dst > placed {
+            self.targets.left = dst;
+            self.cursor = origin_place;
+        } else {
+            // Only unplaced `0..placed` remain in earlier frames.
+            self.targets.left = placed;
+            self.cursor = self.frame_start;
+        }
+        self.bound = i64::MAX;
+        self.block_rows = FIRST_BLOCK;
+        Ok(None)
+    }
+
+    /// Runs the sparse single-`SYMBOL` 64-at-a-time SIMD backward scan over `targets[placed..total]`.
+    ///
+    /// # Safety
+    /// The open frame memory is still readable and `raw_right.len() == self.frame.row_count()`.
+    unsafe fn run_sparse_symbol_scan<const HAS_AFTER: bool>(
+        &mut self,
+        keys: &SearchKeys,
+        info: DirectSymbolInfo,
+        raw_right: &[u32],
+        allow_direct: bool,
+    ) -> KernelResult<Option<Progress>> {
+        // SAFETY: forwarded to the caller.
+        let times = unsafe { self.frame.times() };
+        let placed = self.targets.placed;
+        let total = self.targets.left;
+        let in_frame = total - placed;
+        let max_scan = if info.key_count() <= SPARSE_SCAN_SMALL_KEYS {
+            SPARSE_SCAN_SMALL_KEYS
+        } else {
+            SPARSE_SCAN_LARGE_KEYS
+        };
+
+        self.sweep.sparse_matched.resize(in_frame, NO_ROW)?;
+        self.sweep.unresolved_lo.resize(in_frame, u32::MAX)?;
+        let after_slice: &[i64] = if HAS_AFTER {
+            &self.targets.after[placed..total]
+        } else {
+            &[]
+        };
+        let (scanned, unresolved_count) = dispatch(
+            self.tier,
+            SparseSymbolScan::<HAS_AFTER> {
+                raw_right,
+                times,
+                frame_start: self.frame_start,
+                info,
+                places: &self.targets.through[placed..total],
+                keys: &self.targets.keys[placed..total],
+                after: after_slice,
+                max_scan,
+                matched: &mut self.sweep.sparse_matched[..in_frame],
+                unresolved_lo: &mut self.sweep.unresolved_lo[..in_frame],
+            },
+        );
+        self.rows_read += scanned;
+        self.cursor = self.targets.place(total - 1);
+
+        let is_direct_eligible = allow_direct
+            && !self.from_other_frame
+            && placed == 0
+            && self.held.is_copied()
+            && self.frame_can_gather_direct();
+        if is_direct_eligible && unresolved_count == 0 {
+            for i in 0..in_frame {
+                let row = self.sweep.sparse_matched[i];
+                if row != NO_ROW {
+                    self.found[self.targets.rows[placed + i] as usize] = row;
+                }
+            }
+            self.targets.left = 0;
+            self.is_direct_frame = true;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        // Materialize matched rows into `HeldRows` (deduplicated via sorted pairs).
+        self.sweep.pairs.clear();
+        self.sweep.unresolved.clear();
+        let mut has_resolved_from_track = false;
+        for i in 0..in_frame {
+            let target = placed + i;
+            let row = self.sweep.sparse_matched[i];
+            if row != NO_ROW {
+                let out_row = self.targets.rows[target];
+                self.sweep
+                    .pairs
+                    .push(((row as u64) << 32) | (out_row as u64))?;
+            } else {
+                let lo = self.sweep.unresolved_lo[i];
+                if lo != u32::MAX {
+                    let lo_place = self.frame_start + lo as u64;
+                    let key = self.targets.keys[target];
+                    match self.track.latest(key, lo_place) {
+                        Ok(NO_ROW) => {}
+                        Ok(held_row) => {
+                            has_resolved_from_track = true;
+                            let time = if HAS_AFTER {
+                                self.held.time_of(held_row)
+                            } else {
+                                0
+                            };
+                            if self.targets.is_near::<HAS_AFTER>(target, time) {
+                                self.found[self.targets.rows[target] as usize] = held_row;
+                            }
+                        }
+                        Err(_) => {
+                            self.sweep.unresolved.push(i as u32)?;
+                        }
+                    }
+                }
+            }
+        }
+        if has_resolved_from_track {
+            self.from_other_frame = true;
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.materialize_frame_pairs() }?;
+
+        let remaining = self.sweep.unresolved.len();
+        if remaining == 0 && placed == 0 {
+            self.targets.left = 0;
+            // SAFETY: forwarded to the caller.
+            unsafe { self.end(allow_direct) }?;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        // Compact unresolved targets into `self.targets[placed..dst]`, keeping places ascending.
+        let old_first_lanes = self.targets.first_lanes;
+        let mut new_first_lanes = placed.min(old_first_lanes);
+        let mut dst = placed;
+        let mut is_all_at_frame_start = remaining > 0 && self.frame_start > 0;
+        for idx in 0..remaining {
+            let i = self.sweep.unresolved[idx] as usize;
+            if self.sweep.unresolved_lo[i] != 0 {
+                is_all_at_frame_start = false;
+                break;
+            }
+        }
+        let mut prev_place = self.frame_start;
+        for idx in 0..remaining {
+            let i = self.sweep.unresolved[idx] as usize;
+            let src = placed + i;
+            if src < old_first_lanes {
+                new_first_lanes += 1;
+            }
+            let lo = self.sweep.unresolved_lo[i] as u64;
+            let new_place = if is_all_at_frame_start {
+                self.frame_start
+            } else {
+                // Keep every placed target strictly `> self.frame_start` so `read_block` never underflows.
+                let candidate = self.frame_start + lo.max(1);
+                let orig = self.targets.place(src);
+                if candidate >= prev_place && candidate <= orig {
+                    candidate
+                } else {
+                    orig
+                }
+            };
+            prev_place = new_place;
+            self.targets.rows[dst] = self.targets.rows[src];
+            self.targets.keys[dst] = self.targets.keys[src];
+            self.targets.through[dst] = new_place as i64;
+            if HAS_AFTER {
+                self.targets.after[dst] = self.targets.after[src];
+            }
+            dst += 1;
+        }
+        self.targets.rows.truncate(dst);
+        self.targets.keys.truncate(dst);
+        self.targets.through.truncate(dst);
+        if HAS_AFTER {
+            self.targets.after.truncate(dst);
+        }
+        self.targets.first_lanes = new_first_lanes;
+        self.waiting.begin(dst)?;
+        self.make_room(keys)?;
+        if is_all_at_frame_start {
+            self.waiting.push(&self.targets.keys[placed..dst], placed);
+            self.targets.left = placed;
+            self.cursor = self.frame_start;
+        } else if dst > placed {
+            self.targets.left = dst;
+            self.cursor = self.targets.place(dst - 1);
+        } else {
+            self.targets.left = placed;
+            self.cursor = self.frame_start;
+        }
+        self.bound = i64::MAX;
+        self.block_rows = FIRST_BLOCK;
+        Ok(None)
+    }
+
+    /// Materializes packed `(frame_row << 32) | out_row` pairs from the open frame into
+    /// [`HeldRows`], deduplicating identical `frame_row` values.
+    ///
+    /// # Safety
+    /// The open frame is readable and every `frame_row` is `< self.frame.row_count()`.
+    unsafe fn materialize_frame_pairs(&mut self) -> KernelResult<()> {
+        if self.sweep.pairs.is_empty() {
+            return Ok(());
+        }
+        self.sweep.pairs.sort_unstable();
+        let mut prev_row = u32::MAX;
+        let mut prev_place = NO_ROW;
+        for i in 0..self.sweep.pairs.len() {
+            let pair = self.sweep.pairs[i];
+            let frame_row = (pair >> 32) as u32;
+            let out_row = pair as u32;
+            if frame_row != prev_row {
+                self.from_other_frame |= self.held.is_full();
+                // SAFETY: forwarded to the caller.
+                prev_place = unsafe { self.held.take(&self.frame, frame_row as usize) }?;
+                prev_row = frame_row;
+            }
+            self.found[out_row as usize] = prev_place;
+        }
+        self.sweep.pairs.clear();
+        Ok(())
     }
 
     /// Reads the keys of the rows before the cursor, and lists those that count. `oldest` is the
@@ -2140,6 +4325,7 @@ impl TableSearch {
             self.is_direct_taken = false;
             self.held.discard_taken();
             self.track.forget();
+            self.sweep.clear();
         }
     }
 
@@ -2225,8 +4411,12 @@ impl TableSearch {
             if copy.is_err() {
                 self.held.discard_taken();
                 self.track.forget();
+                self.sweep.clear();
             }
             return copy;
+        }
+        if result.is_err() {
+            self.sweep.clear();
         }
         result
     }
@@ -2236,6 +4426,59 @@ impl TableSearch {
         match self.learns_before.take() {
             Some(before) => self.track.learn(self.cursor..before),
             None => Ok(()),
+        }
+    }
+}
+
+/// Gathers fixed-width values directly from an open frame column when `found` stores raw frame rows.
+struct GatherDirectFrame<'a, T: Copy> {
+    src: *const u8,
+    step_bytes: usize,
+    null: T,
+    found: &'a [u32],
+    dst: &'a mut [T],
+}
+
+impl<T: Copy> SimdTask for GatherDirectFrame<'_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { src, step_bytes, null, found, dst } = self;
+        for (out, &entry) in dst.iter_mut().zip(found) {
+            let is_null = entry == NO_ROW;
+            let row = select_unpredictable(is_null, 0, entry as usize);
+            // SAFETY: caller guarantees `frame_rows > 0` and every non-`NO_ROW` entry `< frame_rows`.
+            let val = unsafe { (src.add(row * step_bytes) as *const T).read_unaligned() };
+            *out = select_unpredictable(is_null, null, val);
+        }
+    }
+}
+
+/// Gathers fixed-width values directly from an open frame column via `HeldRows::frame_row_of`.
+struct GatherHeldFrame<'a, T: Copy> {
+    src: *const u8,
+    step_bytes: usize,
+    null: T,
+    found: &'a [u32],
+    held: &'a HeldRows,
+    dst: &'a mut [T],
+}
+
+impl<T: Copy> SimdTask for GatherHeldFrame<'_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { src, step_bytes, null, found, held, dst } = self;
+        for (out, &entry) in dst.iter_mut().zip(found) {
+            *out = if entry == NO_ROW {
+                null
+            } else {
+                let row = held.frame_row_of(entry) as usize;
+                // SAFETY: caller guarantees every non-`NO_ROW` held place maps into `0..frame_rows`.
+                unsafe { (src.add(row * step_bytes) as *const T).read_unaligned() }
+            };
         }
     }
 }
@@ -2270,42 +4513,12 @@ unsafe fn gather_fixed_from_frame(
             } else if is_direct_frame {
                 dispatch(
                     tier,
-                    Loop(
-                        #[inline(always)]
-                        || {
-                            for (out, &entry) in dst.iter_mut().zip(found) {
-                                let is_null = entry == NO_ROW;
-                                let row =
-                                    std::hint::select_unpredictable(is_null, 0, entry as usize);
-                                // SAFETY: `frame_rows > 0` so row 0 is valid, and every non-`NO_ROW`
-                                // entry is `< frame_rows`.
-                                let val = unsafe {
-                                    (src.add(row * step_bytes) as *const $T).read_unaligned()
-                                };
-                                *out = std::hint::select_unpredictable(is_null, null, val);
-                            }
-                        },
-                    ),
+                    GatherDirectFrame { src, step_bytes, null, found, dst },
                 );
             } else {
                 dispatch(
                     tier,
-                    Loop(
-                        #[inline(always)]
-                        || {
-                            for (out, &entry) in dst.iter_mut().zip(found) {
-                                *out = if entry == NO_ROW {
-                                    null
-                                } else {
-                                    let row = held.frame_row_of(entry) as usize;
-                                    // SAFETY: every non-`NO_ROW` held place maps into `0..frame_rows`.
-                                    unsafe {
-                                        (src.add(row * step_bytes) as *const $T).read_unaligned()
-                                    }
-                                };
-                            }
-                        },
-                    ),
+                    GatherHeldFrame { src, step_bytes, null, found, held, dst },
                 );
             }
         }};
@@ -2633,6 +4846,211 @@ mod tests {
                         &format!("rand_k{k}_v{v}_sorted{sorted}"),
                     );
                 }
+            }
+        }
+    }
+
+    struct FindLastTask<'a> {
+        data: &'a [u32],
+        needle: u32,
+    }
+
+    impl SimdTask for FindLastTask<'_> {
+        type Output = Option<usize>;
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) -> Option<usize> {
+            find_last_u32_simd(self.data, self.needle)
+        }
+    }
+
+    #[test]
+    fn find_last_u32_simd_matches_oracle_across_all_tiers_and_distances() {
+        use crate::kernel::simd::Isa;
+
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+        assert!(!tiers.is_empty());
+
+        // 1. Empty and every length from 1..=135 with single and multiple hits.
+        for &tier in &tiers {
+            assert_eq!(dispatch(tier, FindLastTask { data: &[], needle: 7 }), None);
+            for len in 1..=135 {
+                let mut data = vec![99u32; len];
+                // Not found.
+                assert_eq!(
+                    dispatch(tier, FindLastTask { data: &data, needle: 7 }),
+                    None,
+                    "tier={} len={len} absent",
+                    tier.isa().name()
+                );
+                // Test boundary positions inside every slice length.
+                for pos in [
+                    0,
+                    1,
+                    len / 2,
+                    len.saturating_sub(17),
+                    len.saturating_sub(16),
+                    len - 1,
+                ]
+                .into_iter()
+                .filter(|&p| p < len)
+                {
+                    data.fill(99);
+                    data[pos] = 7;
+                    assert_eq!(
+                        dispatch(tier, FindLastTask { data: &data, needle: 7 }),
+                        Some(pos),
+                        "tier={} len={len} pos={pos}",
+                        tier.isa().name()
+                    );
+                }
+                // Multiple hits in the same 16-block and 64-block: must return the highest index.
+                data.fill(99);
+                data[0] = 7;
+                if len > 10 {
+                    data[len - 10] = 7;
+                }
+                if len > 3 {
+                    data[len - 3] = 7;
+                }
+                let expected = data.iter().rposition(|&v| v == 7);
+                assert_eq!(
+                    dispatch(tier, FindLastTask { data: &data, needle: 7 }),
+                    expected,
+                    "tier={} len={len} multi",
+                    tier.isa().name()
+                );
+            }
+        }
+
+        // 2. Exact sparse scan distances including > SPARSE_SCAN_SMALL_KEYS (4096) and special values.
+        let total = 4_200usize;
+        for needle in [0u32, 1, 42, NULL_SYMBOL_CODE, u32::MAX] {
+            let fill = if needle == 123 { 456 } else { 123 };
+            let mut data = vec![fill; total];
+            for dist in [
+                0usize, 1, 2, 15, 16, 17, 63, 64, 65, 127, 128, 129, 1_000, 4_095, 4_096, 4_097,
+            ] {
+                let idx = total - 1 - dist;
+                data.fill(fill);
+                data[idx] = needle;
+                // Place an earlier duplicate as well to verify highest index wins.
+                if idx > 5 {
+                    data[idx - 5] = needle;
+                }
+                for &tier in &tiers {
+                    assert_eq!(
+                        dispatch(tier, FindLastTask { data: &data, needle }),
+                        Some(idx),
+                        "tier={} needle={needle} dist={dist}",
+                        tier.isa().name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_helper_tasks_match_oracle_across_all_tiers() {
+        use crate::kernel::simd::Isa;
+
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+        assert!(!tiers.is_empty());
+
+        for &tier in &tiers {
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+                // 1. AllValidKeys & AllCount
+                let mut keys: Vec<u32> = (0..len as u32).collect();
+                let mut through: Vec<i64> = (0..len as i64).map(|i| 100 + i).collect();
+                assert!(dispatch(tier, AllValidKeys { keys: &keys }));
+                assert!(dispatch(
+                    tier,
+                    AllCount { keys: &keys, through: &through, first_time: 100 }
+                ));
+                if len > 0 {
+                    for bad_pos in [0, len / 2, len - 1] {
+                        keys[bad_pos] = NO_NUMBER;
+                        assert!(!dispatch(tier, AllValidKeys { keys: &keys }));
+                        assert!(!dispatch(
+                            tier,
+                            AllCount { keys: &keys, through: &through, first_time: 100 }
+                        ));
+                        keys[bad_pos] = bad_pos as u32;
+
+                        through[bad_pos] = 99;
+                        assert!(!dispatch(
+                            tier,
+                            AllCount { keys: &keys, through: &through, first_time: 100 }
+                        ));
+                        through[bad_pos] = 100 + bad_pos as i64;
+                    }
+                }
+
+                // 2. FillIotaU32 (including wrapping past u32::MAX)
+                for start in [0u32, 7, u32::MAX - 5] {
+                    let mut out = vec![0xDEAD_BEEFu32; len];
+                    dispatch(tier, FillIotaU32 { start, out: &mut out });
+                    let expected: Vec<u32> =
+                        (0..len as u32).map(|i| start.wrapping_add(i)).collect();
+                    assert_eq!(
+                        out,
+                        expected,
+                        "FillIotaU32 tier={} len={len}",
+                        tier.isa().name()
+                    );
+                }
+
+                // 3. MaxI64Stride (step = 1 SIMD path + step = 3, 7)
+                let vals: Vec<i64> = (0..len as i64)
+                    .map(|i| match i % 5 {
+                        0 => i64::MIN,
+                        1 => -1_000 + i * 17,
+                        2 => i64::MAX - (len as i64 - i),
+                        _ => i * 13,
+                    })
+                    .collect();
+                for step in [1usize, 3, 7] {
+                    let actual = dispatch(tier, MaxI64Stride { values: &vals, step });
+                    let expected = vals.iter().step_by(step).copied().fold(i64::MIN, i64::max);
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "MaxI64Stride tier={} len={len} step={step}",
+                        tier.isa().name()
+                    );
+                }
+
+                // 4. AddOffsetI64
+                for offset in [-1_000i64, 0, 50_000] {
+                    let mut dst = vec![0i64; len];
+                    dispatch(tier, AddOffsetI64 { src: &vals, offset, dst: &mut dst });
+                    let expected: Vec<i64> = vals.iter().map(|&v| v.wrapping_add(offset)).collect();
+                    assert_eq!(
+                        dst,
+                        expected,
+                        "AddOffsetI64 tier={} len={len}",
+                        tier.isa().name()
+                    );
+                }
+
+                // 5. SubLoNarrowU32
+                let lo = 10_000u64;
+                let places: Vec<u64> = (0..len as u64).map(|i| lo + i * 3).collect();
+                let mut rels = vec![u32::MAX; len];
+                dispatch(tier, SubLoNarrowU32 { src: &places, lo, dst: &mut rels });
+                let expected: Vec<u32> = places.iter().map(|&p| (p - lo) as u32).collect();
+                assert_eq!(
+                    rels,
+                    expected,
+                    "SubLoNarrowU32 tier={} len={len}",
+                    tier.isa().name()
+                );
             }
         }
     }

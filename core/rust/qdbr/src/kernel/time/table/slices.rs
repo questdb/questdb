@@ -138,6 +138,24 @@ fn first_inside(spans: &[Span], from: &[i64], to: &[i64]) -> usize {
     first.unwrap_or(from.len())
 }
 
+/// Representation of the rows queued for the next [`Slices::next`] batch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum QueuedRows {
+    Empty,
+    /// Contiguous ascending frame rows `first..first + len` (avoids filling `rows`).
+    ContiguousAsc {
+        first: u32,
+        len: usize,
+    },
+    /// Contiguous descending frame rows starting at `first` going down for `len` rows.
+    ContiguousDesc {
+        first: u32,
+        len: usize,
+    },
+    /// General row list stored in `Slices::rows`.
+    Listed,
+}
+
 /// What one driver reads of the table.
 pub struct Slices {
     /// The column of the times in a frame.
@@ -177,8 +195,9 @@ pub struct Slices {
     is_inside: bool,
     /// The row of the open frame that the driver goes on with.
     row: usize,
-    /// The rows of the open frame that the caller takes next.
+    /// The rows of the open frame that the caller takes next (used only in [`QueuedRows::Listed`]).
     rows: AcVec<u32>,
+    queued: QueuedRows,
     /// Whether the active ascending range slice starts at row 0 to include NULL (`i64::MIN`) rows.
     include_nulls: bool,
     /// Whether the active range slice walks frames and rows in descending timestamp order.
@@ -217,6 +236,7 @@ impl Renew for Slices {
         self.desc_started = false;
         self.desc_frame = None;
         (self.desc_lo, self.desc_hi, self.desc_in_frame) = (0, 0, false);
+        self.queued = QueuedRows::Empty;
         let Self { to, wanted, read, frame, rows, .. } = self;
         renew_all(&mut [to, wanted, read, frame, rows], excess);
     }
@@ -248,6 +268,7 @@ impl Slices {
             is_inside: false,
             row: 0,
             rows: AcVec::new_in(allocator.clone()),
+            queued: QueuedRows::Empty,
             include_nulls: false,
             is_descending: false,
             desc_include_nulls: false,
@@ -476,6 +497,7 @@ impl Slices {
     pub unsafe fn next(&mut self, table: &Table, batch: &mut RowBatch) -> KernelResult<Progress> {
         batch.clear();
         self.rows.clear();
+        self.queued = QueuedRows::Empty;
         if !self.is_reading {
             return Ok(Progress::DoneEarly);
         }
@@ -510,7 +532,7 @@ impl Slices {
                 std::mem::swap(&mut self.wanted, &mut self.read);
             }
         }
-        if !self.rows.is_empty() {
+        if self.queued_len() > 0 {
             unsafe { self.put(batch) }?;
             return Ok(Progress::HasOutput);
         }
@@ -657,7 +679,7 @@ impl Slices {
                 batch_cap = batch_cap.min(limit.clamp(1, BATCH_ROWS));
             }
             let left = &times[self.row..];
-            let left = &left[..left.len().min(batch_cap.saturating_sub(self.rows.len()))];
+            let left = &left[..left.len().min(batch_cap.saturating_sub(self.queued_len()))];
             let end = if self.memory_full && self.windows_end.is_none() {
                 span.last.min(self.to.first().copied().unwrap_or(span.last))
             } else {
@@ -671,7 +693,7 @@ impl Slices {
             }
             let is_at_end = self.row + count == times.len();
             let first = self.row as u32;
-            self.rows.extend(first..first + count as u32)?;
+            self.push_asc_rows(first, count)?;
             self.row += count;
             self.count += count;
             if let Some(last) = last.filter(|&last| self.is_full(last)) {
@@ -684,7 +706,7 @@ impl Slices {
                 self.end_before(next_after);
                 return Ok(None);
             }
-            if self.rows.len() >= batch_cap {
+            if self.queued_len() >= batch_cap {
                 return Ok(self.frame.number());
             }
             if is_at_end {
@@ -817,12 +839,11 @@ impl Slices {
                 batch_cap = batch_cap.min(limit.clamp(1, BATCH_ROWS));
             }
             let avail = self.desc_hi - self.desc_lo;
-            let room = batch_cap.saturating_sub(self.rows.len());
+            let room = batch_cap.saturating_sub(self.queued_len());
             let take = avail.min(room);
             let new_hi = self.desc_hi - take;
-            self.rows.reserve(take)?;
-            for idx in (new_hi..self.desc_hi).rev() {
-                self.rows.push(idx as u32)?;
+            if take > 0 {
+                self.push_desc_rows((self.desc_hi - 1) as u32, take)?;
             }
             self.desc_hi = new_hi;
             self.count += take;
@@ -836,7 +857,7 @@ impl Slices {
                 }
             }
 
-            if !self.rows.is_empty() {
+            if self.queued_len() > 0 {
                 let has_more = self.desc_in_frame
                     || self.desc_frame.is_some()
                     || (!self.desc_in_nulls
@@ -921,37 +942,116 @@ impl Slices {
         }
     }
 
+    #[inline(always)]
+    fn queued_len(&self) -> usize {
+        match self.queued {
+            QueuedRows::Empty => 0,
+            QueuedRows::ContiguousAsc { len, .. } | QueuedRows::ContiguousDesc { len, .. } => len,
+            QueuedRows::Listed => self.rows.len(),
+        }
+    }
+
+    fn push_asc_rows(&mut self, first: u32, count: usize) -> KernelResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        match self.queued {
+            QueuedRows::Empty => {
+                self.queued = QueuedRows::ContiguousAsc { first, len: count };
+                return Ok(());
+            }
+            QueuedRows::ContiguousAsc { first: prev_first, len }
+                if prev_first as usize + len == first as usize =>
+            {
+                self.queued = QueuedRows::ContiguousAsc { first: prev_first, len: len + count };
+                return Ok(());
+            }
+            QueuedRows::ContiguousAsc { first: prev_first, len } => {
+                append_asc_rows(&mut self.rows, prev_first, len)?;
+                self.queued = QueuedRows::Listed;
+            }
+            QueuedRows::ContiguousDesc { first: prev_first, len } => {
+                append_desc_rows(&mut self.rows, prev_first, len)?;
+                self.queued = QueuedRows::Listed;
+            }
+            QueuedRows::Listed => {}
+        }
+        append_asc_rows(&mut self.rows, first, count)
+    }
+
+    fn push_desc_rows(&mut self, first: u32, count: usize) -> KernelResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.queued == QueuedRows::Empty
+            && self.frame.columns().iter().all(|column| column.index == 0)
+        {
+            self.queued = QueuedRows::ContiguousDesc { first, len: count };
+            return Ok(());
+        }
+        if let QueuedRows::ContiguousDesc { first: prev_first, len } = self.queued {
+            append_desc_rows(&mut self.rows, prev_first, len)?;
+            self.queued = QueuedRows::Listed;
+        } else if let QueuedRows::ContiguousAsc { first: prev_first, len } = self.queued {
+            append_asc_rows(&mut self.rows, prev_first, len)?;
+            self.queued = QueuedRows::Listed;
+        } else if self.queued == QueuedRows::Empty {
+            self.queued = QueuedRows::Listed;
+        }
+        append_desc_rows(&mut self.rows, first, count)
+    }
+
     /// Writes the listed rows to `batch`, with the columns of the frame.
     ///
     /// # Safety
     /// As for [`Slices::next`].
     unsafe fn put(&self, batch: &mut RowBatch) -> KernelResult<()> {
-        let len = self.rows.len();
-        let (first, last) = (self.rows[0], self.rows[len - 1]);
-        if !self.is_descending && last >= first && (last - first) as usize + 1 == len {
-            for column in 0..self.frame.columns().len() {
-                batch.add(self.frame.column_from(column as u32, first as usize)?)?;
-            }
-        } else if self.is_descending
-            && first >= last
-            && (first - last) as usize + 1 == len
-            && self.frame.columns().iter().all(|column| column.index == 0)
-        {
-            for column in 0..self.frame.columns().len() {
-                batch.add(
-                    self.frame
-                        .column_reverse_from(column as u32, first as usize)?,
-                )?;
-            }
-        } else {
-            // SAFETY: the rows are those of the frame, and stay until the next call.
-            unsafe {
-                batch.borrow_rows(&self.rows);
-                for column in self.frame.columns() {
-                    batch.select(column)?;
+        match self.queued {
+            QueuedRows::Empty => batch.end(0, None),
+            QueuedRows::ContiguousAsc { first, len } => {
+                for column in 0..self.frame.columns().len() {
+                    batch.add(self.frame.column_from(column as u32, first as usize)?)?;
                 }
+                batch.end(len, None)
+            }
+            QueuedRows::ContiguousDesc { first, len } => {
+                for column in 0..self.frame.columns().len() {
+                    batch.add(
+                        self.frame
+                            .column_reverse_from(column as u32, first as usize)?,
+                    )?;
+                }
+                batch.end(len, None)
+            }
+            QueuedRows::Listed => {
+                let len = self.rows.len();
+                // SAFETY: the rows are those of the frame, and stay until the next call.
+                unsafe {
+                    batch.borrow_rows(&self.rows);
+                    for column in self.frame.columns() {
+                        batch.select(column)?;
+                    }
+                }
+                batch.end(len, None)
             }
         }
-        batch.end(len, None)
     }
+}
+
+fn append_asc_rows(rows: &mut AcVec<u32>, first: u32, count: usize) -> KernelResult<()> {
+    let old = rows.len();
+    rows.resize(old + count, 0)?;
+    for (i, dst) in rows[old..].iter_mut().enumerate() {
+        *dst = first + i as u32;
+    }
+    Ok(())
+}
+
+fn append_desc_rows(rows: &mut AcVec<u32>, first: u32, count: usize) -> KernelResult<()> {
+    let old = rows.len();
+    rows.resize(old + count, 0)?;
+    for (i, dst) in rows[old..].iter_mut().enumerate() {
+        *dst = first - i as u32;
+    }
+    Ok(())
 }

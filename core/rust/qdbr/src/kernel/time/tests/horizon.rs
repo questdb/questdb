@@ -977,3 +977,345 @@ fn horizon_wide_span_kway_merge_and_collected_lanes_match_oracle() {
         });
     }
 }
+
+#[test]
+fn horizon_counting_sort_and_sweep_cover_offsets_snapshots_clocks_and_nulls() {
+    let mut rng = StdRng::seed_from_u64(0xB071_2026);
+
+    // 1. Single-SYMBOL table right side (triggers DirectSymbol + PendingHorizon + counting sort
+    //    by place + forward sweep + r_next_first snapshot carry-over across overlapping groups).
+    let offset_sets: Vec<Vec<i64>> = vec![
+        vec![0],
+        vec![-100, -50, 0, 50, 100],
+        (-10..=10).map(|i| i * 25).collect(), // 21 offsets (dense overlap)
+        (-30..=30).map(|i| i * 10).collect(), // 61 offsets (heavy multi-group overlap)
+        vec![-20, -20, 0, 0, 20, 20],         // duplicate ascending offsets
+    ];
+
+    // Unsorted offsets must be rejected by HorizonSpec::new.
+    {
+        let tas = TestAllocatorState::new();
+        let alloc = &tas.allocator();
+        let err = HorizonSpec::new((0, MICRO), &[20, -20, 0], &[], alloc);
+        assert!(err.is_err(), "expected unsorted offsets to be rejected");
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    for offsets in &offset_sets {
+        for &(key_ty, frame_max, batch_most) in &[
+            (Some(SqlType::SYMBOL), 4_000usize, 256usize), // single-frame overlap
+            (Some(SqlType::SYMBOL), 450, 200),             // multi-frame / partition boundaries
+            (Some(SqlType::VARCHAR), 600, 180),            // non-direct key sweep
+            (None, 600, 180),                              // unkeyed
+        ] {
+            let mut case = HorizonCase::new(
+                MICRO,
+                &[(key_ty, MICRO)],
+                (400, 1_600),
+                offsets.clone(),
+                &mut rng,
+            );
+            case.most = batch_most;
+            // Leading NULL_TIME on left + dense ascending timestamps.
+            for (i, row) in case.left.rows.iter_mut().enumerate() {
+                row[1] = long(if i == 0 {
+                    i64::MIN
+                } else {
+                    20_000 + i as i64 * 4
+                });
+            }
+            for (i, row) in case.sides[0].0.relation.rows.iter_mut().enumerate() {
+                row[1] = long(19_000 + i as i64 * 2);
+            }
+            case.tables[0] = Some(TableCase::new(
+                &mut case.sides[0].0,
+                frame_max,
+                false,
+                &mut rng,
+            ));
+            case.check(&mut rng);
+        }
+    }
+
+    // 2. Mixed MICRO/NANO clocks with leading left NULL_TIME and minimum valid right timestamp (`i64::MIN + 1`).
+    for &(left_unit, right_unit) in &[(MICRO, NANO), (NANO, MICRO)] {
+        let offsets = vec![-50, 0, 50, 100];
+        let mut case = HorizonCase::new(
+            left_unit,
+            &[(Some(SqlType::SYMBOL), right_unit)],
+            (120, 500),
+            offsets,
+            &mut rng,
+        );
+        case.most = 60;
+        let l_step = if left_unit == NANO { 4_000 } else { 4 };
+        let r_step = if right_unit == NANO { 2_000 } else { 2 };
+        for (i, row) in case.left.rows.iter_mut().enumerate() {
+            row[1] = long(if i < 2 {
+                i64::MIN
+            } else {
+                20_000 * l_step + i as i64 * l_step
+            });
+        }
+        for (i, row) in case.sides[0].0.relation.rows.iter_mut().enumerate() {
+            row[1] = long(if i == 0 {
+                i64::MIN + 1
+            } else {
+                20_000 * r_step + i as i64 * r_step
+            });
+        }
+        case.tables[0] = Some(TableCase::new(&mut case.sides[0].0, 200, false, &mut rng));
+        case.check(&mut rng);
+    }
+
+    // 3. OOM (`breach_everywhere`) across PendingHorizon counting sort + forward sweep.
+    let mut case = HorizonCase::new(
+        MICRO,
+        &[(Some(SqlType::SYMBOL), MICRO)],
+        (200, 800),
+        (-5..=5).map(|i| i * 20).collect(),
+        &mut rng,
+    );
+    case.most = 100;
+    for (i, row) in case.left.rows.iter_mut().enumerate() {
+        row[1] = long(10_000 + i as i64 * 4);
+    }
+    for (i, row) in case.sides[0].0.relation.rows.iter_mut().enumerate() {
+        row[1] = long(9_800 + i as i64 * 2);
+    }
+    case.tables[0] = Some(TableCase::new(&mut case.sides[0].0, 350, false, &mut rng));
+    breach_everywhere(|tas| {
+        let mut r = StdRng::seed_from_u64(0xB071_2027);
+        let way = Way { drivers: 1, has_threads: false, expected_rows: 0 };
+        case.run(way, &mut r, tas).map(|_| ())
+    });
+}
+
+#[test]
+fn materialize_pending_horizon_advances_track_next_first_when_early_lanes_drop() {
+    use crate::kernel::time::table::frames::{FrameDesc, FrameRows, Table};
+
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xC071_2026);
+
+    // Build a 2-frame SYMBOL right table with exact `first_time = 10_000`:
+    // - Frame 0 (`ts = 10_000..13_999`, 300 rows):
+    //   row 0 = (sym 'a', ts = 10_000, id = 100)
+    //   rows 1..298 = (sym 'b', ts = 10_001..13_498)
+    //   row 299 = (sym 'a', ts = 13_500, id = 999)  <-- future row for Group 2's ts = 11_000!
+    // - Frame 1 (`ts = 15_000..15_199`, 200 rows): all (sym 'b'), > LEARN_AFTER (100) so backward
+    //   search from Group 1 learns row 299 (sym 'a', id = 999) into Track.
+    let mut right_rows = Vec::with_capacity(500);
+    right_rows.push(vec![
+        Some(b"a".to_vec()),
+        long(10_000),
+        long(100),
+        Some(b"early-a".to_vec()),
+    ]);
+    for i in 1..299i64 {
+        right_rows.push(vec![
+            Some(b"b".to_vec()),
+            long(10_000 + i * 10),
+            long(i),
+            Some(b"b-row".to_vec()),
+        ]);
+    }
+    right_rows.push(vec![
+        Some(b"a".to_vec()),
+        long(13_500),
+        long(999),
+        Some(b"future-a".to_vec()),
+    ]);
+    for i in 0..200i64 {
+        right_rows.push(vec![
+            Some(b"b".to_vec()),
+            long(15_000 + i),
+            long(1_000 + i),
+            Some(b"f1-b".to_vec()),
+        ]);
+    }
+    let right_rel = Relation::new(
+        vec![SqlType::SYMBOL, MICRO, SqlType::LONG, SqlType::VARCHAR],
+        right_rows,
+        1,
+        &mut rng,
+    );
+    let right_case = RightCase {
+        relation: right_rel,
+        keys: vec![KeyColumn {
+            ty: SqlType::SYMBOL,
+            build: 0,
+            probe: 0,
+            is_null_equal: false,
+        }],
+        time: 1,
+        output: vec![2],
+        dense: vec![],
+    };
+
+    // Left batches:
+    // - Group 1 (2 rows): ts = [1_000, 1_100], offsets = [0, 14_000].
+    //   Lane 0 ([1_000, 1_100]) < first_time (10_000) -> dropped in materialize_pending_horizon!
+    //   Lane 1 ([15_000, 15_100]) lands in Frame 1 while min_ts (1_000) < Frame 1's times[0]
+    //   (15_000) -> forces fallback from `next_pending_horizon` to `materialize_pending_horizon`.
+    // - Group 2 (2 rows): ts = [11_000, 11_100], offsets = [0, 14_000].
+    //   Lane 0 ([11_000, 11_100]) is >= Group 1's first_active (10_000) and < Group 1's
+    //   targets.through[0] (15_000). Without advancing `track.next_first` to 15_000 in
+    //   `materialize_pending_horizon`, Group 2 would reuse Track and wrongly return future id 999!
+    let left_rel = Relation::new(
+        vec![SqlType::SYMBOL, MICRO, SqlType::LONG],
+        vec![
+            vec![Some(b"a".to_vec()), long(1_000), long(0)],
+            vec![Some(b"a".to_vec()), long(1_100), long(1)],
+            vec![Some(b"a".to_vec()), long(11_000), long(2)],
+            vec![Some(b"a".to_vec()), long(11_100), long(3)],
+        ],
+        2,
+        &mut rng,
+    );
+
+    let table_spec = Arc::try_new_in(
+        crate::kernel::time::table::search::TableSpec::new(
+            crate::kernel::time::table::search::TableParts {
+                output: &[(2, SqlType::LONG)],
+                time: (1, MICRO),
+                keys: &[crate::kernel::key_columns::KeyPart {
+                    ty: SqlType::SYMBOL,
+                    is_null_equal: false,
+                }],
+                left_keys: &[0],
+                right_keys: &[0],
+                check: None,
+                is_filtered: false,
+            },
+            alloc,
+        )
+        .unwrap(),
+        alloc.clone(),
+    )
+    .unwrap();
+    let offsets = [0i64, 14_000];
+    let spec = Arc::try_new_in(
+        HorizonSpec::new(
+            (1, MICRO),
+            &offsets,
+            &[HorizonSide::Table(table_spec)],
+            alloc,
+        )
+        .unwrap(),
+        alloc.clone(),
+    )
+    .unwrap();
+    let mut driver = HorizonDriver::new(spec, alloc).unwrap();
+
+    let frame_descs = [
+        FrameDesc {
+            first_time: 10_000,
+            last_time: 13_500,
+            rows: 300,
+            is_exact: 1,
+        },
+        FrameDesc {
+            first_time: 15_000,
+            last_time: 15_199,
+            rows: 200,
+            is_exact: 1,
+        },
+    ];
+    let table =
+        unsafe { Table::new(&frame_descs, &[right_case.relation.symbol_map(0)], alloc) }.unwrap();
+    let f0_batch = right_case
+        .relation
+        .batch(&right_case.relation.rows[0..300], &mut rng);
+    let f1_batch = right_case
+        .relation
+        .batch(&right_case.relation.rows[300..500], &mut rng);
+    let f0_times: Vec<i64> = right_case.relation.rows[0..300]
+        .iter()
+        .map(|r| time_of(&r[1]))
+        .collect();
+    let f1_times: Vec<i64> = right_case.relation.rows[300..500]
+        .iter()
+        .map(|r| time_of(&r[1]))
+        .collect();
+    let mut f0_descs = f0_batch.descs.clone();
+    f0_descs[1] = crate::kernel::time::dense(MICRO, &f0_times);
+    let mut f1_descs = f1_batch.descs.clone();
+    f1_descs[1] = crate::kernel::time::dense(MICRO, &f1_times);
+    let lasting = [1u8; 4];
+
+    let mut outputs = Outputs::new(alloc);
+    let mut results: Vec<(i64, i64)> = Vec::new();
+    for range in [0..2usize, 2..4usize] {
+        let l_batch = left_rel.batch(&left_rel.rows[range.clone()], &mut rng);
+        let rights = [HorizonRight::Table(&table)];
+        unsafe { driver.begin(&rights, &l_batch.descs, range.len()) }.unwrap();
+        loop {
+            match unsafe { driver.next(&rights, outputs.batch()) }.unwrap() {
+                Progress::HasOutput => {
+                    for row in outputs.take() {
+                        let horizon_ts = time_of(&row[4]);
+                        let matched_id = time_of(&row[5]);
+                        results.push((horizon_ts, matched_id));
+                    }
+                    outputs.end();
+                }
+                Progress::NeedsInput => {
+                    let Some((_, search)) = driver.search() else {
+                        break;
+                    };
+                    let (descs, rows) = match search.wanted() {
+                        0 => (&f0_descs[..], 300),
+                        1 => (&f1_descs[..], 200),
+                        w => panic!("unexpected wanted frame {w}"),
+                    };
+                    unsafe {
+                        search
+                            .open_frame(
+                                &table,
+                                FrameRows {
+                                    columns: descs,
+                                    rows,
+                                    lasting: &lasting,
+                                    passing: None,
+                                    is_decided: true,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected progress {other:?}"),
+            }
+        }
+        l_batch.end();
+    }
+    // Group 1:
+    //   ts=1_000, off=0 -> horizon=1_000 -> no match (i64::MIN)
+    //   ts=1_000, off=14_000 -> horizon=15_000 -> id 999 (ts=13_500)
+    //   ts=1_100, off=0 -> horizon=1_100 -> no match (i64::MIN)
+    //   ts=1_100, off=14_000 -> horizon=15_100 -> id 999 (ts=13_500)
+    // Group 2:
+    //   ts=11_000, off=0 -> horizon=11_000 -> MUST be id 100 (ts=10_000), NOT future id 999!
+    //   ts=11_000, off=14_000 -> horizon=25_000 -> id 999 (ts=13_500)
+    //   ts=11_100, off=0 -> horizon=11_100 -> MUST be id 100 (ts=10_000), NOT future id 999!
+    //   ts=11_100, off=14_000 -> horizon=25_100 -> id 999 (ts=13_500)
+    assert_eq!(
+        results,
+        vec![
+            (1_000, i64::MIN),
+            (15_000, 999),
+            (1_100, i64::MIN),
+            (15_100, 999),
+            (11_000, 100),
+            (25_000, 999),
+            (11_100, 100),
+            (25_100, 999),
+        ]
+    );
+
+    f0_batch.end();
+    f1_batch.end();
+    drop((driver, outputs, table));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
