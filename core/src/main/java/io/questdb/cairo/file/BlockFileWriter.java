@@ -79,6 +79,10 @@ public class BlockFileWriter implements Closeable {
         isCommitted = false;
     }
 
+    /**
+     * Writes the appended blocks to the file and publishes them. When it throws, the file still holds the blocks of
+     * the last successful commit, or no committed block when there was none.
+     */
     public void commit() {
         if (!blockMemoryHandle.isCommitted) {
             throw CairoException.critical(0).put("block must be committed before writer commit call");
@@ -125,7 +129,12 @@ public class BlockFileWriter implements Closeable {
         setVersionVolatile(currentVersion);
 
         if (commitMode != CommitMode.NOSYNC) {
-            file.sync(commitMode == CommitMode.ASYNC);
+            try {
+                file.sync(commitMode == CommitMode.ASYNC);
+            } catch (Throwable th) {
+                unpublish(currentVersion);
+                throw th;
+            }
         }
 
         reset();
@@ -190,6 +199,15 @@ public class BlockFileWriter implements Closeable {
 
     private void setVersionVolatile(final long version) {
         Unsafe.putLongVolatile(file.getPageAddress(0) + HEADER_VERSION_OFFSET, version);
+    }
+
+    // Selects the previous region again after the commit that published failedVersion failed. The version moves on
+    // rather than back: slots alternate by version parity, so the next version selects the previous region, which the
+    // failed commit did not touch. Going back would let the next commit publish failedVersion again for another region,
+    // and BlockFileReader accepts the region it copied as long as the version is still the same. The first commit has
+    // no previous region: version 0 marks a file without one.
+    private void unpublish(final long failedVersion) {
+        setVersionVolatile(failedVersion > 1 ? failedVersion + 1 : 0);
     }
 
     // Depends on the state of memory, blockOffset and blockCount from the outer scope

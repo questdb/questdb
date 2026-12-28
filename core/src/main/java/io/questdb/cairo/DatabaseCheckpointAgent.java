@@ -215,17 +215,22 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
     /**
      * Restore _preferences~store from checkpoint to db_root if it exists in the checkpoint.
-     * This will overwrite any existing file at the destination.
+     * This will overwrite any existing file at the destination. Throws when the copy fails: the
+     * copy may have truncated the destination by then, and a start that went on without the
+     * preferences would remove the checkpoint, and their only copy with it.
      */
     private static void restorePreferencesStore(FilesFacade ff, Path dstPath, int rootLen, Path srcPath, int snapshotDbLen) {
         srcPath.trimTo(snapshotDbLen).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
         if (ff.exists(srcPath.$())) {
             dstPath.trimTo(rootLen).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
             if (ff.copy(srcPath.$(), dstPath.$()) < 0) {
-                LOG.error().$("could not restore _preferences~store [errno=").$(ff.errno()).I$();
-            } else {
-                LOG.info().$("_preferences~store restored from checkpoint").$();
+                throw CairoException.critical(ff.errno())
+                        .put("Recovery failed. Could not copy ").put(SettingsStore.PREFERENCES_FILE_NAME)
+                        .put(" file [src=").put(srcPath)
+                        .put(", dst=").put(dstPath)
+                        .put(']');
             }
+            LOG.info().$("_preferences~store restored from checkpoint").$();
         }
     }
 

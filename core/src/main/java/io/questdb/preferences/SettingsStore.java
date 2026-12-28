@@ -8,6 +8,8 @@ import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.json.JsonException;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
@@ -28,6 +30,7 @@ import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.str;
 
 public class SettingsStore implements Closeable {
     public static final String PREFERENCES_FILE_NAME = "_preferences~store";
+    private static final Log LOG = LogFactory.getLog(SettingsStore.class);
     private static final String PREFERENCES_VERSION = "preferences.version";
     private final BlockFileReader blockFileReader;
     private final BlockFileWriter blockFileWriter;
@@ -162,8 +165,7 @@ public class SettingsStore implements Closeable {
         }
         stagedPreferencesMap.putAll(parserMap);
         checkLimits(stagedPreferencesMap);
-        // when this fails, the preferences and their version stay as they were, and the next save
-        // replaces whatever reached the file
+        // when this fails, the preferences and their version stay as they were, here and in the file
         persist(stagedPreferencesMap, version + 1);
 
         final PreferencesMap savedPreferencesMap = stagedPreferencesMap;
@@ -198,7 +200,11 @@ public class SettingsStore implements Closeable {
     private void load(LPSZ preferencesPath, PreferencesMap map) {
         map.clear();
         try (BlockFileReader reader = blockFileReader) {
-            reader.of(preferencesPath);
+            if (!reader.ofCommitted(preferencesPath)) {
+                // the first save created the file, and then failed or did not get to finish
+                LOG.advisory().$("the preferences file holds no saved preferences, starting without any [path=").$(preferencesPath).I$();
+                return;
+            }
             version = map.readFromBlock(reader.getCursor(), maxEntries, maxSize);
         }
     }

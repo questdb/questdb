@@ -45,6 +45,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,6 +55,7 @@ import static io.questdb.preferences.SettingsStore.Mode.MERGE;
 import static io.questdb.preferences.SettingsStore.Mode.OVERWRITE;
 
 public class SettingsStoreLimitsTest extends AbstractCairoTest {
+    private static final String NO_SAVED_PREFERENCES = "the preferences file holds no saved preferences, starting without any";
     private static final int UNLIMITED = Integer.MAX_VALUE;
 
     @Test
@@ -131,15 +133,28 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                     ff.fault = fault;
                     TestUtils.assertContains(assertSaveFails(store, "{\"a\":\"1\",\"b\":\"2\"}", MERGE, 0), fault.message);
                     assertPreferences(store, 0, "{}");
-
                     ff.fault = null;
+
+                    // a restart before the next save finds the file without any preferences in it, unless the
+                    // failed save could not even create it
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try {
+                        assertReload(conf, 0, "{}");
+                        if (fault == WriteFault.OPEN) {
+                            capture.drain();
+                            capture.assertNotLogged(NO_SAVED_PREFERENCES);
+                        } else {
+                            capture.waitFor(NO_SAVED_PREFERENCES + " [path=" + conf.getDbRoot());
+                        }
+                    } finally {
+                        capture.stop();
+                    }
+
                     save(store, "{\"c\":\"3\",\"d\":\"4\"}", MERGE, 0);
                     assertPreferences(store, 1, "{\"c\":\"3\",\"d\":\"4\"}");
                 }
-                try (SettingsStore store = new SettingsStore(conf)) {
-                    store.init();
-                    assertPreferences(store, 1, "{\"c\":\"3\",\"d\":\"4\"}");
-                }
+                assertReload(conf, 1, "{\"c\":\"3\",\"d\":\"4\"}");
             });
         }
     }
@@ -164,17 +179,17 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                         assertPreferences(store, 1, "{\"a\":\"1\"}");
                         Assert.assertEquals(1, listenerCalls[0]);
 
-                        // the limits do not count the entries of the failed save: 3 entries fit, 5 would not
+                        // a restart before the next save does not bring the failed save back
                         ff.fault = null;
+                        assertReload(conf, 1, "{\"a\":\"1\"}");
+
+                        // the limits do not count the entries of the failed save: 3 entries fit, 5 would not
                         save(store, "{\"d\":\"4\",\"e\":\"5\"}", MERGE, 1);
                         assertPreferences(store, 2, "{\"a\":\"1\",\"d\":\"4\",\"e\":\"5\"}");
                         Assert.assertEquals(2, listenerCalls[0]);
                     }
                     // nor does the later save store them
-                    try (SettingsStore store = new SettingsStore(conf)) {
-                        store.init();
-                        assertPreferences(store, 2, "{\"a\":\"1\",\"d\":\"4\",\"e\":\"5\"}");
-                    }
+                    assertReload(conf, 2, "{\"a\":\"1\",\"d\":\"4\",\"e\":\"5\"}");
                 });
             }
         }
@@ -182,31 +197,37 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
 
     @Test
     public void testFailedSaveKeepsDroppedEntries() throws Exception {
-        // startup dropped entries, and the save that would delete them from disk fails: a checkpoint still has them
+        // startup dropped entries, and the save that would delete them from disk fails: a checkpoint and the store
+        // itself still have them. The large value makes the save grow the file.
         final String all = "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"}";
-        assertMemoryLeak(() -> {
-            try (SettingsStore store = newStore(UNLIMITED, UNLIMITED)) {
-                store.init();
-                save(store, all, OVERWRITE, 0);
-            }
+        final String failed = "{\"a\":\"" + "x".repeat((int) Files.PAGE_SIZE) + "\"}";
+        for (WriteFault fault : WriteFault.values()) {
+            for (SettingsStore.Mode mode : SettingsStore.Mode.values()) {
+                assertMemoryLeak(() -> {
+                    final String dbRoot = temp.newFolder().getAbsolutePath();
+                    final String checkpointRoot = temp.newFolder().getAbsolutePath();
+                    try (SettingsStore store = new SettingsStore(newConfiguration(dbRoot, UNLIMITED, UNLIMITED))) {
+                        store.init();
+                        save(store, all, OVERWRITE, 0);
+                    }
 
-            final FaultyFilesFacade ff = new FaultyFilesFacade();
-            final String checkpointRoot = temp.newFolder("checkpoint_after_failed_save").getAbsolutePath();
-            try (
-                    SettingsStore store = new SettingsStore(newConfiguration(root, ff, CommitMode.NOSYNC, 2, UNLIMITED));
-                    Path dstPath = new Path()
-            ) {
-                store.init();
-                ff.fault = WriteFault.OPEN;
-                TestUtils.assertContains(assertSaveFails(store, "{\"a\":\"11\"}", MERGE, 1), WriteFault.OPEN.message);
-                ff.fault = null;
-                store.persistTo(dstPath.of(checkpointRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$(), ff, CommitMode.NOSYNC);
+                    final FaultyFilesFacade ff = new FaultyFilesFacade();
+                    try (
+                            SettingsStore store = new SettingsStore(newConfiguration(dbRoot, ff, CommitMode.SYNC, 2, UNLIMITED));
+                            Path dstPath = new Path()
+                    ) {
+                        store.init();
+                        assertPreferences(store, 1, "{\"a\":\"1\",\"b\":\"2\"}");
+                        ff.fault = fault;
+                        TestUtils.assertContains(assertSaveFails(store, failed, mode, 1), fault.message);
+                        ff.fault = null;
+                        store.persistTo(dstPath.of(checkpointRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$(), ff, CommitMode.NOSYNC);
+                    }
+                    assertReload(newConfiguration(checkpointRoot, UNLIMITED, UNLIMITED), 1, all);
+                    assertReload(newConfiguration(dbRoot, UNLIMITED, UNLIMITED), 1, all);
+                });
             }
-            try (SettingsStore restored = new SettingsStore(newConfiguration(checkpointRoot, UNLIMITED, UNLIMITED))) {
-                restored.init();
-                assertPreferences(restored, 1, all);
-            }
-        });
+        }
     }
 
     @Test
@@ -339,7 +360,7 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                 save(store, atLimit, OVERWRITE, 0);
             }
 
-            // reloading from disk must restore keyValueSize for subsequent MERGE checks
+            // a merge after a reload counts the entries it loaded
             try (SettingsStore store = newStore(UNLIMITED, maxSize)) {
                 store.init();
                 assertPreferences(store, 1, atLimit);
@@ -352,7 +373,7 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                 assertPreferences(store, 2, "{\"a\":\"11\",\"b\":\"2\"}");
             }
 
-            // multi-byte UTF-8 size must also survive reload for subsequent MERGE checks
+            // and counts their UTF-8 bytes
             final String utf8AtLimit = "{\"név\":\"é\"}";
             final int utf8MaxSize = utf8Length(utf8AtLimit);
             try (SettingsStore store = newStore(UNLIMITED, utf8MaxSize)) {
@@ -609,6 +630,14 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
 
     private static void assertRejected(SettingsStore store, String preferences, SettingsStore.Mode mode, long version, String expectedMessage) {
         Assert.assertEquals(expectedMessage, assertSaveFails(store, preferences, mode, version));
+    }
+
+    // asserts what a new store loads from the file, as a server start does
+    private static void assertReload(CairoConfiguration conf, long expectedVersion, String expectedPreferences) throws IOException {
+        try (SettingsStore store = new SettingsStore(conf)) {
+            store.init();
+            assertPreferences(store, expectedVersion, expectedPreferences);
+        }
     }
 
     // asserts that the save fails and changes neither the preferences nor their version; returns the error message

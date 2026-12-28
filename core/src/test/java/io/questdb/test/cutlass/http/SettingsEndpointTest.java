@@ -58,6 +58,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
@@ -803,6 +804,55 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
                     assertSettingsRequest(httpClient, ossSettings(2, "{\"instance_name\":\"instance1\",\"instance_desc\":\"desc2\"}"));
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testPreferencesFirstSaveFailsOnFullDisk() throws Exception {
+        // the disk has room for the file of the first save ever, but not for its content: the client gets an error,
+        // and the server must start again without any preferences, although the empty file is still there
+        final String preferences = "{\"instance_name\":\"instance1\"}";
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            private volatile long preferencesFd = -1;
+
+            @Override
+            public boolean allocate(long fd, long size) {
+                return fd != preferencesFd && super.allocate(fd, size);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (Utf8s.endsWithAscii(name, SettingsStore.PREFERENCES_FILE_NAME)) {
+                    preferencesFd = fd;
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignore = startWithEnvVariables(ff);
+                    HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())
+            ) {
+                final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT).PUT();
+                request.url("/settings?version=0").withContent().putAscii(preferences);
+                try (HttpClient.ResponseHeaders headers = request.send()) {
+                    ClientHttpUtils.awaitStatusCode(headers, "400");
+                    ClientHttpUtils.assertChunkedBodyContains(headers, "{\"error\":\"No space left");
+                }
+                assertSettingsRequest(httpClient, ossSettings(0, "{}"));
+            }
+            final File file = new File(root, "db/" + SettingsStore.PREFERENCES_FILE_NAME);
+            Assert.assertTrue("the failed save must leave the file, or this test shows nothing", file.exists());
+
+            try (
+                    final TestServerMain ignore = startWithEnvVariables();
+                    HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())
+            ) {
+                assertSettingsRequest(httpClient, ossSettings(0, "{}"));
+                savePreferences(httpClient, preferences, OVERWRITE, 0L);
+                assertSettingsRequest(httpClient, ossSettings(1, preferences));
             }
         });
     }

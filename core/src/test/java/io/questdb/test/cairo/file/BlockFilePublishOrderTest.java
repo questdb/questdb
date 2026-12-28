@@ -24,15 +24,19 @@
 
 package io.questdb.test.cairo.file;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.file.AppendableBlock;
+import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileUtils;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.file.ReadableBlock;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -44,12 +48,72 @@ import java.util.List;
  * region into the inactive area, then bumps the version word at offset 0 to select it. The two sit on
  * different pages, so without a barrier a crash can leave the version word durable and its region not, and
  * {@link io.questdb.cairo.file.BlockFileReader} then refuses the file, losing a view or mat-view definition.
- * The test asserts ordering, since a whole-file crash snapshot cannot express "page 0 durable, tail not": the
+ * One test asserts ordering, since a whole-file crash snapshot cannot express "page 0 durable, tail not": the
  * sync that makes the region durable happens while the version word still names the previous region.
+ * The others fail a sync: a commit that throws, even after the bump, must leave the previous region selected.
  */
 public class BlockFilePublishOrderTest extends AbstractCairoTest {
 
     private static final int MSG_TYPE = 1;
+
+    @Test
+    public void testFailedCommitDoesNotReuseItsVersion() throws Exception {
+        // BlockFileReader accepts the region it copied when the version is still the one it started from, so one
+        // version must never name two regions: the failed commit's, and then the next commit's
+        final FailingSyncFacade ff = new FailingSyncFacade();
+        assertMemoryLeak(ff, () -> {
+            try (
+                    Path path = new Path();
+                    BlockFileWriter writer = new BlockFileWriter(ff, CommitMode.SYNC)
+            ) {
+                path.of(engine.getConfiguration().getDbRoot()).concat("defn_failed_version.d");
+                commit(writer, path, 1, 10);
+                final long version = readVersion(writer, path);
+                assertCommitFails(writer, ff, path, 2, -1, 10);
+                final long failedVersion = version + 1;
+                Assert.assertNotEquals(failedVersion, readVersion(writer, path));
+                commit(writer, path, 2, 10);
+                Assert.assertTrue(readVersion(writer, path) > failedVersion);
+            }
+        });
+    }
+
+    @Test
+    public void testFailedCommitKeepsPreviousBlock() throws Exception {
+        // A commit syncs twice, before and after it publishes the version that names the new region. Whichever sync
+        // fails, the commit fails, and readers must still find the block of the last successful one.
+        final FailingSyncFacade ff = new FailingSyncFacade();
+        assertMemoryLeak(ff, () -> {
+            try (
+                    Path path = new Path();
+                    BlockFileWriter writer = new BlockFileWriter(ff, CommitMode.SYNC);
+                    BlockFileReader reader = new BlockFileReader(engine.getConfiguration())
+            ) {
+                path.of(engine.getConfiguration().getDbRoot()).concat("defn_failed_commit.d");
+                for (int failingSync = 1; failingSync <= 2; failingSync++) {
+                    ff.removeQuiet(path.$());
+                    // the first commit has no previous block to keep
+                    assertCommitFails(writer, ff, path, failingSync, -1, 10);
+                    Assert.assertFalse(reader.ofCommitted(path.$()));
+
+                    // the sizes make the writer place the new region both after and before the one in force
+                    commit(writer, path, 1, 10);
+                    assertBlock(reader, path, 1, 10);
+                    assertCommitFails(writer, ff, path, failingSync, -2, 1_000);
+                    assertBlock(reader, path, 1, 10);
+                    assertCommitFails(writer, ff, path, failingSync, -3, 5);
+                    assertBlock(reader, path, 1, 10);
+
+                    commit(writer, path, 2, 2_000);
+                    assertBlock(reader, path, 2, 2_000);
+                    assertCommitFails(writer, ff, path, failingSync, -4, 1);
+                    assertBlock(reader, path, 2, 2_000);
+                    commit(writer, path, 3, 1);
+                    assertBlock(reader, path, 3, 1);
+                }
+            }
+        });
+    }
 
     @Test
     public void testRegionIsDurableBeforeTheVersionWordNamesIt() throws Exception {
@@ -98,6 +162,71 @@ public class BlockFilePublishOrderTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    private static void assertBlock(BlockFileReader reader, Path path, long expectedValue, int expectedCount) {
+        reader.of(path.$());
+        final BlockFileReader.BlockCursor cursor = reader.getCursor();
+        Assert.assertTrue(cursor.hasNext());
+        final ReadableBlock block = cursor.next();
+        Assert.assertEquals((long) expectedCount * Long.BYTES, block.length());
+        for (int i = 0; i < expectedCount; i++) {
+            Assert.assertEquals(expectedValue, block.getLong((long) i * Long.BYTES));
+        }
+        Assert.assertFalse(cursor.hasNext());
+        reader.close();
+    }
+
+    private static void assertCommitFails(BlockFileWriter writer, FailingSyncFacade ff, Path path, int failingSync, long value, int count) {
+        ff.failingSync = failingSync;
+        try {
+            commit(writer, path, value, count);
+            Assert.fail("expected sync " + failingSync + " to fail the commit");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "sync " + failingSync + " failed");
+        } finally {
+            ff.failingSync = 0;
+        }
+    }
+
+    // opens the file, and commits a block of count longs, all equal to value
+    private static void commit(BlockFileWriter writer, Path path, long value, int count) {
+        try (BlockFileWriter w = writer) {
+            w.of(path.$());
+            final AppendableBlock block = w.append();
+            for (int i = 0; i < count; i++) {
+                block.putLong(value);
+            }
+            block.commit(MSG_TYPE);
+            w.commit();
+        }
+    }
+
+    private static long readVersion(BlockFileWriter writer, Path path) {
+        try (BlockFileWriter w = writer) {
+            w.of(path.$());
+            return w.getVersionVolatile();
+        }
+    }
+
+    // fails the given sync of a commit, counted from 1; 0 fails none
+    private static final class FailingSyncFacade extends TestFilesFacadeImpl {
+        private int failingSync;
+        private int syncCount;
+
+        @Override
+        public void msync(long addr, long len, boolean async) {
+            if (++syncCount == failingSync) {
+                throw CairoException.critical(0).put("sync ").put(syncCount).put(" failed");
+            }
+            super.msync(addr, len, async);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            syncCount = 0;
+            return super.openRW(name, opts);
+        }
     }
 
     private static final class VersionAtSyncFacade extends TestFilesFacadeImpl {

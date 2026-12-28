@@ -120,7 +120,6 @@ public class PreferencesMap {
      */
     long readFromBlock(BlockFileReader.BlockCursor cursor, int maxEntries, int maxSize) {
         long version = 0L;
-        long keyValueSize = this.keyValueSize;
         int droppedCount = 0;
 
         long offset = 0;
@@ -168,7 +167,6 @@ public class PreferencesMap {
             }
         }
 
-        this.keyValueSize = keyValueSize;
         hasDroppedEntries = droppedCount > 0;
         if (hasDroppedEntries) {
             LOG.critical()
