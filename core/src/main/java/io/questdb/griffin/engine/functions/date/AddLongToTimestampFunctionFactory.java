@@ -66,6 +66,11 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory, Monot
     }
 
     @Override
+    public long getTimestampShift(FunctionExpression call, ConstantArguments arguments) {
+        return MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1)));
+    }
+
+    @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
         return call.argumentAt(1) instanceof ConstantExpression ? invert(io, MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))),
                 MonotonicTimestampFunction.shiftInputCeiling(isTimestampArgMonotonic, call.getDataType())) : MonotonicTimestampFunction.NONE;
@@ -75,12 +80,6 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory, Monot
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function arg = args.getQuick(0);
         return new AddLongFunc(arg, args.getQuick(1), ColumnType.getTimestampType(arg.getType()));
-    }
-
-    @Override
-    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
-        final long shift = MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1)));
-        return shift != Numbers.LONG_NULL && MonotonicTimestampFunctionFactory.mapShiftRange(range, shift, shift);
     }
 
     @Override
@@ -103,7 +102,7 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory, Monot
      */
     private static boolean preservesOrder(int argumentType, int type, long shift) {
         return argumentType == type && shift != Numbers.LONG_NULL
-                && shift <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxDesignatedTimestamp();
+                && shift <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxValidDesignatedTimestamp();
     }
 
     private static class AddLongFunc extends TimestampFunction implements BinaryFunction, MonotonicTimestampFunction {
