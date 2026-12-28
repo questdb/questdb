@@ -315,8 +315,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     /**
      * Returns why a view cannot be refreshed from the given base table, judging by the designated timestamp types
      * alone, or null when it can: the base table's must equal the view's. REFRESH ... FULL and RESUME refuse such a
-     * base at the statement, after {@link #getBaseTableKindRefusal(TableToken, TableToken)}, and the FULL refresh job
-     * checks again before it truncates.
+     * base at the statement, after {@link #getBaseTableKindRefusal(CairoEngine, TableToken, TableToken)}, and the FULL
+     * refresh job checks again before it truncates.
      */
     public static @Nullable CharSequence getBaseTableTimestampRefusal(
             @NotNull TableToken viewToken,
