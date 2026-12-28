@@ -250,6 +250,7 @@ public final class DriverPipeline extends StageChain {
     public void openMorsel(int ordinal) {
         endingStage = -1;
         clearDrain();
+        setTailGroupMorsel(ordinal);
         if (late == null) {
             final int caller = enterStage(-1);
             try {

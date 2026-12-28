@@ -136,6 +136,12 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     private boolean hasReadBatch;
     // whether the chain's consumer reads only row counts and no column values
     private boolean isCountOnly;
+    // trailing fused GroupDriver::push sink on parallel DriverPipeline, or null
+    private @Nullable NativeRun.GroupPushTarget tailGroupTarget;
+    private int tailGroupDriver;
+    private int tailGroupMorsel;
+    // true when a stage in the trailing native stretch produces a non-shared NativeSymbolTable
+    private boolean isTailGroupBlocked;
     // the consumer of the chain keeps its output batches, see BatchPipeline#retainOutput
     private boolean isOutputRetained;
     // the pool of the stage outputs a later stage or the consumer retains, see BatchOperator#retainsInput
@@ -384,6 +390,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     final void beginRuns() {
         assert executionContext != null;
         nativeRunEnds.clear();
+        isTailGroupBlocked = false;
         if (finishStage >= 0 || meter != null || pendingInjection != null
                 || executionContext.getCairoEngine().getBatchTestHooks().isStageRunDeclined()) {
             return;
@@ -395,13 +402,23 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             while (hi < count && operators.getQuick(hi).isNative()) {
                 hi++;
             }
-            if (hi > lo && (lo == 0 || hi - lo > 1)) {
+            final boolean isTailBlocked = hi > lo && hasNonSharedNativeSymbolTable(lo, hi);
+            final boolean isDriverTailGroup = hi == count && tailGroupTarget != null;
+            if (isDriverTailGroup && isTailBlocked) {
+                isTailGroupBlocked = true;
+            }
+            final boolean hasTailGroup = hi > lo && !isTailBlocked && (
+                    isDriverTailGroup
+                            || (tailGroupTarget == null && this instanceof BatchPipeline && hi < count && operators.getQuick(hi).asGroupPushTarget() != null)
+            );
+            final int end = hasTailGroup && hi < count ? hi + 1 : hi;
+            if (hi > lo && (lo == 0 || end - lo > 1 || hasTailGroup)) {
                 if (nativeRunEnds.size() == 0) {
                     nativeRunEnds.setAll(count, 0);
                 }
                 for (int k = lo; k < hi; k++) {
-                    if (k == 0 || hi - k > 1) {
-                        nativeRunEnds.setQuick(k, hi);
+                    if (k == 0 || end - k > 1 || hasTailGroup) {
+                        nativeRunEnds.setQuick(k, end);
                     }
                 }
             }
@@ -435,6 +452,15 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
 
     final void setCountOnly() {
         isCountOnly = true;
+    }
+
+    final void setTailGroupMorsel(int morsel) {
+        tailGroupMorsel = morsel;
+    }
+
+    final void setTailGroupTarget(NativeRun.GroupPushTarget target, int driver) {
+        tailGroupTarget = target;
+        tailGroupDriver = driver;
     }
 
     /**
@@ -521,6 +547,10 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         nativeRunEnds.clear();
         hasReadBatch = false;
         isCountOnly = false;
+        tailGroupTarget = null;
+        tailGroupDriver = 0;
+        tailGroupMorsel = 0;
+        isTailGroupBlocked = false;
         isOpeningOutputs = false;
         openingOperator = null;
         openingInput = null;
@@ -878,6 +908,9 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 if (slicedInput != null && output.isPooled()) {
                     output.limitPooledRows(slicedInput.getMaxRows());
                 }
+                if (run != null && run.hasGroupPush()) {
+                    run.setGroupMorsel(tailGroupMorsel);
+                }
                 progress = run != null ? run.execute(rows, output, byteLimit, enoughRows(next, stageCount)) : rows != null ? operator.execute(rows, output) : operator.finish(output);
                 if (slicedInput != null) {
                     slicedInput.add(output.getWrittenBytes());
@@ -1234,14 +1267,20 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         }
         boolean isWriting = false;
         try {
-            for (int i = lo; i < hi; i++) {
+            final NativeRun.GroupPushTarget serialGroupTarget = tailGroupTarget == null ? operators.getQuick(hi - 1).asGroupPushTarget() : null;
+            final int nativeHi = serialGroupTarget != null ? hi - 1 : hi;
+            for (int i = lo; i < nativeHi; i++) {
                 operators.getQuick(i).addTo(run);
                 isWriting |= slicedInputs.getQuick(i) != null;
             }
-            if (isCountOnly && hi == operators.size()) {
+            if (serialGroupTarget != null) {
+                run.addGroupPush(serialGroupTarget, 0);
+            } else if (!isTailGroupBlocked && tailGroupTarget != null && hi == operators.size()) {
+                run.addGroupPush(tailGroupTarget, tailGroupDriver);
+            } else if (isCountOnly && hi == operators.size()) {
                 run.markCountOnly();
             }
-            run.open(operators.getQuick(hi - 1), executionContext, isWriting, hi - lo);
+            run.open(operators.getQuick(nativeHi - 1), executionContext, isWriting, hi - lo);
         } catch (Throwable th) {
             run.release(th, false);
             throw th;
@@ -1262,14 +1301,19 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         if (hi == 0 || hi > stageCount) {
             return null;
         }
+        final boolean isTailGroup = isTailGroupPush(hi);
         if (stage == 0) {
-            final boolean isWorthRun = rowCount > BatchRuntime.BATCH_ROW_COUNT
+            final boolean isWorthRun = isTailGroup
+                    || rowCount > BatchRuntime.BATCH_ROW_COUNT
                     || (hi > 1 && (hasReadBatch || operators.getQuick(0).projectedOutputRows(rowCount) > BatchRuntime.BATCH_ROW_COUNT));
             hasReadBatch = true;
             if (!isWorthRun) {
                 return null;
             }
-        } else if (hi - stage <= 1) {
+        } else if (!isTailGroup && hi - stage <= 1) {
+            return null;
+        }
+        if (isTailGroup && isResuming(stage, hi)) {
             return null;
         }
         if (isAnyApart(stage, hi)) {
@@ -1287,6 +1331,20 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             operators.getQuick(i).noteFusedRows(rowCount);
         }
         return run;
+    }
+
+    private boolean hasNonSharedNativeSymbolTable(int lo, int hi) {
+        for (int s = lo; s < hi; s++) {
+            if (NativeRun.hasNonSharedSymbolTable(operators.getQuick(s))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isTailGroupPush(int hi) {
+        return (!isTailGroupBlocked && hi == operators.size() && tailGroupTarget != null)
+                || (tailGroupTarget == null && hi > 0 && operators.getQuick(hi - 1).asGroupPushTarget() != null);
     }
 
     private boolean hasDeferredOpen(int lo, int hi) {

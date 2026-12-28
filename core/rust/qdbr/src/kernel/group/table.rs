@@ -37,7 +37,7 @@ use crate::kernel::key_map::KeyMap;
 use crate::kernel::lists::{room_for, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::row_store::{copy_row, copy_rows, RowArray};
-use crate::kernel::simd::{Tier, CHUNK};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 
 /// The most bytes that the texts of the groups of a partition take ahead. The last chunk of each is
@@ -128,36 +128,190 @@ impl Merging {
     /// Moves the addresses of the rows that brought no new key, and those of the states of
     /// their groups, together. Returns their number. `added` has the other rows, whose states
     /// it copies.
-    fn take_new(&mut self, spec: &GroupSpec, added: &[u32], states: &RowArray) -> usize {
+    fn take_new(
+        &mut self,
+        spec: &GroupSpec,
+        tier: Tier,
+        added: &[u32],
+        states: &RowArray,
+    ) -> usize {
         let Self { numbers, sources, addresses, keys } = self;
         let rows = keys.rows();
-        // lists of one length take one check of a row
-        let (sources, numbers) = match (sources.get_mut(..rows), numbers.get(..rows)) {
-            (Some(sources), Some(numbers)) => (sources, numbers),
+        let (sources, numbers, addresses) = match (
+            sources.get_mut(..rows),
+            numbers.get(..rows),
+            addresses.get_mut(..rows),
+        ) {
+            (Some(sources), Some(numbers), Some(addresses)) => (sources, numbers, addresses),
             _ => return 0,
         };
-        let new = added.iter().filter_map(|&row| {
-            let (source, number) = (sources.get(row as usize)?, numbers.get(row as usize)?);
-            Some((*source, states.row(*number as usize)))
-        });
-        // SAFETY: both are the states of a group, in different memory.
-        unsafe { copy_rows(new, spec.state_size) };
-        if added.len() == rows {
-            return 0;
-        }
-        let (mut merged, mut copied) = (0, 0);
-        for (row, &number) in numbers.iter().enumerate() {
-            let source = sources.get(row).copied().unwrap_or(0);
-            if let (Some(into), Some(from)) = (addresses.get_mut(merged), sources.get_mut(merged)) {
-                *into = states.row(number as usize);
-                *from = source;
+        if !added.is_empty() {
+            let new = added.iter().filter_map(|&row| {
+                let (source, number) = (sources.get(row as usize)?, numbers.get(row as usize)?);
+                Some((*source, states.row(*number as usize)))
+            });
+            // SAFETY: both are the states of a group, in different memory.
+            unsafe { copy_rows(new, spec.state_size) };
+            if added.len() == rows {
+                return 0;
             }
-            let is_copied = added.get(copied) == Some(&(row as u32));
-            copied += is_copied as usize;
-            merged += !is_copied as usize;
+        } else {
+            states.address_all(tier, numbers, addresses);
+            return rows;
         }
-        merged
+        split_known(
+            tier,
+            added,
+            numbers,
+            sources,
+            addresses,
+            states.row(0),
+            states.stride() as u64,
+        )
     }
+}
+
+/// Compresses the rows not listed in strictly-sorted `added` into the front of `sources` and
+/// computes their destination state addresses `base + number * stride` into `addresses`,
+/// returning the number of known (non-added) rows.
+fn split_known(
+    tier: Tier,
+    added: &[u32],
+    numbers: &[u32],
+    sources: &mut [u64],
+    addresses: &mut [u64],
+    base: u64,
+    stride: u64,
+) -> usize {
+    struct SplitKnown<'a> {
+        added: &'a [u32],
+        numbers: &'a [u32],
+        sources: &'a mut [u64],
+        addresses: &'a mut [u64],
+        base: u64,
+        stride: u64,
+    }
+
+    impl SimdTask for SplitKnown<'_> {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> usize {
+            let Self { added, numbers, sources, addresses, base, stride } = self;
+            let rows = numbers.len();
+            debug_assert_eq!(sources.len(), rows);
+            debug_assert_eq!(addresses.len(), rows);
+
+            let mut merged = 0usize;
+            let mut added_pos = 0usize;
+            let mut block_start = 0usize;
+            let mut num_out = [0u32; 64];
+
+            while block_start < rows {
+                let block_len = 64.min(rows - block_start);
+                let block_end = block_start + block_len;
+
+                let mut new_mask = 0u64;
+                while let Some(&row) = added.get(added_pos) {
+                    let r = row as usize;
+                    if r >= block_end {
+                        break;
+                    }
+                    if r >= block_start {
+                        new_mask |= 1u64 << (r - block_start);
+                    }
+                    added_pos += 1;
+                }
+
+                let valid_mask = if block_len == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << block_len) - 1
+                };
+                let keep_mask = (!new_mask) & valid_mask;
+                if keep_mask == 0 {
+                    block_start = block_end;
+                    continue;
+                }
+
+                if keep_mask == valid_mask {
+                    if merged != block_start {
+                        sources.copy_within(block_start..block_end, merged);
+                    }
+                    for (dst, &num) in addresses[merged..merged + block_len]
+                        .iter_mut()
+                        .zip(&numbers[block_start..block_end])
+                    {
+                        *dst = base.wrapping_add((num as u64).wrapping_mul(stride));
+                    }
+                    merged += block_len;
+                    block_start = block_end;
+                    continue;
+                }
+
+                if block_len == 64 {
+                    // Derive both src and dst from one mutable pointer: `merged <= block_start`
+                    // and `rows - merged >= rows - block_start >= 64`, satisfying the safety
+                    // contract of `compress_u64_64` (`dst <= src`, >= 64 elements available).
+                    let src_base = sources.as_mut_ptr();
+                    // SAFETY: `block_start + 64 <= rows`, `merged <= block_start`.
+                    let count = unsafe {
+                        simd.compress_u64_64(
+                            src_base.add(block_start),
+                            keep_mask,
+                            src_base.add(merged),
+                        )
+                    };
+                    // SAFETY: `block_start + 64 <= rows`, `num_out` has 64 disjoint elements.
+                    let num_count = unsafe {
+                        simd.compress_u32_64(
+                            numbers.as_ptr().add(block_start),
+                            keep_mask,
+                            num_out.as_mut_ptr(),
+                        )
+                    };
+                    debug_assert_eq!(count, num_count);
+                    for (dst, &num) in addresses[merged..merged + count]
+                        .iter_mut()
+                        .zip(&num_out[..count])
+                    {
+                        *dst = base.wrapping_add((num as u64).wrapping_mul(stride));
+                    }
+                    merged += count;
+                } else {
+                    let mut src_in = [0u64; 64];
+                    let mut src_out = [0u64; 64];
+                    let mut num_in = [0u32; 64];
+                    src_in[..block_len].copy_from_slice(&sources[block_start..block_end]);
+                    num_in[..block_len].copy_from_slice(&numbers[block_start..block_end]);
+                    // SAFETY: stack arrays hold 64 elements and are disjoint.
+                    let count = unsafe {
+                        simd.compress_u64_64(src_in.as_ptr(), keep_mask, src_out.as_mut_ptr())
+                    };
+                    // SAFETY: stack arrays hold 64 elements and are disjoint.
+                    let num_count = unsafe {
+                        simd.compress_u32_64(num_in.as_ptr(), keep_mask, num_out.as_mut_ptr())
+                    };
+                    debug_assert_eq!(count, num_count);
+                    sources[merged..merged + count].copy_from_slice(&src_out[..count]);
+                    for (dst, &num) in addresses[merged..merged + count]
+                        .iter_mut()
+                        .zip(&num_out[..count])
+                    {
+                        *dst = base.wrapping_add((num as u64).wrapping_mul(stride));
+                    }
+                    merged += count;
+                }
+                block_start = block_end;
+            }
+            merged
+        }
+    }
+
+    dispatch(
+        tier,
+        SplitKnown { added, numbers, sources, addresses, base, stride },
+    )
 }
 
 /// The groups of a GROUP BY with a key.
@@ -453,7 +607,7 @@ impl Groups {
                 }
                 return Err(error);
             }
-            let merged = work.take_new(spec, self.map.added(), &self.states);
+            let merged = work.take_new(spec, self.tier, self.map.added(), &self.states);
             let (into, from) = (work.addresses.get(..merged), work.sources.get(..merged));
             let (into, from) = (into.unwrap_or_default(), from.unwrap_or_default());
             // SAFETY: the states are those of groups of this table and of the run, which the
@@ -724,5 +878,111 @@ pub(crate) fn add_empty(states: &mut RowArray, spec: &GroupSpec, count: usize) -
 pub(crate) fn address_run(start: u64, stride: usize, addresses: &mut [u64]) {
     for (at, address) in (0u32..).zip(addresses.iter_mut()) {
         *address = start + at as u64 * stride as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_known;
+    use crate::kernel::simd::{Isa, Tier};
+
+    fn scalar_oracle(
+        added: &[u32],
+        numbers: &[u32],
+        sources_in: &[u64],
+        base: u64,
+        stride: u64,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let mut expected_sources = Vec::new();
+        let mut expected_addresses = Vec::new();
+        let mut added_idx = 0usize;
+        for (row, (&num, &src)) in numbers.iter().zip(sources_in.iter()).enumerate() {
+            if added.get(added_idx) == Some(&(row as u32)) {
+                added_idx += 1;
+                continue;
+            }
+            expected_sources.push(src);
+            expected_addresses.push(base.wrapping_add((num as u64).wrapping_mul(stride)));
+        }
+        (expected_sources, expected_addresses)
+    }
+
+    fn verify_case(rows: usize, added: &[u32], base: u64, stride: u64) {
+        let numbers: Vec<u32> = (0..rows)
+            .map(|i| ((i as u32).wrapping_mul(2654435761) >> 16) + 1)
+            .collect();
+        let sources_in: Vec<u64> = (0..rows)
+            .map(|i| 0x1000_0000_0000u64 + (i as u64) * 40)
+            .collect();
+        let (exp_src, exp_addr) = scalar_oracle(added, &numbers, &sources_in, base, stride);
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            let mut sources = sources_in.clone();
+            let mut addresses = vec![0xDEAD_BEEF_u64; rows];
+            let merged = split_known(
+                tier,
+                added,
+                &numbers,
+                &mut sources,
+                &mut addresses,
+                base,
+                stride,
+            );
+            assert_eq!(merged, exp_src.len(), "tier={tier:?} rows={rows}");
+            assert_eq!(
+                &sources[..merged],
+                exp_src.as_slice(),
+                "tier={tier:?} rows={rows}"
+            );
+            assert_eq!(
+                &addresses[..merged],
+                exp_addr.as_slice(),
+                "tier={tier:?} rows={rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_known_matches_scalar_oracle_across_patterns_and_boundaries() {
+        let base = 0x7FFF_0000_1230u64;
+        for &stride in &[0u64, 8, 16, 24, 48] {
+            for &rows in &[
+                0usize, 1, 2, 7, 63, 64, 65, 127, 128, 129, 255, 256, 257, 2048,
+            ] {
+                // None new (all known)
+                verify_case(rows, &[], base, stride);
+                // All new
+                let all_new: Vec<u32> = (0..rows as u32).collect();
+                verify_case(rows, &all_new, base, stride);
+                // Alternating even new
+                let evens: Vec<u32> = (0..rows as u32).filter(|r| r % 2 == 0).collect();
+                verify_case(rows, &evens, base, stride);
+                // Alternating odd new
+                let odds: Vec<u32> = (0..rows as u32).filter(|r| r % 2 == 1).collect();
+                verify_case(rows, &odds, base, stride);
+                // First half new, second half known (crosses 64-row full-skip and full-keep blocks)
+                let first_half: Vec<u32> = (0..(rows / 2) as u32).collect();
+                verify_case(rows, &first_half, base, stride);
+                // Second half new
+                let second_half: Vec<u32> = ((rows / 2) as u32..rows as u32).collect();
+                verify_case(rows, &second_half, base, stride);
+                // Sparse single new rows at block boundaries
+                let boundary_new: Vec<u32> = [0usize, 63, 64, 65, 127, 128, rows.saturating_sub(1)]
+                    .into_iter()
+                    .filter(|&r| r < rows)
+                    .map(|r| r as u32)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                verify_case(rows, &boundary_new, base, stride);
+                // Pseudo-random ~30% new
+                let mixed: Vec<u32> = (0..rows as u32)
+                    .filter(|&r| (r.wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 10 < 3)
+                    .collect();
+                verify_case(rows, &mixed, base, stride);
+            }
+        }
     }
 }

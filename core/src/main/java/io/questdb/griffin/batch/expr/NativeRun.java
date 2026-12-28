@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch.expr;
 
+import io.questdb.griffin.batch.BatchDriver;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
@@ -67,8 +68,14 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     private static final int BUILT = -2;
     private static final int COMPUTED = -1;
     // the values of a step in steps, those of its description from the state on
+    private static final int STEP_BUILD_OFFSET = 48;
+    private static final int STEP_COLUMN_COUNT_OFFSET = 32;
     private static final int STEP_COLUMN_LO = 3;
+    private static final int STEP_COLUMNS_OFFSET = 24;
     private static final int STEP_LONGS = NativePipelines.STEP_SIZE / Long.BYTES;
+    private static final int STEP_PROBE_OFFSET = 40;
+    private static final int STEP_SHARE_OFFSET = 16;
+    private static final int STEP_STATE_OFFSET = 8;
     // the columns that the steps return, step after step
     private final IntList columns = new IntList();
     // of the steps, then those of the input columns, then the columns of the steps
@@ -97,6 +104,14 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     // whether a step writes values
     private boolean isWriting;
     private long pipeline;
+    // trailing fused GroupDriver::push sink, or null
+    private @Nullable GroupPushTarget groupTarget;
+    private int groupDriver;
+    private int groupInputColumns;
+    private long groupLastingOffset;
+    private int groupMorsel;
+    private int groupStepIndex = -1;
+    private @Nullable Runnable nativeStepObserver;
     // the parts in which the run reads a batch under a memory limit, made as a step first writes values, or null
     private @Nullable SlicedInput slicedInput;
     private int stageCount;
@@ -109,6 +124,14 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     public NativeRun(@Nullable ExecutionMemory memory) {
         this.memory = memory;
         this.descriptions = new KeptBlock(memory);
+    }
+
+    /**
+     * Whether any column exposed by {@code operator} carries a non-shared {@link NativeSymbolTable} whose descriptor
+     * must be refreshed on {@link #publish} rather than bypassed by a trailing {@code GroupPush} step.
+     */
+    public static boolean hasNonSharedSymbolTable(BatchOperator operator) {
+        return operator instanceof NativeProjection projection && projection.hasNonSharedSymbolTable();
     }
 
     /**
@@ -186,6 +209,34 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     }
 
     /**
+     * Adds a trailing {@link NativePipelines#KIND_GROUP_PUSH} sink step that pushes each intermediate batch directly
+     * into {@code target}'s native {@code GroupDriver} for {@code driver} inside the same pipeline call.
+     */
+    public void addGroupPush(GroupPushTarget target, int driver) {
+        assert stepCount > 0 : "group push must follow at least one native step";
+        target.describeGroupInputs(this);
+        groupTarget = target;
+        groupDriver = driver;
+        groupInputColumns = origins.size();
+        groupStepIndex = stepCount;
+        addStep(NativePipelines.KIND_GROUP_PUSH, target.isGroupBackward() ? 1L : 0L, 0L, columns.size(), 0L, 0L);
+    }
+
+    /**
+     * Whether this run ends in a fused {@link NativePipelines#KIND_GROUP_PUSH} step.
+     */
+    public boolean hasGroupPush() {
+        return groupTarget != null;
+    }
+
+    /**
+     * Sets the active morsel ordinal for the trailing {@link NativePipelines#KIND_GROUP_PUSH} step.
+     */
+    public void setGroupMorsel(int morsel) {
+        groupMorsel = morsel;
+    }
+
+    /**
      * Does what {@link BatchOperator#execute} of its stages does one after another, for a long batch too. The values that a
      * stage computes for a batch are to take {@code batchByteLimit} bytes at most, or as many as they need for 0. The
      * consumer of the last stage has enough with {@code enoughRows} rows, see {@link BatchOperator#enoughRows}.
@@ -196,14 +247,26 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             begin(input, batchByteLimit);
         }
         while (true) {
-            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            BatchDriver.throwIfCancelled(circuitBreaker);
+            final Runnable observer = nativeStepObserver;
+            if (observer != null) {
+                observer.run();
+            }
             switch (NativePipelines.next(pipeline, address, stepCount, rows.allocation != null, enoughRows, rows.getAddress())) {
                 case NativeRowBatch.PROGRESS_NOT_DONE -> {
                 }
                 case NativeRowBatch.PROGRESS_FAILED -> throw NativeExpressions.cellError(NativeRowBatch.failure(rows.getAddress()));
                 case NativeRowBatch.PROGRESS_NEEDS_INPUT -> {
                     isBegun = false;
-                    publish(input, rows, output);
+                    if (groupTarget != null) {
+                        if (groupTarget.hasGroupTokenReads()) {
+                            groupTarget.advanceGroupMorselRows(groupDriver, NativePipelines.groupPushedRows(pipeline));
+                        }
+                        output.setRowCount(0);
+                        output.clearRowIds();
+                    } else {
+                        publish(input, rows, output);
+                    }
                     return BatchOperator.Progress.NEED_INPUT;
                 }
                 default -> {
@@ -274,8 +337,11 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             slicedInput = new SlicedInput();
         }
         circuitBreaker = context.getCircuitBreaker();
-        for (int i = 0, n = origins.size(); i < n; i++) {
-            symbols.add(origins.getQuick(i) < 0 ? last.getSymbolTable(i) : null);
+        nativeStepObserver = context.getCairoEngine().getBatchTestHooks().getNativeStepObserver();
+        if (groupTarget == null) {
+            for (int i = 0, n = origins.size(); i < n; i++) {
+                symbols.add(origins.getQuick(i) < 0 ? last.getSymbolTable(i) : null);
+            }
         }
         final MemoryTracker nextTracker = context.getMemoryTracker();
         if (memory == null && tracker != nextTracker) {
@@ -295,6 +361,12 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             final long value = steps.getQuick(i);
             Unsafe.putLong(address + (long) i * Long.BYTES, isColumnLo ? columnsAddress + value * Integer.BYTES : value);
         }
+        if (groupTarget != null) {
+            groupLastingOffset = size - groupInputColumns;
+            final long stepAddr = address + (long) groupStepIndex * NativePipelines.STEP_SIZE;
+            Unsafe.putLong(stepAddr + STEP_COLUMNS_OFFSET, groupInputColumns > 0 ? address + groupLastingOffset : 0L);
+            Unsafe.putLong(stepAddr + STEP_COLUMN_COUNT_OFFSET, groupInputColumns);
+        }
         if (pipeline == 0) {
             pipeline = NativePipelines.create(ExecutionMemory.allocator(memory, MemoryTag.NATIVE_DEFAULT, tracker));
             if (memory != null) {
@@ -307,11 +379,19 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
      * A step to be added reads the values of its input column {@code column}, of type {@code type}.
      */
     public void read(int column, int type) {
+        read(column, type, true);
+    }
+
+    /**
+     * A step to be added reads the values of its input column {@code column}, of type {@code type}, optionally
+     * needing a native symbol dictionary when {@code isDictionaryNeeded} is true.
+     */
+    public void read(int column, int type, boolean isDictionaryNeeded) {
         final int origin = origin(column);
         if (origin >= 0) {
             assert types.getQuick(origin) == 0 || types.getQuick(origin) == type;
             types.setQuick(origin, type);
-            if (ColumnType.isSymbol(type) && dictionaries.getQuiet(origin) == null) {
+            if (isDictionaryNeeded && ColumnType.isSymbol(type) && dictionaries.getQuiet(origin) == null) {
                 dictionaries.extendAndSet(origin, new NativeDictionary(memory));
             }
         }
@@ -340,6 +420,13 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
         symbols.clear();
         types.clear();
         isBegun = false;
+        groupTarget = null;
+        groupDriver = 0;
+        groupInputColumns = 0;
+        groupLastingOffset = 0;
+        groupMorsel = 0;
+        groupStepIndex = -1;
+        nativeStepObserver = null;
         stageCount = 0;
         stepCount = 0;
         return failure;
@@ -383,8 +470,26 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             final ColumnView column = input.getColumn(i);
             final long descriptor = inputAddress(i);
             column.describe(descriptor, types.getQuick(i));
-            if (ColumnType.isSymbol(types.getQuick(i))) {
-                Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, dictionaries.getQuick(i).describe(column, rowCount, tracker));
+            final NativeDictionary dict = dictionaries.getQuiet(i);
+            if (dict != null && ColumnType.isSymbol(types.getQuick(i)) && column.getSymbolTable() != null) {
+                Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, dict.describe(column, rowCount, tracker));
+            }
+        }
+        if (groupTarget != null) {
+            groupTarget.beginGroupPush(groupDriver, groupMorsel);
+            final long stepAddr = address + (long) groupStepIndex * NativePipelines.STEP_SIZE;
+            Unsafe.putLong(stepAddr + STEP_STATE_OFFSET, groupTarget.isGroupBackward() ? 1L : 0L);
+            Unsafe.putLong(stepAddr + STEP_SHARE_OFFSET, groupTarget.getGroupFirstToken(groupDriver));
+            Unsafe.putLong(stepAddr + STEP_PROBE_OFFSET, groupTarget.getGroupDriverHandle(groupDriver));
+            Unsafe.putLong(stepAddr + STEP_BUILD_OFFSET, groupTarget.getGroupingHandle());
+            final boolean isRetaining = groupTarget.isGroupRetainingPages();
+            for (int i = 0; i < groupInputColumns; i++) {
+                final int origin = origins.getQuick(i);
+                final ColumnView originCol = origin >= 0 ? input.getColumn(origin) : null;
+                final byte lasts = isRetaining && originCol != null && originCol.isNativePage() && originCol.getDataOwner() != null
+                        ? (byte) 1
+                        : (byte) 0;
+                Unsafe.putByte(address + groupLastingOffset + i, lasts);
             }
         }
         NativePipelines.begin(pipeline, inputAddress(0), types.size(), rowCount, stepCount, batchByteLimit, batchCount == 0);
@@ -455,6 +560,30 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
 
     private long size() {
         return (long) stepCount * NativePipelines.STEP_SIZE + (long) types.size() * NativeExpressions.COLUMN_DESC_SIZE
-                + (long) columns.size() * Integer.BYTES;
+                + (long) columns.size() * Integer.BYTES + (groupTarget != null ? groupInputColumns : 0L);
+    }
+
+    /**
+     * Native hash GROUP BY target that accepts batches directly from a trailing {@link NativePipelines#KIND_GROUP_PUSH}
+     * step inside {@link NativeRun}.
+     */
+    public interface GroupPushTarget {
+        void advanceGroupMorselRows(int driver, long pushedRows);
+
+        void beginGroupPush(int driver, int morsel);
+
+        void describeGroupInputs(NativeRun run);
+
+        long getGroupDriverHandle(int driver);
+
+        long getGroupFirstToken(int driver);
+
+        long getGroupingHandle();
+
+        boolean hasGroupTokenReads();
+
+        boolean isGroupBackward();
+
+        boolean isGroupRetainingPages();
     }
 }

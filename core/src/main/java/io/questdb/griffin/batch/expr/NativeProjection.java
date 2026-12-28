@@ -124,6 +124,16 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
         return state.hasCostlyRows();
     }
 
+    boolean hasNonSharedSymbolTable() {
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            final int expr = expressions.getQuick(i);
+            if (expr >= 0 && state.getSymbolTable(expr) instanceof NativeSymbolTable table && !table.isShared()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Null for a SYMBOL column whose text the projection writes instead of keys, see {@link PhysicalProjection#of}. */
     @Override
     public @Nullable SymbolTable getSymbolTable(int columnIndex) {

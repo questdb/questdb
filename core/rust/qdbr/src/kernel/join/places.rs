@@ -210,7 +210,8 @@ impl PlacePartitions {
         }
     }
 
-    fn places(self, partition: usize) -> Range<u64> {
+    #[inline(always)]
+    pub fn places(self, partition: usize) -> Range<u64> {
         let end = (partition as u64 + 1) << self.shift;
         (partition as u64) << self.shift..end.min(self.places.count())
     }
@@ -801,10 +802,13 @@ impl Ordered {
 
     /// Notes the keys of `runs`, all rows of the partition, and those at the places `others`,
     /// and numbers them from `first` on. Returns the number after the last one, and whether
-    /// some key came twice.
+    /// some key came twice. When `cached_places` is `Some`, records `(place - part_base) as u32`
+    /// for every row in `runs` in forward order so later passes avoid re-reading keys.
     ///
     /// # Safety
-    /// The rows start with a `W`. No other thread touches the partition.
+    /// The rows start with a `W`. No other thread touches the partition. When `cached_places` is
+    /// `Some((part_base, buf))`, `buf.len()` equals the total rows in `runs` and every row's place
+    /// lies in `part_base..=part_base + u32::MAX as u64`.
     #[inline(always)]
     pub unsafe fn rank<W: StoredWord>(
         &self,
@@ -813,9 +817,11 @@ impl Ordered {
         runs: &[RowRun],
         others: impl Iterator<Item = u64>,
         first: u64,
+        mut cached_places: Option<(u64, &mut [u32])>,
     ) -> (u64, bool) {
         let mut has_repeats = false;
         let mut places = [0; CHUNK];
+        let mut out_pos = 0usize;
         // SAFETY: the places of the rows are those of the partition (caller), in this block.
         unsafe {
             for run in runs {
@@ -824,7 +830,16 @@ impl Ordered {
                     let start = run.start as u64 + (from * self.stride) as u64;
                     self.places
                         .of_rows::<W>(start, self.stride, len, &mut places);
-                    for &place in places.iter().take(len) {
+                    let chunk = places.get(..len).unwrap_or_default();
+                    if let Some((part_base, buf)) = cached_places.as_mut() {
+                        if let Some(dst) = buf.get_mut(out_pos..out_pos + len) {
+                            for (slot, &place) in dst.iter_mut().zip(chunk) {
+                                *slot = (place.wrapping_sub(*part_base)) as u32;
+                            }
+                        }
+                        out_pos += len;
+                    }
+                    for &place in chunk {
                         has_repeats |= ranks.add(place);
                     }
                 }

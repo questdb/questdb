@@ -33,11 +33,13 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.ParallelFree;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.SharedOpen;
+import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.join.BuildRowNumbers;
 import io.questdb.griffin.batch.join.JoinBuild;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
@@ -63,13 +65,15 @@ import org.jetbrains.annotations.Nullable;
  * The objects of the kernel stay for the next execution where they are small, see {@link ExecutionMemory}, retaining
  * parallel drivers within its idle byte budget while dropping extra readers after the first.
  */
-final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietCloseable {
+final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.GroupPushTarget, QuietCloseable {
     private final ObjList<SharedOpen.Hold<BatchOpen>> buildHolds;
     // those whose row numbers the rows may have, the one whose rows are the groups first
     private final ObjList<JoinBuild> builds;
     private final ObjList<AggregateCall> calls;
     // each made by its own thread when it gets its first rows, or a task
     private final ObjList<Driver> drivers = new ObjList<>();
+    // narrow per-partition fused Top-N or outer aggregate consumer, or null
+    private final @Nullable FusedGroupConsumer fusedConsumer;
     private final boolean isMorselOrdered;
     // whether the specifications of the kernel stay from one execution to the next
     private final boolean isSpecFixed;
@@ -102,6 +106,16 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
      * rows are the groups first. {@code memory}: that of the groups, which stay for the next execution then, or null.
      */
     HashGroups(GroupSpec spec, ObjList<AggregateCall> calls, ObjList<JoinBuild> builds, @Nullable ExecutionMemory memory) {
+        this(spec, calls, builds, memory, null);
+    }
+
+    HashGroups(
+            GroupSpec spec,
+            ObjList<AggregateCall> calls,
+            ObjList<JoinBuild> builds,
+            @Nullable ExecutionMemory memory,
+            @Nullable FusedGroupConsumer fusedConsumer
+    ) {
         this.spec = spec;
         this.calls = calls;
         this.builds = builds;
@@ -110,8 +124,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             buildHolds.add(builds.getQuick(i).newHold());
         }
         this.memory = memory;
+        this.fusedConsumer = fusedConsumer;
         this.isMorselOrdered = spec.isMorselOrdered();
-        this.isSpecFixed = GroupSpec.hasFixedParams(calls);
+        this.isSpecFixed = GroupSpec.hasFixedParams(calls) && (fusedConsumer == null || fusedConsumer.isSpecFixed());
         for (int i = 0, n = spec.getSetCount(); i < n; i++) {
             sets.add(new KeyedGroups());
         }
@@ -121,12 +136,14 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
     public void close() {
         destroy();
         destroySpecs();
+        Misc.free(fusedConsumer);
         Misc.freeObjListAndKeepObjects(drivers);
         Misc.freeObjList(calls);
     }
 
     @Override
     public int combine() {
+        checkCancelled();
         int taskCount = 0;
         for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
             final KeyedGroups set = sets.getQuick(i);
@@ -134,6 +151,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             int setTasks;
             while ((setTasks = NativeGroups.nextRoundStep(set.address)) == NativeGroups.ROUND_NOT_DONE) {
                 checkCancelled();
+            }
+            if (setTasks == NativeGroups.ROUND_FAILED_CELL) {
+                throw NativeExpressions.cellError(NativeGroups.fusedFailure(set.address));
             }
             taskCount += setTasks;
         }
@@ -164,7 +184,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             for (int i = setLo; i < setHi; i++) {
                 final KeyedGroups set = sets.getQuick(i);
                 set.firstPart = partCount;
-                if (spec.isCountOnly()) {
+                if (fusedConsumer != null) {
+                    groupCount += NativeGroups.count(set.address);
+                    fusedConsumer.onComplete(set.address);
+                } else if (spec.isCountOnly()) {
                     groupCount += NativeGroups.count(set.address);
                 } else {
                     partCount += NativeGroups.partCount(set.address);
@@ -172,8 +195,12 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             }
             isComplete = true;
             // extra drivers never push or merge again in this execution; release them early when partitioned or unkept,
-            // and otherwise keep small drivers warm until renew() trims any idle excess
-            if (partCount > 1 || memory == null) {
+            // and destroy all drivers once a fused consumer has finished streaming every partition
+            if (fusedConsumer != null) {
+                for (int i = drivers.size() - 1; i >= 0; i--) {
+                    drivers.getQuick(i).destroy();
+                }
+            } else if (partCount > 1 || memory == null) {
                 for (int i = drivers.size() - 1; i > 0; i--) {
                     drivers.getQuick(i).destroy();
                 }
@@ -205,12 +232,84 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
 
     @Override
     public boolean merge(int part, int driver) {
+        checkCancelled();
         final int set = getSet(part);
         final KeyedGroups groups = sets.getQuick(set);
         final Driver own = drivers.getQuick(driver);
         own.open();
-        NativeGroups.merge(groups.address, own.handles.getQuick(set), part - groups.firstPart);
+        if (NativeGroups.mergeWorker(groups.address, own.handles.getQuick(set), part - groups.firstPart, driver) == NativeGroups.MERGE_FAILED_CELL) {
+            throw NativeExpressions.cellError(NativeGroups.fusedFailure(groups.address));
+        }
         return true;
+    }
+
+    @Override
+    public boolean needsInput() {
+        return !(fusedConsumer instanceof FusedGroupConsumer.TopN topN && topN.isEmptyLimit());
+    }
+
+    @Override
+    public @Nullable NativeRun.GroupPushTarget asGroupPushTarget() {
+        return canFuseGroupPush() ? this : null;
+    }
+
+    @Override
+    public void advanceGroupMorselRows(int driver, long pushedRows) {
+        drivers.getQuick(driver).rows.advanceMorselRows(pushedRows);
+    }
+
+    @Override
+    public void beginGroupPush(int driver, int morsel) {
+        final Driver own = drivers.getQuick(driver);
+        own.open();
+        own.beginMorsel(morsel);
+    }
+
+    @Override
+    public void describeGroupInputs(NativeRun run) {
+        spec.describeGroupInputs(run);
+    }
+
+    @Override
+    public long getGroupDriverHandle(int driver) {
+        return drivers.getQuick(driver).handles.getQuick(0);
+    }
+
+    @Override
+    public long getGroupFirstToken(int driver) {
+        return drivers.getQuick(driver).rows.getFirstToken();
+    }
+
+    @Override
+    public long getGroupingHandle() {
+        return sets.getQuick(0).address;
+    }
+
+    @Override
+    public boolean hasGroupTokenReads() {
+        return spec.hasTokenReads();
+    }
+
+    @Override
+    public boolean isGroupRetainingPages() {
+        return retainsPages;
+    }
+
+    @Override
+    public boolean isGroupBackward() {
+        return spec.isBackward();
+    }
+
+    private boolean canFuseGroupPush() {
+        return spec.getSetCount() == 1
+                && spec.getNumbers() == null
+                && !spec.isCountOnly()
+                && !spec.isRowCount()
+                && !spec.isSymbolDistinctCount()
+                && !spec.isTimestampEndpoints()
+                && !spec.isMorselOrdered()
+                && executionContext != null
+                && !executionContext.getCairoEngine().getBatchTestHooks().isGroupPushFusionDeclined();
     }
 
     @Override
@@ -332,6 +431,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         return set;
     }
 
+    @Nullable FusedGroupConsumer getFusedConsumer() {
+        return fusedConsumer;
+    }
+
     GroupSpec getSpec() {
         return spec;
     }
@@ -359,6 +462,20 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
      * {@code expectedRows}: estimated total input rows across all drivers, or negative when unknown.
      */
     void open(BatchOpen open, int driverCount, boolean retainsPages, long expectedRows) throws SqlException {
+        open(open, null, driverCount, retainsPages, expectedRows);
+    }
+
+    /**
+     * Opens the groups for {@code driverCount} drivers of the execution that {@code open} opens, with {@code input}
+     * providing static symbol tables for any fused consumer.
+     */
+    void open(
+            BatchOpen open,
+            @Nullable SymbolTableSource input,
+            int driverCount,
+            boolean retainsPages,
+            long expectedRows
+    ) throws SqlException {
         final SqlExecutionContext context = open.getExecutionContext();
         for (int i = 0, n = buildHolds.size(); i < n; i++) {
             buildHolds.getQuick(i).attach(open);
@@ -387,16 +504,24 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             isKept = true;
         }
         final long rowHint = Math.max(0L, expectedRows);
-        for (int i = 0, n = sets.size(); i < n; i++) {
-            final KeyedGroups set = sets.getQuick(i);
-            if (set.address == 0) {
-                set.address = spec.isCountOnly()
-                        ? NativeGroups.createCountOnly(set.spec, allocator(), driverCount, 0, 0)
-                        : NativeGroups.create(set.spec, allocator(), driverCount, 0, 0);
-            } else if (driverCount != this.driverCount) {
-                NativeGroups.renew(set.address, driverCount, 0);
-            }
+        if (fusedConsumer != null) {
+            assert sets.size() == 1 && input != null;
+            fusedConsumer.open(input, driverCount, rowHint, tracker, context);
+            final KeyedGroups set = sets.getQuick(0);
+            set.address = fusedConsumer.createOrRenew(set.address, set.spec, allocator(), driverCount);
             NativeGroups.setExpectedRows(set.address, rowHint);
+        } else {
+            for (int i = 0, n = sets.size(); i < n; i++) {
+                final KeyedGroups set = sets.getQuick(i);
+                if (set.address == 0) {
+                    set.address = spec.isCountOnly()
+                            ? NativeGroups.createCountOnly(set.spec, allocator(), driverCount, 0, 0)
+                            : NativeGroups.create(set.spec, allocator(), driverCount, 0, 0);
+                } else if (driverCount != this.driverCount) {
+                    NativeGroups.renew(set.address, driverCount, 0);
+                }
+                NativeGroups.setExpectedRows(set.address, rowHint);
+            }
         }
         this.driverCount = driverCount;
     }
@@ -456,6 +581,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         }
         if (!isSpecFixed) {
             destroySpecs();
+        }
+        if (fusedConsumer != null) {
+            failure = fusedConsumer.release(failure);
         }
         for (int i = 0, n = buildHolds.size(); i < n; i++) {
             failure = buildHolds.getQuick(i).detach(failure);
@@ -554,6 +682,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         }
         for (int i = 0, n = calls.size(); i < n; i++) {
             calls.getQuick(i).release();
+        }
+        if (fusedConsumer != null) {
+            fusedConsumer.destroySpecs();
         }
     }
 

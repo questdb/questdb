@@ -50,6 +50,9 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::group::apart::Apart;
+use crate::kernel::group::fused::{
+    ConsumerKind, FinishProgress, FusedConsumer, FusedOuterAgg, FusedTopN,
+};
 use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
 use crate::kernel::group::spec::GroupSpec;
 use crate::kernel::group::table::{
@@ -58,15 +61,16 @@ use crate::kernel::group::table::{
 use crate::kernel::key_columns::{hash_rows, KeyReader};
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, Excess, Renew};
+use crate::kernel::order_by;
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::progress::Progress;
-use crate::kernel::rounds::{Next, Round, Rounds};
-use crate::kernel::row_store::{copy_row, RowArray, RowBuffer, RowRun};
+use crate::kernel::rounds::{lock, Next, Round, Rounds};
+use crate::kernel::row_store::{copy_row, RowArray, RowBatch, RowBuffer, RowRun};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// When the drivers of a GROUP BY change how they treat their rows.
 #[derive(Copy, Clone, Debug)]
@@ -1028,13 +1032,24 @@ impl Merged {
     }
 }
 
+/// Result of one cooperative [`Grouping::next_round_step`] call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RoundStep {
+    /// A single-threaded merge quantum yielded for cancellation checks.
+    NotDone,
+    /// Next parallel merge round has `tasks` tasks, or `0` when the result is ready.
+    Tasks(usize),
+    /// A fused consumer recorded a [`CellError`], retrievable via [`Grouping::fused_failure`].
+    CellFailed,
+}
+
 /// The result.
 struct Grouped {
     /// All groups, which lie in a source, unless they are partitioned.
     whole: GroupRun,
     /// Only [`Grouping::free_part`] changes one of the result.
     partitions: AcVec<UnsafeCell<Merged>>,
-    /// Total distinct groups across `whole` or all partitions, populated in both normal and count-only modes.
+    /// Total distinct groups across `whole` or all partitions, populated in all modes.
     group_count: usize,
     pub(super) partitioning: Partitioning,
     /// What the groups point at.
@@ -1059,6 +1074,8 @@ enum Task {
     },
     /// The task `task` of a merge of two states that is too large for one thread.
     MergeStates { merge: Waiting, task: usize },
+    /// Parallel finalization task of a fused consumer (`OrderBy` or outer `Grouping`).
+    FusedFinal(usize),
 }
 
 /// What a task returns.
@@ -1073,9 +1090,10 @@ enum Done {
     Merged(Merged),
     /// Multiple L2-resident sub-partitions produced when a large partition re-split during merge.
     MergedMany(AcVec<Merged>),
-    /// The number of merged groups in one partition in count-only mode.
-    Counted(usize),
+    /// The number of merged groups in one partition consumed directly (count-only, Top-N, outer agg).
+    Consumed(usize),
     MergedStates,
+    FusedFinal,
 }
 
 /// What the next round does.
@@ -1087,6 +1105,12 @@ enum Step {
     Merge,
     /// The merges that wait in the heaps, for as many rounds as they need.
     MergeStates,
+    /// Bounded streaming of unpartitioned `result.whole` into a fused consumer when `bits == 0`.
+    ConsumeWhole {
+        offset: usize,
+    },
+    /// Finalizes a fused consumer (`OrderBy` / outer `Grouping`) after all partitions are consumed.
+    FinishFused,
     /// Nothing is left.
     End,
 }
@@ -1115,7 +1139,7 @@ struct Merge {
     /// Where the groups in the tables of the drivers go: to the partitions of the result, or with
     /// more bits to those that the drivers have.
     spread: Partitioning,
-    is_count_only: bool,
+    consumer_kind: ConsumerKind,
     tables_merge: Option<TablesMerge>,
     morsels_merge: Option<MorselsMerge>,
     result: Grouped,
@@ -1127,10 +1151,13 @@ pub struct Grouping {
     pub(super) spec: Arc<GroupSpec, QdbAllocator>,
     pub(super) partitioning: Partitioning,
     drivers: usize,
-    is_count_only: bool,
+    consumer_kind: ConsumerKind,
     /// Estimated total input rows across all drivers, or 0 when unknown.
     expected_rows: AtomicU64,
     pub(super) limits: Limits,
+    consumer: RwLock<FusedConsumer>,
+    /// First `CellError` recorded by a fused consumer worker (write-once per execution).
+    fused_failure: Mutex<CellErrors>,
     rounds: Rounds<Found, Merge, Grouped>,
     /// What the drivers of the last execution found, emptied for those of the next.
     spare: AcVec<Found>,
@@ -1161,7 +1188,14 @@ impl Grouping {
         prior_bits: u32,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
-        Self::create(spec, drivers, expected_groups, prior_bits, false, allocator)
+        Self::create(
+            spec,
+            drivers,
+            expected_groups,
+            prior_bits,
+            FusedConsumer::None,
+            allocator,
+        )
     }
 
     /// A keyed GROUP BY with no aggregates that only counts distinct groups: merges each partition
@@ -1182,7 +1216,87 @@ impl Grouping {
         if spec.keys.is_none() {
             return Err(KernelError::invalid("count-only GROUP BY requires keys"));
         }
-        Self::create(spec, drivers, expected_groups, prior_bits, true, allocator)
+        Self::create(
+            spec,
+            drivers,
+            expected_groups,
+            prior_bits,
+            FusedConsumer::CountOnly,
+            allocator,
+        )
+    }
+
+    /// A keyed GROUP BY whose partition merges stream directly into a bounded Top-N [`OrderBy`]
+    /// heap and immediately destroy each merged partition.
+    ///
+    /// # Safety
+    /// `order_spec.dictionaries` and `column_dictionaries` entries are 0 or valid `SymbolsDesc`
+    /// pointers live until the execution completes or is renewed/destroyed.
+    pub unsafe fn new_topn(
+        spec: Arc<GroupSpec, QdbAllocator>,
+        order_spec: &order_by::Spec,
+        column_dictionaries: &[u64],
+        drivers: usize,
+        expected_groups: u64,
+        prior_bits: u32,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        // SAFETY: forwarded to the caller.
+        let topn = unsafe {
+            FusedTopN::new(
+                Arc::clone(&spec),
+                order_spec,
+                column_dictionaries,
+                drivers,
+                allocator,
+            )
+        }?;
+        Self::create(
+            spec,
+            drivers,
+            expected_groups,
+            prior_bits,
+            FusedConsumer::TopN(topn),
+            allocator,
+        )
+    }
+
+    /// A keyed GROUP BY whose partition merges stream directly into an unkeyed single-layer outer
+    /// [`Grouping`] and immediately destroy each merged partition.
+    ///
+    /// # Safety
+    /// `column_dictionaries` entries are 0 or valid `SymbolsDesc` pointers live until the
+    /// execution completes or is renewed/destroyed.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_outer_agg(
+        spec: Arc<GroupSpec, QdbAllocator>,
+        outer_spec: Arc<GroupSpec, QdbAllocator>,
+        input_map: &[u32],
+        column_dictionaries: &[u64],
+        drivers: usize,
+        expected_groups: u64,
+        prior_bits: u32,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        // SAFETY: forwarded to the caller.
+        let outer = unsafe {
+            FusedOuterAgg::new(
+                Arc::clone(&spec),
+                outer_spec,
+                input_map,
+                column_dictionaries,
+                drivers,
+                allocator,
+            )
+        }?;
+        Self::create(
+            spec,
+            drivers,
+            expected_groups,
+            prior_bits,
+            FusedConsumer::OuterAgg(outer),
+            allocator,
+        )
     }
 
     fn create(
@@ -1190,19 +1304,22 @@ impl Grouping {
         drivers: usize,
         expected_groups: u64,
         prior_bits: u32,
-        is_count_only: bool,
+        consumer: FusedConsumer,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
         let mut partitioning = Partitioning::new(expected_groups, spec.row_size(), prior_bits)?;
         partitioning.bits = partitioning.bits.min(SCATTER_MAX_BITS);
         let limits = Limits::for_row_size(drivers, spec.row_size());
+        let consumer_kind = consumer.kind();
         Ok(Self {
             spec,
             partitioning,
             drivers,
-            is_count_only,
+            consumer_kind,
             expected_rows: AtomicU64::new(0),
             limits,
+            consumer: RwLock::new(consumer),
+            fused_failure: Mutex::new(CellErrors::new(allocator.clone())),
             rounds: Rounds::new(allocator),
             spare: AcVec::new_in(allocator.clone()),
         })
@@ -1222,6 +1339,59 @@ impl Grouping {
     /// Makes the grouping as it was when it was new, for the next execution, which has at most
     /// `drivers` drivers. They [follow](GroupDriver::renew).
     pub fn renew(&mut self, drivers: usize, excess: &mut Excess) {
+        self.renew_inner(drivers, excess, true);
+    }
+
+    /// Renews a fused Top-N grouping with fresh `order_spec` and `column_dictionaries`.
+    ///
+    /// # Safety
+    /// As for [`Grouping::new_topn`], and no other call uses this grouping.
+    pub unsafe fn renew_topn(
+        &mut self,
+        drivers: usize,
+        excess: &mut Excess,
+        order_spec: &order_by::Spec,
+        column_dictionaries: &[u64],
+    ) -> KernelResult<()> {
+        self.renew_inner(drivers, excess, false);
+        let consumer = self
+            .consumer
+            .get_mut()
+            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+        match consumer {
+            FusedConsumer::TopN(topn) => unsafe {
+                topn.renew(order_spec, column_dictionaries, drivers, excess)
+            },
+            _ => Err(KernelError::invalid("GROUP BY has no fused Top-N consumer")),
+        }
+    }
+
+    /// Renews a fused outer-aggregate grouping with fresh `column_dictionaries`.
+    ///
+    /// # Safety
+    /// As for [`Grouping::new_outer_agg`], and no other call uses this grouping.
+    pub unsafe fn renew_outer_agg(
+        &mut self,
+        drivers: usize,
+        excess: &mut Excess,
+        column_dictionaries: &[u64],
+    ) -> KernelResult<()> {
+        self.renew_inner(drivers, excess, false);
+        let consumer = self
+            .consumer
+            .get_mut()
+            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+        match consumer {
+            FusedConsumer::OuterAgg(outer) => unsafe {
+                outer.renew(column_dictionaries, drivers, excess)
+            },
+            _ => Err(KernelError::invalid(
+                "GROUP BY has no fused outer aggregate consumer",
+            )),
+        }
+    }
+
+    fn renew_inner(&mut self, drivers: usize, excess: &mut Excess, park_fused: bool) {
         (self.drivers, self.limits) =
             (drivers, Limits::for_row_size(drivers, self.spec.row_size()));
         self.expected_rows.store(0, Ordering::Relaxed);
@@ -1230,6 +1400,14 @@ impl Grouping {
         sources.clear();
         if let Some(grouped) = self.rounds.renew(sources) {
             self.spare = grouped.sources;
+        }
+        if let Ok(errors) = self.fused_failure.get_mut() {
+            errors.renew(excess);
+        }
+        if park_fused {
+            if let Ok(consumer) = self.consumer.get_mut() {
+                consumer.park(excess);
+            }
         }
         self.spare
             .iter_mut()
@@ -1244,6 +1422,17 @@ impl Grouping {
         if self.spare.is_empty() {
             self.spare.renew(excess);
         }
+    }
+
+    /// Returns the pointer to the first [`CellError`] recorded by a fused consumer, if any.
+    /// The returned pointer stays valid and immutable until [`Grouping::renew`] or drop.
+    pub fn fused_failure(&self) -> KernelResult<Option<*const CellError>> {
+        let guard = lock(&self.fused_failure)?;
+        Ok(guard.records().first().map(std::ptr::from_ref))
+    }
+
+    fn has_fused_failure(&self) -> KernelResult<bool> {
+        Ok(!lock(&self.fused_failure)?.records().is_empty())
     }
 
     /// Takes the groups of a driver whose input ended, and returns their number, in which a
@@ -1261,26 +1450,94 @@ impl Grouping {
     /// ended, and returns its number of tasks, or 0 when the result is ready.
     pub fn next_round(&self) -> KernelResult<usize> {
         loop {
-            if let Some(tasks) = self.next_round_step()? {
-                return Ok(tasks);
+            match self.next_round_step()? {
+                RoundStep::NotDone => {}
+                RoundStep::Tasks(tasks) => return Ok(tasks),
+                RoundStep::CellFailed => {
+                    return Err(KernelError::query("fused consumer failed on cell error"));
+                }
             }
         }
     }
 
-    /// Bounded cooperative step of [`Grouping::next_round`]. Returns `Ok(None)` when a single-
-    /// threaded merge quantum yielded for cancellation checks, `Ok(Some(0))` when the result is
-    /// ready, or `Ok(Some(tasks))` for the next parallel merge round.
-    pub fn next_round_step(&self) -> KernelResult<Option<usize>> {
-        self.rounds.next_step(
-            |sources| Merge::new(&self.spec, self.partitioning, self.is_count_only, sources),
-            |merge| merge.next_round(&self.spec),
-        )
+    /// Bounded cooperative step of [`Grouping::next_round`]. Returns [`RoundStep::NotDone`] when a
+    /// single-threaded merge quantum yielded for cancellation checks, [`RoundStep::Tasks(0)`] when
+    /// the result is ready, [`RoundStep::Tasks(tasks)`] for the next parallel merge round, or
+    /// [`RoundStep::CellFailed`] when a fused consumer recorded a [`CellError`].
+    pub fn next_round_step(&self) -> KernelResult<RoundStep> {
+        if self.has_fused_failure()? {
+            return Ok(RoundStep::CellFailed);
+        }
+        let step = self.rounds.next_step(
+            |sources| Merge::new(&self.spec, self.partitioning, self.consumer_kind, sources),
+            |merge| merge.next_round(&self.spec, &self.consumer, &self.fused_failure),
+        )?;
+        if self.has_fused_failure()? {
+            return Ok(RoundStep::CellFailed);
+        }
+        Ok(match step {
+            None => RoundStep::NotDone,
+            Some(tasks) => RoundStep::Tasks(tasks),
+        })
     }
 
     /// Runs the task `task` of the round with the memory of `driver`. All tasks may run at
     /// once, each runs once, and an error ends the merge.
     pub fn merge(&self, driver: &mut GroupDriver, task: usize) -> KernelResult<()> {
-        self.rounds.run(|merge| merge.run(&self.spec, task, driver))
+        if !self.merge_worker(driver, task, 0)? {
+            return Err(KernelError::query("fused consumer failed on cell error"));
+        }
+        Ok(())
+    }
+
+    /// Runs the task `task` of the round with the memory of `driver` on worker slot `worker_id`.
+    /// Returns `Ok(true)` when the task succeeded or `Ok(false)` when a fused consumer recorded a
+    /// [`CellError`] retrievable via [`Grouping::fused_failure`].
+    pub fn merge_worker(
+        &self,
+        driver: &mut GroupDriver,
+        task: usize,
+        worker_id: usize,
+    ) -> KernelResult<bool> {
+        self.rounds.run(|merge| {
+            merge.run(
+                &self.spec,
+                task,
+                driver,
+                worker_id,
+                &self.consumer,
+                &self.fused_failure,
+            )
+        })?;
+        Ok(!self.has_fused_failure()?)
+    }
+
+    /// The number of surviving rows in a fused Top-N result, once every round ended.
+    pub fn topn_rows(&self) -> KernelResult<usize> {
+        let _ = self.rounds.result()?;
+        self.consumer
+            .read()
+            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?
+            .topn_rows()
+    }
+
+    /// Writes `rows` sorted Top-N rows starting at `from` into `batch`, once every round ended.
+    pub fn topn_read(&self, from: usize, rows: usize, batch: &mut RowBatch) -> KernelResult<()> {
+        let _ = self.rounds.result()?;
+        self.consumer
+            .read()
+            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?
+            .topn_read(from, rows, batch)
+    }
+
+    /// Writes the single-row result of a fused unkeyed outer aggregate into `batch`, once every
+    /// round ended. Finalization errors travel on per-column `ColumnDesc.errors` in `batch`.
+    pub fn outer_read(&self, batch: &mut RowBatch) -> KernelResult<()> {
+        let _ = self.rounds.result()?;
+        self.consumer
+            .read()
+            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?
+            .outer_read(batch)
     }
 
     /// The total number of distinct groups in the result, once every round ended.
@@ -1291,7 +1548,7 @@ impl Grouping {
     /// The number of parts of the result, once every round ended.
     pub fn parts(&self) -> KernelResult<usize> {
         let grouped = self.rounds.result()?;
-        if self.is_count_only {
+        if self.consumer_kind.is_count_only() || self.consumer_kind.is_streaming() {
             return Ok(0);
         }
         Ok(match grouped.partitioning.bits {
@@ -1369,7 +1626,7 @@ impl Merge {
     fn new(
         spec: &GroupSpec,
         partitioning: Partitioning,
-        is_count_only: bool,
+        consumer_kind: ConsumerKind,
         sources: AcVec<Found>,
     ) -> KernelResult<Self> {
         let allocator = sources.allocator().clone();
@@ -1410,7 +1667,7 @@ impl Merge {
             } else {
                 Partitioning { bits, ..partitioning }
             },
-            is_count_only,
+            consumer_kind,
             tables_merge: None,
             morsels_merge: None,
             result: Grouped {
@@ -1427,16 +1684,23 @@ impl Merge {
     /// Takes what the last round made, and plans the next one that has tasks, yielding
     /// [`Next::NotDone`] between bounded single-threaded merge steps so callers can check
     /// cancellation with sub-10ms latency.
-    fn next_round(mut self, spec: &GroupSpec) -> KernelResult<Next<Self, Grouped>> {
+    fn next_round(
+        mut self,
+        spec: &GroupSpec,
+        consumer_lock: &RwLock<FusedConsumer>,
+        fused_failure: &Mutex<CellErrors>,
+    ) -> KernelResult<Next<Self, Grouped>> {
+        const CONSUME_STEP_GROUPS: usize = 65_536;
         let Self {
             step,
             round,
-            is_count_only,
+            consumer_kind,
             tables_merge,
             morsels_merge,
             result,
             ..
         } = &mut self;
+        let kind = *consumer_kind;
         round.end(|done| {
             match done {
                 Done::Spread { source, groups, rows } => {
@@ -1455,26 +1719,23 @@ impl Merge {
                         result.partitions.push(UnsafeCell::new(merged))?;
                     }
                 }
-                Done::Counted(count) => {
+                Done::Consumed(count) => {
                     result.group_count += count;
                 }
-                Done::MergedStates => {}
+                Done::MergedStates | Done::FusedFinal => {}
             }
             Ok(())
         })?;
         while round.tasks() == 0 {
-            *step = match step {
+            *step = match *step {
                 Step::MergeTables => {
                     if let Some(whole) = result.merge_tables_step(spec, tables_merge)? {
                         result.group_count = whole.rows;
-                        result.whole = if *is_count_only {
-                            GroupRun::EMPTY
-                        } else {
-                            whole
-                        };
-                        if *is_count_only {
+                        if kind.is_count_only() {
+                            result.whole = GroupRun::EMPTY;
                             Step::End
                         } else {
+                            result.whole = whole;
                             Step::MergeStates
                         }
                     } else {
@@ -1484,14 +1745,11 @@ impl Merge {
                 Step::MergeMorsels => {
                     if let Some(whole) = result.merge_morsels_step(spec, morsels_merge)? {
                         result.group_count = whole.rows;
-                        result.whole = if *is_count_only {
-                            GroupRun::EMPTY
-                        } else {
-                            whole
-                        };
-                        if *is_count_only {
+                        if kind.is_count_only() {
+                            result.whole = GroupRun::EMPTY;
                             Step::End
                         } else {
+                            result.whole = whole;
                             Step::MergeStates
                         }
                     } else {
@@ -1504,8 +1762,10 @@ impl Merge {
                 }
                 Step::Merge => {
                     result.plan_merge(spec, round)?;
-                    if *is_count_only {
+                    if kind.is_count_only() {
                         Step::End
+                    } else if kind.is_streaming() {
+                        Step::FinishFused
                     } else {
                         Step::MergeStates
                     }
@@ -1513,17 +1773,69 @@ impl Merge {
                 Step::MergeStates => {
                     result.plan_states(round)?;
                     match round.tasks() {
+                        0 if kind.is_streaming() && result.partitioning.bits == 0 => {
+                            Step::ConsumeWhole { offset: 0 }
+                        }
+                        0 if kind.is_streaming() => Step::FinishFused,
                         0 => Step::End,
                         _ => Step::MergeStates,
                     }
                 }
-                Step::End => {
-                    if *is_count_only {
-                        for source in result.sources.iter_mut() {
-                            if let Some(groups) = &mut source.groups {
-                                groups.clear();
-                            }
+                Step::ConsumeWhole { offset } => {
+                    let total = result.whole.rows;
+                    if offset < total {
+                        let len = CONSUME_STEP_GROUPS.min(total - offset);
+                        let consumer = consumer_lock
+                            .read()
+                            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+                        // SAFETY: `result.whole` points into `result.sources`, which stay live
+                        // until after `ConsumeWhole` finishes.
+                        let is_ok = unsafe {
+                            consumer.consume_slice(
+                                spec,
+                                result.whole,
+                                offset,
+                                len,
+                                0,
+                                fused_failure,
+                            )
+                        }?;
+                        drop(consumer);
+                        if !is_ok {
+                            result.whole = GroupRun::EMPTY;
+                            result.clear_sources();
+                            return Ok(Next::NotDone(self));
                         }
+                        let next = offset + len;
+                        if next < total {
+                            *step = Step::ConsumeWhole { offset: next };
+                            return Ok(Next::NotDone(self));
+                        }
+                    }
+                    result.whole = GroupRun::EMPTY;
+                    result.clear_sources();
+                    Step::FinishFused
+                }
+                Step::FinishFused => {
+                    result.clear_sources();
+                    let mut consumer = consumer_lock
+                        .write()
+                        .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+                    // SAFETY: exclusive write lock guarantees no concurrent worker access.
+                    match unsafe { consumer.finish_step() }? {
+                        FinishProgress::NotDone => return Ok(Next::NotDone(self)),
+                        FinishProgress::Tasks(tasks) => {
+                            for part in 0..tasks {
+                                round.push(Task::FusedFinal(part))?;
+                            }
+                            Step::FinishFused
+                        }
+                        FinishProgress::Done => Step::End,
+                    }
+                }
+                Step::End => {
+                    if kind.is_count_only() || kind.is_streaming() {
+                        result.clear_sources();
                     } else {
                         result.check_texts(spec)?;
                     }
@@ -1534,10 +1846,20 @@ impl Merge {
         Ok(Next::Tasks(self.round.tasks(), self))
     }
 
-    fn run(&self, spec: &GroupSpec, task: usize, driver: &mut GroupDriver) -> KernelResult<()> {
+    fn run(
+        &self,
+        spec: &GroupSpec,
+        task: usize,
+        driver: &mut GroupDriver,
+        worker_id: usize,
+        consumer_lock: &RwLock<FusedConsumer>,
+        fused_failure: &Mutex<CellErrors>,
+    ) -> KernelResult<()> {
         let partitioning = self.spread;
         let allocator = &driver.allocator().clone();
         let tier = driver.tier;
+        let is_count_only = self.consumer_kind.is_count_only();
+        let is_streaming = self.consumer_kind.is_streaming();
         self.round.run(task, |task| match task {
             Task::Spread { source, mut groups, rows } => {
                 let mut rows = match rows {
@@ -1631,7 +1953,7 @@ impl Merge {
                         for table in tables.iter_mut() {
                             table.spread(spec, sub, 0, &mut sub_spread)?;
                             // Free keys, states, and index while retaining `table`'s text arena
-                            // until every sub-partition has copied the key texts it needs.
+                            // until every sub-partition has copied or consumed the key texts it needs.
                             table.free_table();
                         }
                         let mut runs = AcVec::new_in(allocator.clone());
@@ -1672,7 +1994,7 @@ impl Merge {
                         }
                         let Merger { groups: new, input } = &mut *merger;
                         input.last = None;
-                        if self.is_count_only {
+                        if is_count_only {
                             let mut total_count = 0usize;
                             let mut heaps = [];
                             for sub_part in 0..sub.count() {
@@ -1688,7 +2010,48 @@ impl Merge {
                             }
                             input.last = None;
                             drop(tables);
-                            return Ok(Done::Counted(total_count));
+                            return Ok(Done::Consumed(total_count));
+                        }
+                        if is_streaming {
+                            let consumer = consumer_lock
+                                .read()
+                                .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+                            let mut total_count = 0usize;
+                            for sub_part in 0..sub.count() {
+                                input.buffers.clear();
+                                sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                                if input.buffers.is_empty() {
+                                    continue;
+                                }
+                                // Do NOT defer large merges: each sub-partition is consumed and
+                                // destroyed immediately while L2-hot.
+                                let mut sub_heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                                new.clear();
+                                input.merge_into(new, spec, false, &mut sub_heaps)?;
+                                let run = new.run();
+                                // SAFETY: `new`, `sub_heaps`, `tables` (text arenas), and
+                                // `result.sources` all stay live for the duration of `consume_slice`.
+                                let is_ok = unsafe {
+                                    consumer.consume_slice(
+                                        spec,
+                                        run,
+                                        0,
+                                        run.rows,
+                                        worker_id,
+                                        fused_failure,
+                                    )
+                                }?;
+                                total_count += run.rows;
+                                new.clear();
+                                drop(sub_heaps);
+                                if !is_ok {
+                                    break;
+                                }
+                            }
+                            drop(consumer);
+                            input.last = None;
+                            drop(tables);
+                            return Ok(Done::Consumed(total_count));
                         }
                         let mut out = AcVec::with_capacity_in(sub.count(), allocator.clone())?;
                         for sub_part in 0..sub.count() {
@@ -1719,10 +2082,10 @@ impl Merge {
                     return result;
                 }
 
-                if self.is_count_only {
+                if is_count_only {
                     let result = (|| -> KernelResult<Done> {
                         if tables.is_empty() && buffers.is_empty() {
-                            return Ok(Done::Counted(0));
+                            return Ok(Done::Consumed(0));
                         }
                         let Merger { groups: new, input } = &mut *merger;
                         let mut heaps = [];
@@ -1760,7 +2123,88 @@ impl Merge {
                         };
                         drop(largest);
                         drop(tables);
-                        Ok(Done::Counted(count))
+                        Ok(Done::Consumed(count))
+                    })();
+                    if result.is_ok() {
+                        driver.merger = Some(merger);
+                    }
+                    return result;
+                }
+                if is_streaming {
+                    let result = (|| -> KernelResult<Done> {
+                        if tables.is_empty() && buffers.is_empty() {
+                            return Ok(Done::Consumed(0));
+                        }
+                        let consumer = consumer_lock
+                            .read()
+                            .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+                        let Merger { groups: new, input } = &mut *merger;
+                        // Do NOT defer large merges: the partition is consumed and destroyed
+                        // immediately while L2-hot.
+                        let mut heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                        tables.sort_unstable_by_key(Groups::len);
+                        let mut largest = pop(&mut tables);
+                        let count = match &mut largest {
+                            Some(groups) => {
+                                // Keep `tables` alive until after `consume_slice` completes so
+                                // `keeps_texts = false` is sound with zero text copies during merge.
+                                for table in tables.iter() {
+                                    // SAFETY: `table` outlives `consume_slice` (dropped below),
+                                    // and this is the only merge of these groups.
+                                    unsafe {
+                                        groups.merge(
+                                            spec,
+                                            &table.run(),
+                                            false,
+                                            &mut input.work,
+                                            &mut heaps,
+                                        )
+                                    }?;
+                                }
+                                input.buffers = buffers;
+                                input.merge_into(groups, spec, false, &mut heaps)?;
+                                let run = groups.run();
+                                // SAFETY: `groups`, `tables`, `heaps`, and `result.sources` all
+                                // remain live for the duration of `consume_slice`.
+                                unsafe {
+                                    consumer.consume_slice(
+                                        spec,
+                                        run,
+                                        0,
+                                        run.rows,
+                                        worker_id,
+                                        fused_failure,
+                                    )
+                                }?;
+                                run.rows
+                            }
+                            None => {
+                                new.clear();
+                                input.buffers = buffers;
+                                input.merge_into(new, spec, false, &mut heaps)?;
+                                let run = new.run();
+                                // SAFETY: `new`, `heaps`, and `result.sources` remain live for
+                                // `consume_slice`.
+                                unsafe {
+                                    consumer.consume_slice(
+                                        spec,
+                                        run,
+                                        0,
+                                        run.rows,
+                                        worker_id,
+                                        fused_failure,
+                                    )
+                                }?;
+                                let count = run.rows;
+                                new.clear();
+                                count
+                            }
+                        };
+                        drop(consumer);
+                        drop(largest);
+                        drop(tables);
+                        drop(heaps);
+                        Ok(Done::Consumed(count))
                     })();
                     if result.is_ok() {
                         driver.merger = Some(merger);
@@ -1804,11 +2248,27 @@ impl Merge {
                 unsafe { merge.run(tier, task, &mut driver.counted) }?;
                 Ok(Done::MergedStates)
             }
+            Task::FusedFinal(part) => {
+                let consumer = consumer_lock
+                    .read()
+                    .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+                // SAFETY: each part runs once during the round.
+                unsafe { consumer.finish_part(part, worker_id) }?;
+                Ok(Done::FusedFinal)
+            }
         })
     }
 }
 
 impl Grouped {
+    /// Frees driver source tables, text arenas, and heaps once fused consumers no longer read them.
+    fn clear_sources(&mut self) {
+        let mut all = Excess::new(usize::MAX);
+        for source in self.sources.iter_mut() {
+            source.renew(&mut all);
+        }
+    }
+
     #[inline(always)]
     fn partition(&self, index: usize) -> Option<&Merged> {
         // SAFETY: no call that reads a partition overlaps with the one that frees it.

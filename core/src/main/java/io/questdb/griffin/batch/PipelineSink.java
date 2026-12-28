@@ -25,6 +25,8 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.batch.expr.NativeRun;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The end of a parallel pipeline: the drivers of a {@link DriverSegment} keep the rows they produce in it, each in a
@@ -42,6 +44,14 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
  * a bound goes on with the next call. The pipeline that reads the result starts after the last round.
  */
 public interface PipelineSink {
+    /**
+     * Returns the fused native group-push target when this sink accepts batches directly from a trailing
+     * {@link NativeRun} step, or null to receive batches through {@link #push}.
+     */
+    default NativeRun.@Nullable GroupPushTarget asGroupPushTarget() {
+        return null;
+    }
+
     /**
      * Whether a push can end the input of all drivers, see {@link DriverSegment#endInput}, long before its last row. The
      * failure of a morsel then counts only if the input ends after it and the sink {@link #needsMorsel needs} it.

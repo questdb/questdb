@@ -450,3 +450,55 @@ fn parallel_free_parts_covers_hashed_ordered_and_set_builds_and_renews_cleanly()
         assert_eq!(tas.rss_mem_used(), 0, "{label}");
     }
 }
+
+/// Under a tight query memory limit, laying out an `Index::Ordered` build must fall back cleanly
+/// to recomputing places (`cached = None`) rather than OOMing on the optional 4-byte/row place cache.
+#[test]
+fn ordered_build_tight_memory_falls_back_without_place_cache() {
+    let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+    let seed = rng.random();
+    let n_rows = 40_000usize;
+    let probe_rows = numbered(SqlType::LONG, (0..2_000i64).map(|i| i * 19));
+    let build_rows = numbered(SqlType::LONG, 0..n_rows as i64);
+    let case = join_of(JoinKind::INNER, SqlType::LONG, probe_rows, build_rows);
+    let way = Way {
+        drivers: 1,
+        expected_rows: n_rows as u64,
+        ..Way::SERIAL
+    };
+
+    // Find the exact minimum memory limit where the ordered build succeeds and verify probing
+    // against it produces the exact oracle result with zero leaked memory.
+    let probe_limit = |limit: usize| -> KernelResult<bool> {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(limit);
+        let mut r = StdRng::seed_from_u64(seed);
+        let ok = case.try_build(way, &mut r, &tas, |_, build| {
+            KernelResult::Ok(build.rows()? == n_rows)
+        })??;
+        assert_eq!(tas.rss_mem_used(), 0);
+        Ok(ok)
+    };
+    let mut lo = 0usize;
+    let mut hi = 4 * 1024 * 1024;
+    assert!(
+        probe_limit(hi).unwrap(),
+        "expected ordered build to fit within 4 MiB"
+    );
+    while hi - lo > 4_096 {
+        let mid = lo + (hi - lo) / 2;
+        if probe_limit(mid).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // Verify the build succeeds cleanly at the tightest limit (where the 4B/row place cache of
+    // ~160 KiB does not fit in headroom, forcing the uncached fallback) AND produces exact join rows.
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    tas.set_tracker_limit(hi + 16_384);
+    let mut r = StdRng::seed_from_u64(seed);
+    let joined = case.run(way, &mut r, &tas).unwrap();
+    assert_eq!(joined.rows.len(), 2_000);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

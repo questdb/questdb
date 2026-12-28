@@ -96,6 +96,20 @@ final class GroupRows implements QuietCloseable {
     }
 
     /**
+     * Advances the morsel row offset after a fused native pipeline pushed {@code pushedRows} rows directly.
+     */
+    void advanceMorselRows(long pushedRows) {
+        morselRows += pushedRows;
+    }
+
+    /**
+     * The un-complemented starting order token for the next rows of the active morsel.
+     */
+    long getFirstToken() {
+        return ((long) morsel << Integer.SIZE) + morselRows;
+    }
+
+    /**
      * The morsel of the rows, or -1 before the first one.
      */
     int getMorsel() {

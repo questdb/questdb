@@ -58,6 +58,7 @@ const FAR_BYTES: usize = 1 << 20;
 /// it, see `lay_together` of the build.
 pub struct Scratch {
     hashes: AcVec<u64>,
+    places: AcVec<u32>,
     runs: AcVec<RowRun>,
     rows: AcVec<u8>,
     order: AcVec<(u64, u32)>,
@@ -67,6 +68,7 @@ pub struct Scratch {
 impl Renew for Scratch {
     fn renew(&mut self, excess: &mut Excess) {
         self.hashes.renew(excess);
+        self.places.renew(excess);
         self.runs.renew(excess);
         self.rows.renew(excess);
         self.order.renew(excess);
@@ -88,6 +90,7 @@ impl Scratch {
     pub fn new(allocator: &QdbAllocator) -> Self {
         Self {
             hashes: AcVec::new_in(allocator.clone()),
+            places: AcVec::new_in(allocator.clone()),
             runs: AcVec::new_in(allocator.clone()),
             rows: AcVec::new_in(allocator.clone()),
             order: AcVec::new_in(allocator.clone()),
@@ -212,11 +215,38 @@ pub unsafe fn lay(
     // SAFETY: forwarded to the caller, in this block.
     unsafe {
         with_word!(spec.keys.form(), W => match index {
-            Index::Hashed(index) => layout.lay_hashed::<W>(index, partition, scratch)?,
-            Index::Ordered(index) => {
-                let runs = &scratch.runs;
+            Index::Hashed(index) => {
                 let lay = #[inline(always)]
-                || layout.lay_ordered::<W>(index, partition, first, runs, &allocator);
+                || layout.lay_hashed::<W>(index, partition, scratch);
+                dispatch(tier, Loop(lay))?
+            }
+            Index::Ordered(index) => {
+                let part_range = index.partitions().places(partition);
+                let part_base = part_range.start;
+                let place_bytes = own_rows.saturating_mul(size_of::<u32>());
+                let can_cache = own_rows > 0
+                    && part_range.end.saturating_sub(part_base) <= u32::MAX as u64 + 1
+                    && (scratch.places.capacity() >= own_rows || allocator.has_room(place_bytes));
+                if can_cache {
+                    make_room(&mut scratch.places, own_rows)?;
+                    scratch.places.resize(own_rows, 0)?;
+                } else {
+                    scratch.places.clear();
+                }
+                let Scratch { runs, places, .. } = scratch;
+                let mut cached = can_cache.then_some(&mut places[..]);
+                let lay = #[inline(always)]
+                || {
+                    layout.lay_ordered::<W>(
+                        index,
+                        partition,
+                        first,
+                        runs,
+                        part_base,
+                        cached.as_deref_mut(),
+                        &allocator,
+                    )
+                };
                 dispatch(tier, Loop(lay))?
             }
             Index::Set(_) => return Err(KernelError::invalid("rows for a table without any")),
@@ -290,6 +320,7 @@ impl Layout<'_> {
     /// # Safety
     /// The rows start with a `W`, and no other task touches the slots of the partition, for
     /// this and all methods.
+    #[inline(always)]
     unsafe fn lay_hashed<W: StoredWord>(
         &mut self,
         index: &Hashed,
@@ -322,6 +353,7 @@ impl Layout<'_> {
     ///
     /// # Safety
     /// As for [`Layout::lay_hashed`].
+    #[inline(always)]
     unsafe fn count(
         &mut self,
         index: &Hashed,
@@ -362,6 +394,7 @@ impl Layout<'_> {
     ///
     /// # Safety
     /// As for [`Layout::count`], which ran.
+    #[inline(always)]
     unsafe fn place(&mut self, index: &Hashed, partition: usize) {
         let stride = self.stride as u64;
         let slots = index.slots();
@@ -392,13 +425,13 @@ impl Layout<'_> {
     ///
     /// # Safety
     /// As for [`Layout::place`], which ran.
+    #[inline(always)]
     unsafe fn fill(&mut self, index: &Hashed, runs: &[RowRun], hashes: &[u64]) -> KernelResult<()> {
-        let (slots, step, tier) = (index.slots(), distance(self.stride), self.tier);
+        let (slots, step) = (index.slots(), distance(self.stride));
         let mut left = hashes;
         // SAFETY: the entries are the task's own, and as many rows as an entry counted take
         // room from it.
-        let fill = #[inline(always)]
-        || unsafe {
+        unsafe {
             self.move_rows(
                 runs,
                 #[inline(always)]
@@ -413,8 +446,7 @@ impl Layout<'_> {
                     }
                 },
             )
-        };
-        dispatch(tier, Loop(fill))
+        }
     }
 
     /// Moves the rows of `runs`, from the last chunk of them to the first, to the addresses
@@ -456,12 +488,15 @@ impl Layout<'_> {
     /// # Safety
     /// As for [`Layout::lay_hashed`], for the places of the partition.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn lay_ordered<W: StoredWord>(
         &mut self,
         index: &Ordered,
         partition: usize,
         first: usize,
         runs: &[RowRun],
+        part_base: u64,
+        mut cached_places: Option<&mut [u32]>,
         allocator: &QdbAllocator,
     ) -> KernelResult<()> {
         let end = self.end;
@@ -469,17 +504,42 @@ impl Layout<'_> {
         unsafe {
             match index.numbering(partition) {
                 Numbering::Places(entries, places) => {
-                    self.order::<W, _>(index, entries, places, first, runs)?;
+                    self.order::<W, _>(
+                        index,
+                        entries,
+                        places,
+                        first,
+                        runs,
+                        part_base,
+                        cached_places,
+                        false,
+                    )?;
                 }
                 Numbering::Ranks(ranks) => {
                     let heavy = self.keys.iter().map(|key| key.word);
                     let from = first as u64;
-                    let (to, has_repeats) = index.rank::<W>(ranks, partition, runs, heavy, from);
+                    let (to, has_repeats) = index.rank::<W>(
+                        ranks,
+                        partition,
+                        runs,
+                        heavy,
+                        from,
+                        cached_places.as_deref_mut().map(|buf| (part_base, buf)),
+                    );
                     if has_repeats || !self.keys.is_empty() {
                         let entries = index.rank_entries(ranks, allocator)?;
-                        self.order::<W, _>(index, entries, from..to, first, runs)?;
+                        self.order::<W, _>(
+                            index,
+                            entries,
+                            from..to,
+                            first,
+                            runs,
+                            part_base,
+                            cached_places,
+                            true,
+                        )?;
                     } else {
-                        self.put::<W>(index, ranks, runs)?;
+                        self.put::<W>(index, ranks, runs, part_base, cached_places.as_deref())?;
                     }
                 }
             }
@@ -501,32 +561,53 @@ impl Layout<'_> {
         index: &Ordered,
         ranks: Ranks,
         runs: &[RowRun],
+        part_base: u64,
+        cached_places: Option<&[u32]>,
     ) -> KernelResult<()> {
         let (places, stride) = (index.places(), self.stride);
         // the first key counts as 1
         let before = index.row(0).wrapping_sub(stride as u64);
-        let mut own = [0; CHUNK];
         // SAFETY: forwarded to the caller, in this block.
         unsafe {
-            self.move_rows(
-                runs,
-                #[inline(always)]
-                |from, targets| {
-                    places.of_rows::<W>(from, stride, targets.len(), &mut own);
-                    for (target, &place) in targets.iter_mut().zip(&own) {
-                        *target = before.wrapping_add(ranks.count_to(place).0 * stride as u64);
-                    }
-                },
-            )
+            if let Some(mut left) = cached_places {
+                self.move_rows(
+                    runs,
+                    #[inline(always)]
+                    |_, targets| {
+                        let rels;
+                        (left, rels) = left.split_at(left.len() - targets.len());
+                        for (target, &rel) in targets.iter_mut().zip(rels) {
+                            let place = part_base.wrapping_add(rel as u64);
+                            *target = before.wrapping_add(ranks.count_to(place).0 * stride as u64);
+                        }
+                    },
+                )
+            } else {
+                let mut own = [0; CHUNK];
+                self.move_rows(
+                    runs,
+                    #[inline(always)]
+                    |from, targets| {
+                        places.of_rows::<W>(from, stride, targets.len(), &mut own);
+                        for (target, &place) in targets.iter_mut().zip(&own) {
+                            *target = before.wrapping_add(ranks.count_to(place).0 * stride as u64);
+                        }
+                    },
+                )
+            }
         }
     }
 
     /// Orders the rows by the numbers of their keys, which are in `numbers`, by counting those
-    /// of each.
+    /// of each. When `cached_places` is `Some` and `has_cached` is `true`, `cached_places` already
+    /// holds `(place - part_base) as u32` from `Ordered::rank`; otherwise Pass 1 computes and
+    /// retains `(place - part_base) as u32` (or directly replaces them with `number as u32` for
+    /// ranked entries) so `move_rows` avoids re-reading keys and recomputing places/ranks.
     ///
     /// # Safety
     /// As for [`Layout::lay_ordered`], and the entries of the numbers are the task's own.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn order<W: StoredWord, E: Counted>(
         &mut self,
         index: &Ordered,
@@ -534,19 +615,54 @@ impl Layout<'_> {
         numbers: Range<u64>,
         first: usize,
         runs: &[RowRun],
+        part_base: u64,
+        mut cached_places: Option<&mut [u32]>,
+        has_cached: bool,
     ) -> KernelResult<()> {
         let (places, start, stride) = (index.places(), index.row(0), self.stride);
         let mut own = [0; CHUNK];
         // SAFETY: forwarded to the caller, in this block. The number of a row is below that of
         // the rows of the table, which fits a u32.
         unsafe {
-            for run in runs {
-                for from in (0..run.rows).step_by(CHUNK) {
-                    let len = CHUNK.min(run.rows - from);
-                    let from = run.start as u64 + (from * stride) as u64;
-                    places.of_rows::<W>(from, stride, len, &mut own);
-                    for &place in own.iter().take(len) {
-                        *entries.entry(entries.number(place)).0 += 1;
+            if let Some(buf) = cached_places.as_deref_mut() {
+                if has_cached {
+                    // `buf` holds `(place - part_base) as u32` from `Ordered::rank`.
+                    // Compute `number` once per row and overwrite `buf` with `number as u32`
+                    // (fits `u32` because `number < index.rows() <= u32::MAX`) so `move_rows`
+                    // skips both key reads and `ranks.count_to`.
+                    for slot in buf.iter_mut() {
+                        let place = part_base.wrapping_add(*slot as u64);
+                        let number = entries.number(place);
+                        *slot = number as u32;
+                        *entries.entry(number).0 += 1;
+                    }
+                } else {
+                    let mut out_pos = 0usize;
+                    for run in runs {
+                        for from in (0..run.rows).step_by(CHUNK) {
+                            let len = CHUNK.min(run.rows - from);
+                            let from = run.start as u64 + (from * stride) as u64;
+                            places.of_rows::<W>(from, stride, len, &mut own);
+                            let chunk = own.get(..len).unwrap_or_default();
+                            if let Some(dst) = buf.get_mut(out_pos..out_pos + len) {
+                                for (slot, &place) in dst.iter_mut().zip(chunk) {
+                                    *slot = (place.wrapping_sub(part_base)) as u32;
+                                    *entries.entry(entries.number(place)).0 += 1;
+                                }
+                            }
+                            out_pos += len;
+                        }
+                    }
+                }
+            } else {
+                for run in runs {
+                    for from in (0..run.rows).step_by(CHUNK) {
+                        let len = CHUNK.min(run.rows - from);
+                        let from = run.start as u64 + (from * stride) as u64;
+                        places.of_rows::<W>(from, stride, len, &mut own);
+                        for &place in own.iter().take(len) {
+                            *entries.entry(entries.number(place)).0 += 1;
+                        }
                     }
                 }
             }
@@ -569,19 +685,57 @@ impl Layout<'_> {
                 *entry -= key.rows as u32;
                 key.start = start + (entry.read().wrapping_add(base) as usize * stride) as u64;
             }
-            self.move_rows(
-                runs,
-                #[inline(always)]
-                |from, targets| {
-                    places.of_rows::<W>(from, stride, targets.len(), &mut own);
-                    for (target, &place) in targets.iter_mut().zip(&own).rev() {
-                        let (entry, base) = entries.entry(entries.number(place));
-                        let at = *entry - 1;
-                        *entry = at;
-                        *target = start + (at.wrapping_add(base) as usize * stride) as u64;
-                    }
-                },
-            )?;
+            if let Some(buf) = cached_places.as_deref() {
+                let mut left = buf;
+                if has_cached {
+                    // `left` holds precomputed `number as u32` directly.
+                    self.move_rows(
+                        runs,
+                        #[inline(always)]
+                        |_, targets| {
+                            let nums;
+                            (left, nums) = left.split_at(left.len() - targets.len());
+                            for (target, &number) in targets.iter_mut().zip(nums).rev() {
+                                let (entry, base) = entries.entry(number as u64);
+                                let at = *entry - 1;
+                                *entry = at;
+                                *target = start + (at.wrapping_add(base) as usize * stride) as u64;
+                            }
+                        },
+                    )?;
+                } else {
+                    // `left` holds `(place - part_base) as u32`.
+                    self.move_rows(
+                        runs,
+                        #[inline(always)]
+                        |_, targets| {
+                            let rels;
+                            (left, rels) = left.split_at(left.len() - targets.len());
+                            for (target, &rel) in targets.iter_mut().zip(rels).rev() {
+                                let place = part_base.wrapping_add(rel as u64);
+                                let (entry, base) = entries.entry(entries.number(place));
+                                let at = *entry - 1;
+                                *entry = at;
+                                *target = start + (at.wrapping_add(base) as usize * stride) as u64;
+                            }
+                        },
+                    )?;
+                }
+            } else {
+                self.move_rows(
+                    runs,
+                    #[inline(always)]
+                    |from, targets| {
+                        places.of_rows::<W>(from, stride, targets.len(), &mut own);
+                        for (target, &place) in targets.iter_mut().zip(&own).rev() {
+                            let (entry, base) = entries.entry(entries.number(place));
+                            let at = *entry - 1;
+                            *entry = at;
+                            *target = start + (at.wrapping_add(base) as usize * stride) as u64;
+                        }
+                    },
+                )?;
+            }
             self.needs_entries = is_moved || most > 1;
             match self.fold.filter(|_| most > 1) {
                 None => self.has_repeats |= most > 1,
@@ -598,6 +752,7 @@ impl Layout<'_> {
     ///
     /// # Safety
     /// As for [`Layout::order`], which ran.
+    #[inline(always)]
     unsafe fn fold_ordered<W: StoredWord, E: Counted>(
         &mut self,
         index: &Ordered,
@@ -638,41 +793,81 @@ impl Layout<'_> {
     }
 
     /// Brings the rows of each key of a slot together, and looks for keys with several
-    /// rows, unless [`Layout::fold`] does.
+    /// rows directly per slot with `>= 2` rows (skipping empty and single-row slots), unless
+    /// [`Layout::fold`] does.
     ///
     /// # Safety
     /// As for [`Layout::fill`], which ran.
+    #[inline(always)]
     unsafe fn group<W: StoredWord>(
         &mut self,
         index: &Hashed,
         partition: usize,
         scratch: &mut Scratch,
     ) -> KernelResult<()> {
+        let check_repeats = self.fold.is_none();
+        let is_hash = self.spec.keys.form() == KeyForm::Hash;
+        let stride = self.stride as u64;
         // SAFETY: the rows but those of the heavy keys are written, in all calls.
         unsafe {
             for slot in index.partition(partition) {
-                // a slot of one or two rows is in order
                 let entry = *index.entry(slot);
-                if rows_of(entry) > 2 {
-                    let rows = self.rows_of_slot(index, slot, entry);
-                    self.group_slot::<W>(rows.start, rows.end, scratch)?;
+                let count = rows_of(entry);
+                if count < 2 {
+                    continue;
+                }
+                if count == 2 {
+                    if check_repeats && (!self.has_repeats || (is_hash && !self.has_collisions)) {
+                        let first = address_of(entry);
+                        let second = first + stride;
+                        if W::read(first) == W::read(second) {
+                            self.has_repeats = true;
+                            if is_hash {
+                                self.has_collisions |= !self.spec.has_same_key(first, second)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let rows = self.rows_of_slot(index, slot, entry);
+                self.group_slot::<W>(rows.start, rows.end, scratch)?;
+                if check_repeats && (!self.has_repeats || (is_hash && !self.has_collisions)) {
+                    if self.keys.is_empty() {
+                        self.find_repeats::<W>(rows)?;
+                    } else {
+                        self.find_repeats_skipping_heavy::<W>(rows)?;
+                    }
                 }
             }
-            if self.fold.is_some() {
-                return Ok(());
-            }
-            // between the rooms of the heavy keys
-            self.keys.sort_unstable_by_key(|key| key.start);
-            let mut from = self.start;
-            for at in 0..self.keys.len() {
-                if let Some(&key) = self.keys.get(at) {
-                    self.find_repeats::<W>(from..key.start)?;
-                    from = key.start + (key.rows * self.stride) as u64;
-                }
-            }
-            self.find_repeats::<W>(from..self.end)?;
         }
         Ok(())
+    }
+
+    /// Runs [`Self::find_repeats`] across the non-heavy segments of `rows` inside a slot that
+    /// may contain heavy-key reservations (whose row bytes are filled in a later round).
+    ///
+    /// # Safety
+    /// As for [`Layout::group`].
+    #[inline(always)]
+    unsafe fn find_repeats_skipping_heavy<W: StoredWord>(
+        &mut self,
+        rows: Range<u64>,
+    ) -> KernelResult<()> {
+        self.keys.sort_unstable_by_key(|key| key.start);
+        let stride = self.stride as u64;
+        let mut from = rows.start;
+        for at in 0..self.keys.len() {
+            if let Some(&key) = self.keys.get(at) {
+                if key.start < rows.start || key.start >= rows.end {
+                    continue;
+                }
+                // SAFETY: forwarded to the caller.
+                unsafe { self.find_repeats::<W>(from..key.start)? };
+                from = key.start + (key.rows as u64) * stride;
+            }
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.find_repeats::<W>(from..rows.end) }
     }
 
     /// Where the rows of `slot`, whose entry is `entry`, start and end.
@@ -723,6 +918,22 @@ impl Layout<'_> {
     /// As for [`Layout::group_slot`].
     #[inline(never)]
     unsafe fn sort_slot<W: StoredWord>(
+        &mut self,
+        start: u64,
+        end: u64,
+        scratch: &mut Scratch,
+    ) -> KernelResult<()> {
+        let tier = self.tier;
+        // SAFETY: forwarded to the caller.
+        let sort = #[inline(always)]
+        || unsafe { self.sort_slot_inner::<W>(start, end, scratch) };
+        dispatch(tier, Loop(sort))
+    }
+
+    /// # Safety
+    /// As for [`Layout::group_slot`].
+    #[inline(always)]
+    unsafe fn sort_slot_inner<W: StoredWord>(
         &mut self,
         start: u64,
         end: u64,
@@ -802,6 +1013,7 @@ impl Layout<'_> {
     /// # Safety
     /// As for [`Layout::group`], which ran. The partition has no room for heavy keys, whose
     /// rows were folded before.
+    #[inline(always)]
     unsafe fn fold<W: StoredWord>(
         &mut self,
         index: &Hashed,
@@ -878,7 +1090,11 @@ impl Layout<'_> {
     ///
     /// # Safety
     /// The rows are written, for the rest see [`Layout::group`].
+    #[inline(always)]
     unsafe fn find_repeats<W: StoredWord>(&mut self, rows: Range<u64>) -> KernelResult<()> {
+        if rows.end <= rows.start + self.stride as u64 {
+            return Ok(());
+        }
         let is_hash = self.spec.keys.form() == KeyForm::Hash;
         let mut last = rows.start;
         for row in rows.step_by(self.stride).skip(1) {
@@ -903,6 +1119,7 @@ impl Layout<'_> {
     /// # Safety
     /// The rows are at their place but for those of the heavy keys, and the row after them is
     /// no one else's.
+    #[inline(always)]
     unsafe fn end_last_key<W: StoredWord>(&self) {
         let last = self.end - self.stride as u64;
         let end_of = |key: &HeavyKey| key.start + (key.rows * self.stride) as u64;

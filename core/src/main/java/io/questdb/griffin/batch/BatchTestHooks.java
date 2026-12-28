@@ -109,6 +109,8 @@ public final class BatchTestHooks {
     private volatile @Nullable CompileObserver compileObserver;
     private volatile @Nullable IntConsumer gatherWaitObserver;
     private volatile boolean isDictionaryFilterDeclined;
+    private volatile boolean isGroupMergeFusionDeclined;
+    private volatile boolean isGroupPushFusionDeclined;
     private volatile boolean isIntervalTemplateDeclined;
     private volatile boolean isLaneOrderReversed;
     private volatile boolean isParallelMergeDeclined;
@@ -3456,6 +3458,16 @@ public final class BatchTestHooks {
         isStageRunDeclined = isDeclined;
     }
 
+    @TestOnly
+    public void setGroupPushFusionDeclined(boolean isDeclined) {
+        isGroupPushFusionDeclined = isDeclined;
+    }
+
+    @TestOnly
+    public void setGroupMergeFusionDeclined(boolean isDeclined) {
+        isGroupMergeFusionDeclined = isDeclined;
+    }
+
     /**
      * With {@code isSplit}, the drivers of a {@code StreamedWindow} compute different partitions side by side as soon as
      * there are several. Else they do so once the states of the partitions no longer fit in a cache.
@@ -3582,6 +3594,14 @@ public final class BatchTestHooks {
 
     boolean isStageRunDeclined() {
         return isStageRunDeclined;
+    }
+
+    public boolean isGroupPushFusionDeclined() {
+        return isGroupPushFusionDeclined;
+    }
+
+    public boolean isGroupMergeFusionDeclined() {
+        return isGroupMergeFusionDeclined;
     }
 
     public boolean isStreamedWindowSplit() {

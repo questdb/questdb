@@ -83,7 +83,7 @@
 mod rows;
 
 #[cfg(feature = "jni-exports")]
-mod ffi;
+pub(crate) mod ffi;
 #[cfg(test)]
 mod tests;
 
@@ -714,6 +714,11 @@ impl OrderBy {
     /// The number of rows of the order.
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Whether the LIMIT keeps zero rows.
+    pub(crate) fn is_limit_zero(&self) -> bool {
+        self.limit.rows == 0
     }
 
     /// The rows that the drivers kept until the input ended: all of them, or with a LIMIT those

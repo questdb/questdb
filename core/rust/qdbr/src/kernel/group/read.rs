@@ -95,6 +95,20 @@ impl GroupColumns {
         })
     }
 
+    pub fn has_no_keys(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn has_no_calls(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    pub fn clear_heaps(&mut self) {
+        for col in self.calls.iter_mut() {
+            col.heap.clear(true);
+        }
+    }
+
     pub fn is_write_in_progress(&self) -> bool {
         self.has_written_keys
             || self.write_next_call > 0

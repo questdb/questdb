@@ -182,7 +182,8 @@ fn calls_with_steps_that_are_none_are_errors() {
         (StepDesc { kind: 2, ..NO_STEP }, "probe driver"),
         (StepDesc { kind: 3, ..NO_STEP }, "runtime filter"),
         (StepDesc { kind: 4, ..NO_STEP }, "state"),
-        (StepDesc { kind: 5, ..NO_STEP }, "no step 5"),
+        (StepDesc { kind: 5, ..NO_STEP }, "grouping"),
+        (StepDesc { kind: 6, ..NO_STEP }, "no step 6"),
         (StepDesc { share: -1, ..NO_STEP }, "share"),
         (StepDesc { column_count: -1, ..NO_STEP }, "column"),
     ] {

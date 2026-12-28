@@ -1903,3 +1903,234 @@ fn wave4a_filter_count_edge_cases() {
     drop(flt);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn tail_group_push_fuses_filter_project_empty_all_filtered_tokens_and_errors() {
+    use crate::kernel::agg::create::Function;
+    use crate::kernel::group::{AggregateCall, GroupDriver, GroupReader, GroupSpec, Grouping};
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0x5B2_0003);
+
+    // 1. Filter (col0 % 2 == 0) -> Project (col0, col1 * 2) -> GroupPush (GROUP BY col0, sum, count, first, last)
+    let total_rows = 5_000usize;
+    let mut rows = Vec::with_capacity(total_rows);
+    let mut expected: std::collections::BTreeMap<i64, (i64, i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+    for i in 0..total_rows {
+        let key = (i % 17) as i64;
+        let val = (i as i64) * 3 - 500;
+        let pass = i % 2 == 0;
+        rows.push(vec![
+            Some(key.to_le_bytes().to_vec()),
+            Some(val.to_le_bytes().to_vec()),
+            Some((pass as u8).to_le_bytes().to_vec()),
+        ]);
+        if pass {
+            let doubled = val * 2;
+            expected
+                .entry(key)
+                .and_modify(|(s, c, _, l)| {
+                    *s += doubled;
+                    *c += 1;
+                    *l = doubled;
+                })
+                .or_insert((doubled, 1, doubled, doubled));
+        }
+    }
+    let rel = Relation::new(
+        vec![SqlType::LONG, SqlType::LONG, SqlType::BOOLEAN],
+        rows,
+        1,
+        &mut rng,
+    );
+    let batch = rel.batch(&rel.rows, &mut rng);
+
+    // Filter on col 2 (BOOLEAN)
+    let mut fw = Writer::default();
+    let f_col = fw.column(2, SqlType::BOOLEAN);
+    fw.root(f_col);
+    let mut flt_state = state(&fw, &tas);
+    flt_state.open().unwrap();
+
+    // Project: [col0, col1 * 2]
+    let mut pw = Writer::default();
+    let p_c1 = pw.column(1, SqlType::LONG);
+    let two = pw.constant(SqlType::LONG, &2i64.to_le_bytes());
+    let mul = pw.call("MUL_LONG", SqlType::LONG, &[p_c1, two]);
+    pw.root(mul);
+    let mut proj_state = state(&pw, &tas);
+    proj_state.open().unwrap();
+    let proj_cols = [0i32, !0i32];
+
+    let args = [(1u32, SqlType::LONG)];
+    let calls = [
+        AggregateCall {
+            function: Function::Sum,
+            args: &args,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::First,
+            args: &args,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::Last,
+            args: &args,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+    ];
+    let spec = Arc::try_new_in(
+        GroupSpec::new(&[(0u32, SqlType::LONG)], &calls, &allocator).unwrap(),
+        allocator.clone(),
+    )
+    .unwrap();
+    let grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &allocator).unwrap();
+    let mut driver = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+    let mut pipeline = Pipeline::new(&allocator);
+    let mut target = RowBatch::new(&allocator);
+    let flt_ptr = &raw mut flt_state;
+    let proj_ptr = &raw mut proj_state;
+    let grp_ptr = &raw const grouping;
+    let drv_ptr = &raw mut driver;
+    let lasting = [0u8, 0u8];
+
+    // Push full 5_000-row batch across multiple internal chunks in a single pipeline execution.
+    let mut step = |at: usize| -> KernelResult<Step<'_>> {
+        match at {
+            0 => Ok(Step::Filter { state: unsafe { &mut *flt_ptr }, share: 0 }),
+            1 => Ok(Step::Project {
+                state: Some(unsafe { &mut *proj_ptr }),
+                share: 0,
+                columns: &proj_cols,
+            }),
+            2 => Ok(Step::GroupPush {
+                grouping: unsafe { &*grp_ptr },
+                driver: unsafe { &mut *drv_ptr },
+                lasting: &lasting,
+                first_token: 100,
+                is_backward: false,
+            }),
+            _ => Err(KernelError::invalid("unexpected step")),
+        }
+    };
+
+    unsafe { pipeline.begin(&batch.descs, total_rows, 3, UNLIMITED) }.unwrap();
+    let mut calls_count = 0usize;
+    loop {
+        calls_count += 1;
+        let p =
+            unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }.unwrap();
+        assert_eq!(
+            target.rows(),
+            0,
+            "tail GroupPush must not emit rows to target"
+        );
+        if p == Progress::NeedsInput {
+            break;
+        }
+        assert_eq!(p, Progress::NotDone);
+    }
+    assert_eq!(
+        calls_count, 1,
+        "5_000-row filtered batch must fuse into a single next() call"
+    );
+    assert_eq!(pipeline.group_pushed_rows(), (total_rows / 2) as u64);
+
+    // Empty batch (0 rows) and all-filtered batch must push 0 rows cleanly.
+    unsafe { pipeline.begin(&batch.descs, 0, 3, UNLIMITED) }.unwrap();
+    let p_empty =
+        unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }.unwrap();
+    assert_eq!(p_empty, Progress::NeedsInput);
+    assert_eq!(pipeline.group_pushed_rows(), 0);
+
+    // Reject GroupPush when placed at non-tail position.
+    let mut bad_step = |at: usize| -> KernelResult<Step<'_>> {
+        match at {
+            0 => Ok(Step::GroupPush {
+                grouping: unsafe { &*grp_ptr },
+                driver: unsafe { &mut *drv_ptr },
+                lasting: &lasting,
+                first_token: 0,
+                is_backward: false,
+            }),
+            1 => Ok(Step::Filter { state: unsafe { &mut *flt_ptr }, share: 0 }),
+            _ => Err(KernelError::invalid("unexpected step")),
+        }
+    };
+    unsafe { pipeline.begin(&batch.descs, 16, 2, UNLIMITED) }.unwrap();
+    let err = unsafe { pipeline.next(&mut bad_step, all_rows(Lifetime::Batch), &mut target) }
+        .unwrap_err();
+    assert!(
+        err.message().contains("last step"),
+        "unexpected error: {err}"
+    );
+
+    // Finish grouping and verify exact aggregate results (including multi-chunk first/last tokens).
+    grouping.finish(&mut driver).unwrap();
+    while grouping.next_round().unwrap() > 0 {}
+    let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+    let mut out_batch = RowBatch::new(&allocator);
+    let mut actual = std::collections::BTreeMap::new();
+    for part in 0..grouping.parts().unwrap() {
+        reader.begin(part);
+        loop {
+            let p = unsafe { reader.next(&grouping, &mut out_batch) }.unwrap();
+            let n = out_batch.rows();
+            if n > 0 {
+                let cols = out_batch.columns();
+                for r in 0..n {
+                    let read_i64 = |c: usize| unsafe {
+                        let d = &cols[c];
+                        let idx = if d.index != 0 {
+                            *(d.index as *const u32).add(r) as usize
+                        } else {
+                            (d.identity_start as isize + (r as isize) * (d.identity_step as isize))
+                                as usize
+                        };
+                        *(d.data as *const i64).add(idx)
+                    };
+                    actual.insert(
+                        read_i64(0),
+                        (read_i64(1), read_i64(2), read_i64(3), read_i64(4)),
+                    );
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+
+    drop(out_batch);
+    drop(reader);
+    drop(target);
+    drop(pipeline);
+    drop(driver);
+    drop(grouping);
+    drop(spec);
+    drop(proj_state);
+    drop(flt_state);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

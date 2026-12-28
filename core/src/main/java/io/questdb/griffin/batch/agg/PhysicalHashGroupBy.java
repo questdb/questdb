@@ -56,7 +56,7 @@ public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
 
     private PhysicalHashGroupBy(PhysicalHashGroups groups, int countColumnCount, @Nullable Handle<DriverSegment> segment, boolean isKeepingTexts) {
         super(countColumnCount > 0 || groups.getSpec().isRowCount() || groups.getSpec().isSymbolDistinctCount()
-                || groups.getSpec().isTimestampEndpoints()
+                || groups.getSpec().isTimestampEndpoints() || groups.isFusedTopN()
                 ? RowCount.TRAITS : BatchTraits.BLOCKING);
         this.groups = groups;
         this.countColumnCount = countColumnCount;

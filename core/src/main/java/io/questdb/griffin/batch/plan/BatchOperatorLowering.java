@@ -487,7 +487,7 @@ public final class BatchOperatorLowering {
     /**
      * The bounds of {@code limit}, or null where only an execution knows them or its open rejects them.
      */
-    private static LimitBounds.@Nullable Values constantBounds(LimitPlan limit) {
+    static LimitBounds.@Nullable Values constantBounds(LimitPlan limit) {
         final BoundExpression hi = limit.getHi();
         if (!(limit.getLo() instanceof ConstantExpression lo) || hi != null && !(hi instanceof ConstantExpression)) {
             return null;

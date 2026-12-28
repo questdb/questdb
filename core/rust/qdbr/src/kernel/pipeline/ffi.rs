@@ -42,6 +42,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::output::Lifetime;
 use crate::kernel::expr::state::State;
+use crate::kernel::group::{GroupDriver, Grouping};
 use crate::kernel::held::{excess_of, make, size, values_at, Held, Shared};
 use crate::kernel::join::{EitherBuild, EitherProbe};
 use crate::kernel::lists::Renew;
@@ -61,15 +62,20 @@ const CONTEXT: &str = "native pipeline";
 #[derive(Copy, Clone)]
 pub struct StepDesc {
     /// 0 [`Step::Filter`], 1 [`Step::Project`], 2 [`Step::Probe`], 3 [`Step::DynamicFilter`],
-    /// and 4 [`Step::FilterCount`].
+    /// 4 [`Step::FilterCount`], and 5 [`Step::GroupPush`].
     pub kind: i64,
-    /// The state of the program, that of the residual for a probe, or null.
+    /// The state of the program, that of the residual for a probe, non-null for backward tokens
+    /// on `kind == 5`, or null.
     pub state: *mut State,
+    /// Scratch byte share for expression steps, or `first_token` for `kind == 5`.
     pub share: i64,
+    /// Column indices for `kind == 1|2|3`, or `*const u8` lasting flags for `kind == 5`.
     pub columns: *const i32,
     pub column_count: i64,
+    /// For `kind == 2`, `*mut Held<EitherProbe>`; for `kind == 5`, `*mut Held<GroupDriver>`.
     pub probe: *mut Held<EitherProbe>,
-    /// For `kind == 2`, `*const Held<EitherBuild>`; for `kind == 3`, `*const Shared<RuntimeFilter>`.
+    /// For `kind == 2`, `*const Held<EitherBuild>`; for `kind == 3`, `*const Shared<RuntimeFilter>`;
+    /// for `kind == 5`, `*const Held<Grouping>`.
     pub build: *const Held<EitherBuild>,
 }
 
@@ -92,6 +98,21 @@ impl StepDesc {
     unsafe fn step<'a>(&self) -> KernelResult<Step<'a>> {
         // SAFETY: forwarded to the caller, in this block.
         unsafe {
+            if self.kind == 5 {
+                let lasting = if self.columns.is_null() {
+                    &[]
+                } else {
+                    values_at(self.columns.cast::<u8>(), self.column_count, "lasting")?
+                };
+                return Ok(Step::GroupPush {
+                    grouping: &live(self.build.cast::<Held<Grouping>>(), "grouping")?.value,
+                    driver: &mut live_mut(self.probe.cast::<Held<GroupDriver>>(), "group driver")?
+                        .value,
+                    lasting,
+                    first_token: self.share as u64,
+                    is_backward: !self.state.is_null(),
+                });
+            }
             let share = size(self.share, "share")?;
             let columns = values_at(self.columns, self.column_count, "column")?;
             Ok(match self.kind {
@@ -209,6 +230,17 @@ pub extern "C" fn qdb_pipeline_renew(pipeline: *mut Held<Pipeline>, excess: i64)
 #[no_mangle]
 pub extern "C" fn qdb_pipeline_step_size() -> i64 {
     size_of::<StepDesc>() as i64
+}
+
+/// Total rows pushed into a trailing [`Step::GroupPush`] during the current input batch.
+#[no_mangle]
+pub extern "C" fn qdb_pipeline_group_pushed_rows(pipeline: *const Held<Pipeline>) -> i64 {
+    // SAFETY: Java owns `pipeline` on the calling thread.
+    let run = || unsafe {
+        let pipeline = &live(pipeline, "pipeline")?.value;
+        Ok(pipeline.group_pushed_rows() as i64)
+    };
+    call(CONTEXT, run)
 }
 
 /// Frees a pipeline that no thread uses any more. The batches that its outputs hold stay.

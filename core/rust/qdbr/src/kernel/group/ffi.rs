@@ -53,13 +53,14 @@ use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::state::State;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::group::{
-    AggregateCall, Distinct, GroupDriver, GroupInput, GroupReader, GroupSpec, Grouping,
+    AggregateCall, Distinct, GroupDriver, GroupInput, GroupReader, GroupSpec, Grouping, RoundStep,
     StreamDriver, StreamGrouping, StreamSpec,
 };
 use crate::kernel::held::{
     excess_of, list_of, make, shared, size, typed, values_at, Held, Shared, TypedColumn,
 };
 use crate::kernel::lists::Renew;
+use crate::kernel::order_by::ffi::{spec_of as order_spec_of, OrderByDesc};
 #[cfg(doc)]
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::{RowBatch, RowFetch};
@@ -302,6 +303,132 @@ pub extern "C" fn qdb_group_create_count_only(
     call(CONTEXT, run)
 }
 
+/// See [`Grouping::new_topn`].
+#[no_mangle]
+pub extern "C" fn qdb_group_create_topn(
+    spec: *const Shared<GroupSpec>,
+    order_desc: *const OrderByDesc,
+    col_dicts: *const u64,
+    col_dict_count: i64,
+    allocator: *const QdbAllocator,
+    drivers: i32,
+    expected_groups: i64,
+    prior_bits: i32,
+) -> i64 {
+    // SAFETY: Java passes a live spec, order description, column dictionaries, and allocator.
+    let run = || unsafe {
+        let order_spec = order_spec_of(order_desc)?;
+        let dicts = if col_dicts.is_null() {
+            &[]
+        } else {
+            values_at(col_dicts, col_dict_count, "column dictionary")?
+        };
+        make(spec, allocator, |spec, allocator| {
+            Grouping::new_topn(
+                Arc::clone(&spec.value),
+                &order_spec,
+                dicts,
+                size(drivers as i64, "driver count")?,
+                non_negative(expected_groups, "expected groups")?,
+                non_negative(prior_bits as i64, "prior bits")? as u32,
+                allocator,
+            )
+        })
+    };
+    call(CONTEXT, run)
+}
+
+/// See [`Grouping::renew_topn`].
+#[no_mangle]
+pub extern "C" fn qdb_group_renew_topn(
+    grouping: *mut Held<Grouping>,
+    drivers: i32,
+    excess: i64,
+    order_desc: *const OrderByDesc,
+    col_dicts: *const u64,
+    col_dict_count: i64,
+) -> i64 {
+    // SAFETY: no other call uses the grouping, and descriptions stay live for the call.
+    let run = || unsafe {
+        let grouping = &mut live_mut(grouping, "grouping")?.value;
+        let drivers = size(drivers as i64, "driver count")?;
+        let order_spec = order_spec_of(order_desc)?;
+        let dicts = if col_dicts.is_null() {
+            &[]
+        } else {
+            values_at(col_dicts, col_dict_count, "column dictionary")?
+        };
+        grouping.renew_topn(drivers, &mut excess_of(excess)?, &order_spec, dicts)
+    };
+    call(CONTEXT, run)
+}
+
+/// See [`Grouping::new_outer_agg`].
+#[no_mangle]
+pub extern "C" fn qdb_group_create_outer_agg(
+    spec: *const Shared<GroupSpec>,
+    outer_spec: *const Shared<GroupSpec>,
+    input_map: *const u32,
+    input_map_count: i64,
+    col_dicts: *const u64,
+    col_dict_count: i64,
+    allocator: *const QdbAllocator,
+    drivers: i32,
+    expected_groups: i64,
+    prior_bits: i32,
+) -> i64 {
+    // SAFETY: Java passes live specs, input map, column dictionaries, and allocator.
+    let run = || unsafe {
+        let outer_spec = live(outer_spec, "outer spec")?;
+        let map = if input_map.is_null() {
+            &[]
+        } else {
+            values_at(input_map, input_map_count, "input map")?
+        };
+        let dicts = if col_dicts.is_null() {
+            &[]
+        } else {
+            values_at(col_dicts, col_dict_count, "column dictionary")?
+        };
+        make(spec, allocator, |spec, allocator| {
+            Grouping::new_outer_agg(
+                Arc::clone(&spec.value),
+                Arc::clone(&outer_spec.value),
+                map,
+                dicts,
+                size(drivers as i64, "driver count")?,
+                non_negative(expected_groups, "expected groups")?,
+                non_negative(prior_bits as i64, "prior bits")? as u32,
+                allocator,
+            )
+        })
+    };
+    call(CONTEXT, run)
+}
+
+/// See [`Grouping::renew_outer_agg`].
+#[no_mangle]
+pub extern "C" fn qdb_group_renew_outer_agg(
+    grouping: *mut Held<Grouping>,
+    drivers: i32,
+    excess: i64,
+    col_dicts: *const u64,
+    col_dict_count: i64,
+) -> i64 {
+    // SAFETY: no other call uses the grouping, and dictionaries stay live for the execution.
+    let run = || unsafe {
+        let grouping = &mut live_mut(grouping, "grouping")?.value;
+        let drivers = size(drivers as i64, "driver count")?;
+        let dicts = if col_dicts.is_null() {
+            &[]
+        } else {
+            values_at(col_dicts, col_dict_count, "column dictionary")?
+        };
+        grouping.renew_outer_agg(drivers, &mut excess_of(excess)?, dicts)
+    };
+    call(CONTEXT, run)
+}
+
 /// Supplies the estimated total input rows across all drivers (0 when unknown), see
 /// [`Grouping::set_expected_rows`].
 #[no_mangle]
@@ -408,7 +535,8 @@ pub extern "C" fn qdb_group_next_round(grouping: *const Held<Grouping>) -> i64 {
 }
 
 /// Bounded cooperative step of [`qdb_group_next_round`]: returns `-1` when a single-threaded
-/// merge step yielded for cancellation checks, `0` when the result is ready, or `tasks > 0`.
+/// merge step yielded for cancellation checks, `-2` when a fused consumer recorded a [`CellError`]
+/// (see [`qdb_group_fused_failure`]), `0` when the result is ready, or `tasks > 0`.
 #[no_mangle]
 pub extern "C" fn qdb_group_next_round_step(grouping: *const Held<Grouping>) -> i64 {
     // SAFETY: Java passes a live grouping.
@@ -416,9 +544,25 @@ pub extern "C" fn qdb_group_next_round_step(grouping: *const Held<Grouping>) -> 
         unsafe { live(grouping, "grouping") }?
             .value
             .next_round_step()
-            .map(|step| step.map_or(-1i64, |tasks| tasks as i64))
+            .map(|step| match step {
+                RoundStep::NotDone => -1i64,
+                RoundStep::CellFailed => -2i64,
+                RoundStep::Tasks(tasks) => tasks as i64,
+            })
     };
     call(CONTEXT, run)
+}
+
+/// The address of the first [`CellError`] recorded by a fused consumer, or 0.
+#[no_mangle]
+pub extern "C" fn qdb_group_fused_failure(grouping: *const Held<Grouping>) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live grouping.
+        let ptr = unsafe { live(grouping, "grouping") }?
+            .value
+            .fused_failure()?;
+        Ok(ptr.unwrap_or(std::ptr::null()))
+    })
 }
 
 /// Runs a task of the round to its end, with the memory of a driver that no other thread uses.
@@ -435,6 +579,70 @@ pub extern "C" fn qdb_group_merge(
         live(grouping, "grouping")?
             .value
             .merge(driver, size(task, "task")?)
+    };
+    call(CONTEXT, run)
+}
+
+/// Runs a task of the round to its end on worker slot `worker_id`, with the memory of a driver
+/// that no other thread uses. Returns `0` when ok or `1` when a fused consumer recorded a
+/// [`CellError`] (see [`qdb_group_fused_failure`]).
+#[no_mangle]
+pub extern "C" fn qdb_group_merge_worker(
+    grouping: *const Held<Grouping>,
+    driver: *mut Held<GroupDriver>,
+    task: i64,
+    worker_id: i32,
+) -> i64 {
+    // SAFETY: the thread owns the driver.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "driver")?.value;
+        let is_ok = live(grouping, "grouping")?.value.merge_worker(
+            driver,
+            size(task, "task")?,
+            size(worker_id as i64, "worker id")?,
+        )?;
+        Ok(if is_ok { 0i64 } else { 1i64 })
+    };
+    call(CONTEXT, run)
+}
+
+/// The number of surviving rows in a fused Top-N result, once it is ready.
+#[no_mangle]
+pub extern "C" fn qdb_group_topn_rows(grouping: *const Held<Grouping>) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe { live(grouping, "grouping") }.and_then(|it| it.value.topn_rows());
+    read(CONTEXT, run)
+}
+
+/// Writes `rows` sorted rows starting at `from` of a fused Top-N result into `batch`.
+#[no_mangle]
+pub extern "C" fn qdb_group_topn_read(
+    grouping: *const Held<Grouping>,
+    from: i64,
+    rows: i64,
+    batch: *mut Held<RowBatch>,
+) -> i64 {
+    // SAFETY: Java passes a live grouping after completion and a batch owned by the caller.
+    let run = || unsafe {
+        let grouping = &live(grouping, "grouping")?.value;
+        let batch = &mut live_mut(batch, "batch")?.value;
+        grouping.topn_read(size(from, "first row")?, size(rows, "rows")?, batch)
+    };
+    call(CONTEXT, run)
+}
+
+/// Writes the single-row result of a fused unkeyed outer aggregate into `batch`. Aggregate
+/// finalization errors travel on per-column `ColumnDesc.errors` in `batch`.
+#[no_mangle]
+pub extern "C" fn qdb_group_outer_read(
+    grouping: *const Held<Grouping>,
+    batch: *mut Held<RowBatch>,
+) -> i64 {
+    // SAFETY: Java passes a live grouping after completion and a batch owned by the caller.
+    let run = || unsafe {
+        let grouping = &live(grouping, "grouping")?.value;
+        let batch = &mut live_mut(batch, "batch")?.value;
+        grouping.outer_read(batch)
     };
     call(CONTEXT, run)
 }

@@ -152,6 +152,7 @@ mod distinct;
 mod edges;
 #[cfg(feature = "jni-exports")]
 mod ffi;
+mod fused;
 mod hash;
 mod inputs;
 mod read;
@@ -165,7 +166,7 @@ mod values;
 
 pub use distinct::Distinct;
 pub use edges::StreamGrouping;
-pub use hash::{GroupDriver, Grouping};
+pub use hash::{GroupDriver, Grouping, RoundStep};
 pub use inputs::GroupInput;
 pub use read::GroupReader;
 pub use spec::{AggregateCall, GroupSpec};

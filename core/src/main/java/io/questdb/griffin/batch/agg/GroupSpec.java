@@ -31,6 +31,7 @@ import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.expr.ExpressionPlanData;
 import io.questdb.griffin.batch.expr.InputProjection;
 import io.questdb.griffin.batch.expr.NativeExpression;
+import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.join.BuildRowNumbers;
 import io.questdb.griffin.batch.plan.BatchAggregatePlanner;
 import io.questdb.griffin.batch.plan.PhysicalOperator;
@@ -441,6 +442,87 @@ public final class GroupSpec {
     }
 
     /**
+     * Tells {@code run} the input columns read by a single-set hash GROUP BY (keys, arguments, conditions).
+     */
+    public void describeGroupInputs(NativeRun run) {
+        assert sets.size() == 1;
+        final RecordMetadata rowMeta = rows.getMetadata();
+        final IntHashSet dictCols = getDictionaryColumns();
+        final IntList keyCols = sets.getQuick(0).keyColumns;
+        for (int i = 0, n = keyCols.size(); i < n; i++) {
+            final int col = keyCols.getQuick(i);
+            run.read(col, NativeColumns.valueType(rowMeta.getColumnType(col)), dictCols.contains(col));
+        }
+        for (int i = 0, n = argumentColumns.size(); i < n; i++) {
+            final int col = argumentColumns.getQuick(i);
+            run.read(col, NativeColumns.valueType(rowMeta.getColumnType(col)), true);
+        }
+        for (int i = 0, n = conditionColumns.size(); i < n; i++) {
+            final int col = conditionColumns.getQuick(i);
+            if (col >= 0) {
+                run.read(col, NativeColumns.valueType(rowMeta.getColumnType(col)), false);
+            }
+        }
+    }
+
+    /**
+     * Whether the kernel writes every output column at its metadata index without omitted {@code NULL} keys,
+     * synthetic keys, or virtual {@code GROUPING()} columns.
+     */
+    public boolean hasIdentityNativeColumns() {
+        if (sets.size() != 1) {
+            return false;
+        }
+        final KeySet set = sets.getQuick(0);
+        final int colCount = metadata.getColumnCount();
+        if (set.keyColumns.size() + calls.size() != colCount) {
+            return false;
+        }
+        for (int i = 0; i < colCount; i++) {
+            if (set.nativeColumns.getQuick(i) != i
+                    || set.groupings.getQuick(i) >= 0
+                    || ColumnType.isNull(metadata.getColumnType(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether output column {@code columnIndex} is a static {@code SYMBOL} passed through directly from an input
+     * column rather than computed by the grouping's projection.
+     */
+    public boolean isPassThroughStaticSymbol(int columnIndex) {
+        final int symCol = symbolColumns.getQuick(columnIndex);
+        return ColumnType.isSymbol(metadata.getColumnType(columnIndex))
+                && metadata.isSymbolTableStatic(columnIndex)
+                && symCol >= 0
+                && symCol < input.getColumnCount();
+    }
+
+    /**
+     * Whether any aggregate call in this grouping may read row-order tokens.
+     */
+    boolean hasTokenReads() {
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final AggregateLowering.Family family = calls.getQuick(i).getOverload().getAggregateLowering();
+            if (family == null) {
+                return true;
+            }
+            final boolean isOrderIndependent = switch (family) {
+                case COUNT_STAR, COUNT, SUM, KSUM, NSUM, MIN, MAX, AVG, AVG_RESCALE,
+                     BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR,
+                     VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP, COUNT_DISTINCT -> true;
+                default -> false;
+            };
+            if (!isOrderIndependent) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The SYMBOL columns of the rows whose texts the calls may read. The keys are equal where those of their column are.
      */
     IntHashSet getDictionaryColumns() {
@@ -512,7 +594,7 @@ public final class GroupSpec {
     /**
      * The number of sets of keys that group the rows, each into groups of its own.
      */
-    int getSetCount() {
+    public int getSetCount() {
         return sets.size();
     }
 
@@ -559,7 +641,7 @@ public final class GroupSpec {
     /**
      * The columns of the input holding the arguments of the aggregate calls, in call order.
      */
-    IntList getArgumentColumns() {
+    public IntList getArgumentColumns() {
         return argumentColumns;
     }
 
@@ -645,9 +727,28 @@ public final class GroupSpec {
     }
 
     /**
+     * Whether this grouping computes any pre-aggregation filter or expression projection columns.
+     */
+    public boolean hasProjection() {
+        return !conditions.isEmpty() || !rows.isEmpty();
+    }
+
+    /**
+     * Whether any output column of the groups has {@link ColumnType#RECORD} type.
+     */
+    public boolean hasRecordColumns() {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.RECORD) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether one kernel object has all groups of an execution, and every column of them.
      */
-    boolean isRetainable() {
+    public boolean isRetainable() {
         for (int i = 0, n = sets.size(); i < n; i++) {
             if (sets.getQuick(i).nativeColumns.contains(-1)) {
                 return false;
@@ -678,7 +779,7 @@ public final class GroupSpec {
     /**
      * Pairs of (output column, first-argument position) for calls that limit the total bytes of their texts, or null.
      */
-    @Nullable IntList textLimits() {
+    public @Nullable IntList textLimits() {
         return textLimits;
     }
 

@@ -25,23 +25,72 @@
 
 package io.questdb.griffin.batch.agg;
 
-import io.questdb.std.QuietCloseable;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.join.BuildRowNumbers;
 import io.questdb.griffin.batch.join.JoinBuild;
 import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalNode;
-import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.sort.PhysicalLimit;
+import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The description of the {@link HashGroups} of a GROUP BY, which EXPLAIN shows where the drivers of a segment find them.
  */
 public final class PhysicalHashGroups extends PhysicalNode<QuietCloseable> {
+    private final @Nullable IntList fusedInputMap;
+    private final @Nullable LimitPlan fusedLimit;
+    private final @Nullable IntList fusedOutputColumns;
+    private final @Nullable GroupSpec fusedOuterSpec;
+    private final @Nullable IntList fusedSortKeys;
     private final GroupSpec spec;
 
     public PhysicalHashGroups(GroupSpec spec) {
+        this(spec, null, null, null, null, null);
+    }
+
+    private PhysicalHashGroups(
+            GroupSpec spec,
+            @Nullable IntList fusedSortKeys,
+            @Nullable IntList fusedOutputColumns,
+            @Nullable LimitPlan fusedLimit,
+            @Nullable GroupSpec fusedOuterSpec,
+            @Nullable IntList fusedInputMap
+    ) {
         this.spec = spec;
+        this.fusedSortKeys = fusedSortKeys;
+        this.fusedOutputColumns = fusedOutputColumns;
+        this.fusedLimit = fusedLimit;
+        this.fusedOuterSpec = fusedOuterSpec;
+        this.fusedInputMap = fusedInputMap;
+    }
+
+    /**
+     * Builds a {@link PhysicalHashGroups} whose partition merges stream directly into a bounded Top-N sort.
+     */
+    public static PhysicalHashGroups ofTopN(GroupSpec spec, IntList sortKeys, IntList outputColumns, LimitPlan limit) {
+        return new PhysicalHashGroups(spec, sortKeys, outputColumns, limit, null, null);
+    }
+
+    /**
+     * Builds a {@link PhysicalHashGroups} whose partition merges stream directly into a single-layer unkeyed outer aggregate.
+     */
+    public static PhysicalHashGroups ofOuterAgg(GroupSpec innerSpec, GroupSpec outerSpec, IntList inputMap) {
+        return new PhysicalHashGroups(innerSpec, null, null, null, outerSpec, inputMap);
+    }
+
+    public boolean isFusedOuterAgg() {
+        return fusedOuterSpec != null;
+    }
+
+    public boolean isFusedTopN() {
+        return fusedSortKeys != null;
     }
 
     @Override
@@ -53,7 +102,39 @@ public final class PhysicalHashGroups extends PhysicalNode<QuietCloseable> {
                 builds.add(scope.get(numbers.getBuilds().getQuick(i).getHandle()));
             }
         }
-        return new HashGroups(spec, spec.bind(scope), builds, scope.getMemory());
+        final FusedGroupConsumer consumer;
+        if (fusedSortKeys != null) {
+            assert fusedLimit != null && fusedOutputColumns != null;
+            final LimitBounds bounds = PhysicalLimit.bounds(
+                    fusedLimit,
+                    fusedLimit.getChild().getOutput(),
+                    scope.getFunctionInstantiator(),
+                    scope.getExecutionContext()
+            );
+            try {
+                consumer = new FusedGroupConsumer.TopN(spec, fusedSortKeys, fusedOutputColumns, bounds, scope.getMemory());
+            } catch (Throwable th) {
+                Misc.free(bounds, th);
+                throw th;
+            }
+        } else if (fusedOuterSpec != null) {
+            assert fusedInputMap != null;
+            final ObjList<AggregateCall> outerCalls = fusedOuterSpec.bind(scope);
+            try {
+                consumer = new FusedGroupConsumer.OuterAgg(spec, fusedOuterSpec, outerCalls, fusedInputMap, scope.getMemory());
+            } catch (Throwable th) {
+                Misc.freeObjList(outerCalls, th);
+                throw th;
+            }
+        } else {
+            consumer = null;
+        }
+        try {
+            return new HashGroups(spec, spec.bind(scope), builds, scope.getMemory(), consumer);
+        } catch (Throwable th) {
+            Misc.free(consumer, th);
+            throw th;
+        }
     }
 
     /**

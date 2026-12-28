@@ -27,11 +27,13 @@ package io.questdb.griffin.batch.agg;
 
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
+import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.window.RowPartitioning;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -47,13 +49,19 @@ import org.jetbrains.annotations.Nullable;
  * each of its morsels.
  */
 final class HashGroupBy implements BatchOperator {
+    private static final BatchTraits FUSED_TOPN_TRAITS = BatchTraits.BLOCKING.earlyEnd();
+    private final @Nullable FusedGroupConsumer fusedConsumer;
+    private final @Nullable GroupOutput fusedOutput;
     private final HashGroups groups;
-    private final HashGroupsReader reader;
+    private final @Nullable HashGroupsReader reader;
     private final @Nullable DriverSegment segment;
     private final GroupSpec spec;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    private long emittedRows;
     // no batch refers to the memory of the groups
     private boolean hasCopies;
+    private boolean isFusedComplete;
+    private boolean isFusedFinished;
     // per-morsel execution restarts groups on the next morsel, so batches must own their VARCHAR texts
     private boolean isKeepingTexts;
     // the upstream source whose morsel ordinals delimit single-driver morsel-ordered accumulation, or null
@@ -77,9 +85,16 @@ final class HashGroupBy implements BatchOperator {
         this.groups = groups;
         this.segment = segment;
         this.spec = groups.getSpec();
+        this.fusedConsumer = groups.getFusedConsumer();
         this.isKeepingTexts = isKeepingTexts;
         this.hasCopies = isKeepingTexts || !spec.hasReadVarSizeColumns();
-        this.reader = new HashGroupsReader(groups, spec.getReadColumns(), true, isKeepingTexts);
+        if (fusedConsumer != null) {
+            this.reader = null;
+            this.fusedOutput = new GroupOutput(spec);
+        } else {
+            this.reader = new HashGroupsReader(groups, spec.getReadColumns(), true, isKeepingTexts);
+            this.fusedOutput = null;
+        }
     }
 
     private static boolean hasVarcharSlice(BatchView output) {
@@ -100,12 +115,21 @@ final class HashGroupBy implements BatchOperator {
         circuitBreaker = executionContext.getCircuitBreaker();
         morselSource = spec.isMorselOrdered() && segment == null ? open.getInputSource() : null;
         partCount = -1;
+        emittedRows = 0;
+        isFusedComplete = false;
+        isFusedFinished = false;
+        final SymbolTableSource symSource = segment != null ? segment : input;
         if (segment != null) {
-            groups.open(open, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
+            groups.open(open, symSource, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
         } else {
-            groups.open(open, 1, open.retainsInputPages(), inputSize);
+            groups.open(open, symSource, 1, open.retainsInputPages(), inputSize);
         }
-        reader.open(input);
+        if (fusedOutput != null) {
+            fusedOutput.open(symSource);
+        } else {
+            assert reader != null;
+            reader.open(input);
+        }
         if (segment != null) {
             segment.deliverLocally(groups);
         }
@@ -128,6 +152,11 @@ final class HashGroupBy implements BatchOperator {
     }
 
     @Override
+    public @Nullable NativeRun.GroupPushTarget asGroupPushTarget() {
+        return segment == null && !isKeepingTexts && morselSource == null ? groups.asGroupPushTarget() : null;
+    }
+
+    @Override
     public Progress execute(BatchView input, BatchView output) {
         assert segment == null : "the drivers of a segment group its rows";
         groups.push(0, morselSource != null ? morselSource.deliveredOrdinal() : 0, input);
@@ -138,6 +167,10 @@ final class HashGroupBy implements BatchOperator {
     @Override
     public Progress finish(BatchView output) {
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        if (fusedConsumer != null) {
+            return finishFused(output);
+        }
+        assert reader != null;
         if (partCount < 0) {
             if (segment == null) {
                 groups.complete(circuitBreaker);
@@ -164,23 +197,74 @@ final class HashGroupBy implements BatchOperator {
         return part < partCount ? Progress.HAVE_MORE_OUTPUT : Progress.FINISHED;
     }
 
+    private Progress finishFused(BatchView output) {
+        assert fusedConsumer != null && fusedOutput != null;
+        if (isFusedFinished) {
+            output.setRowCount(0);
+            return Progress.FINISHED;
+        }
+        if (!isFusedComplete) {
+            if (segment == null && groups.needsInput()) {
+                groups.complete(circuitBreaker);
+            }
+            isFusedComplete = true;
+        }
+        if (fusedConsumer instanceof FusedGroupConsumer.TopN topN) {
+            final long total = topN.getRowCount();
+            if (emittedRows >= total) {
+                isFusedFinished = true;
+                output.setRowCount(0);
+                return Progress.FINISHED;
+            }
+            final int count = (int) Math.min(BatchRuntime.BATCH_ROW_COUNT, total - emittedRows);
+            topN.read(groups.getAddress(0), emittedRows, count, output, fusedOutput);
+            emittedRows += count;
+            if (emittedRows >= total) {
+                isFusedFinished = true;
+                return Progress.FINISHED;
+            }
+            return Progress.HAVE_MORE_OUTPUT;
+        }
+        final FusedGroupConsumer.OuterAgg outerAgg = (FusedGroupConsumer.OuterAgg) fusedConsumer;
+        outerAgg.read(groups.getAddress(0), output, fusedOutput);
+        isFusedFinished = true;
+        return Progress.FINISHED;
+    }
+
     @Override
     public int getColumnCount() {
-        return spec.getMetadata().getColumnCount();
+        return fusedConsumer != null ? fusedConsumer.getColumnCount() : spec.getMetadata().getColumnCount();
     }
 
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
+        if (fusedConsumer != null) {
+            assert fusedOutput != null;
+            return fusedConsumer.getSymbolTable(columnIndex, fusedOutput);
+        }
+        assert reader != null;
         return reader.getSymbolTable(columnIndex);
     }
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
+        if (fusedConsumer != null) {
+            assert fusedOutput != null;
+            return fusedConsumer.newSymbolTable(columnIndex, fusedOutput);
+        }
+        assert reader != null;
         return reader.newSymbolTable(columnIndex);
     }
 
     @Override
+    public boolean prepareInput() {
+        return groups.needsInput();
+    }
+
+    @Override
     public void openMorsel(int ordinal) {
+        assert fusedConsumer == null : "fused HashGroupBy does not run per-morsel";
+        assert reader != null;
         if (!isKeepingTexts) {
             isKeepingTexts = true;
             hasCopies = true;
@@ -205,21 +289,39 @@ final class HashGroupBy implements BatchOperator {
             // the drivers stop before their groups go
             failure = segment.release(failure);
         }
-        return groups.release(reader.release(failure));
+        if (fusedOutput != null) {
+            failure = fusedOutput.release(failure);
+        } else {
+            assert reader != null;
+            failure = reader.release(failure);
+        }
+        return groups.release(failure);
     }
 
     @Override
     public long reportedSize(long inputSize) {
+        if (fusedConsumer instanceof FusedGroupConsumer.OuterAgg) {
+            return 1;
+        }
+        if (fusedConsumer instanceof FusedGroupConsumer.TopN) {
+            return -1;
+        }
         return spec.isSingleGroup() ? 1 : -1;
     }
 
     @Override
     public long rowBound(long inputBound) {
+        if (fusedConsumer instanceof FusedGroupConsumer.OuterAgg) {
+            return 1;
+        }
+        if (fusedConsumer instanceof FusedGroupConsumer.TopN topN) {
+            return topN.getRowBound(spec.getGroupBound(inputBound));
+        }
         return spec.getGroupBound(inputBound);
     }
 
     @Override
     public BatchTraits traits() {
-        return BatchTraits.BLOCKING;
+        return fusedConsumer instanceof FusedGroupConsumer.TopN ? FUSED_TOPN_TRAITS : BatchTraits.BLOCKING;
     }
 }

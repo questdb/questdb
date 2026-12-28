@@ -39,6 +39,8 @@ public final class NativePipelines {
     public static final int KIND_FILTER = 0;
     /** Counts the rows for which the BOOLEAN of a program holds without materializing row indices. */
     public static final int KIND_FILTER_COUNT = 4;
+    /** Pushes each intermediate batch directly into a {@code GroupDriver} inside the same call. */
+    public static final int KIND_GROUP_PUSH = 5;
     /** Joins the rows with those of a build. */
     public static final int KIND_PROBE = 2;
     /** Returns columns of the input and values of a program. */
@@ -53,6 +55,7 @@ public final class NativePipelines {
     private static final MethodHandle COPIER_RENEW = NativeCalls.bind("qdb_row_copier_renew", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_pipeline_create", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle DESTROY = NativeCalls.bind("qdb_pipeline_destroy", null, JAVA_LONG);
+    private static final MethodHandle GROUP_PUSHED_ROWS = NativeCalls.bindGetter("qdb_pipeline_group_pushed_rows", JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_pipeline_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
             JAVA_LONG);
     private static final MethodHandle RENEW = NativeCalls.bind("qdb_pipeline_renew", JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -85,6 +88,17 @@ public final class NativePipelines {
     public static void destroy(long pipeline) {
         try {
             DESTROY.invokeExact(pipeline);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Total rows pushed into a trailing {@link #KIND_GROUP_PUSH} step during the current input batch.
+     */
+    public static long groupPushedRows(long pipeline) {
+        try {
+            return NativeCalls.check((long) GROUP_PUSHED_ROWS.invokeExact(pipeline));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

@@ -69,6 +69,10 @@ public final class NativeGroups {
     /** The number of the first keys that order the rows, see {@link NativeStreamGroups}. */
     public static final int SPEC_ORDERED_COUNT_OFFSET = 16;
     public static final int SPEC_SIZE = 48;
+    /** Return value of {@link #mergeWorker} when a fused consumer recorded a cell error. */
+    public static final int MERGE_FAILED_CELL = 1;
+    /** Return value of {@link #nextRoundStep} when a fused consumer recorded a cell error. */
+    public static final int ROUND_FAILED_CELL = -2;
     /** Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks. */
     public static final int ROUND_NOT_DONE = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -77,8 +81,12 @@ public final class NativeGroups {
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_group_create", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_COUNT_ONLY = NativeCalls.bind("qdb_group_create_count_only", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_DRIVER = NativeCalls.bind("qdb_group_create_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_OUTER_AGG = NativeCalls.bind("qdb_group_create_outer_agg", JAVA_LONG,
+            JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_READER = NativeCalls.bind("qdb_group_create_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_SPEC = NativeCalls.bind("qdb_group_create_spec", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_TOPN = NativeCalls.bind("qdb_group_create_topn", JAVA_LONG,
+            JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle DESTROY = NativeCalls.bind("qdb_group_destroy", null, JAVA_LONG);
     private static final MethodHandle DESTROY_DRIVER = NativeCalls.bind("qdb_group_destroy_driver", null, JAVA_LONG);
     private static final MethodHandle DESTROY_READER = NativeCalls.bind("qdb_group_destroy_reader", null, JAVA_LONG);
@@ -87,19 +95,26 @@ public final class NativeGroups {
     private static final MethodHandle FETCH = NativeCalls.bind("qdb_group_reader_fetch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_group_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_group_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FUSED_FAILURE = NativeCalls.bindGetter("qdb_group_fused_failure", JAVA_LONG);
     private static final MethodHandle KEEP_TEXTS = NativeCalls.bind("qdb_group_reader_keep_texts", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle MERGE_WORKER = NativeCalls.bind("qdb_group_merge_worker", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_group_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_group_next_round", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND_STEP = NativeCalls.bind("qdb_group_next_round_step", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle OUTER_READ = NativeCalls.bind("qdb_group_outer_read", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PARTS = NativeCalls.bindGetter("qdb_group_parts", JAVA_LONG);
     private static final MethodHandle PART_BYTES = NativeCalls.bind("qdb_group_part_bytes", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_group_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW = NativeCalls.bind("qdb_group_renew", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle RENEW_DRIVER = NativeCalls.bind("qdb_group_renew_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW_OUTER_AGG = NativeCalls.bind("qdb_group_renew_outer_agg", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_READER = NativeCalls.bind("qdb_group_renew_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW_TOPN = NativeCalls.bind("qdb_group_renew_topn", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_EXPECTED_ROWS = NativeCalls.bind("qdb_group_set_expected_rows", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TEXT_BYTES = NativeCalls.bindGetter("qdb_group_text_bytes", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle TOPN_READ = NativeCalls.bind("qdb_group_topn_read", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle TOPN_ROWS = NativeCalls.bindGetter("qdb_group_topn_rows", JAVA_LONG);
 
     private NativeGroups() {
     }
@@ -154,6 +169,53 @@ public final class NativeGroups {
     public static long createCountOnly(long spec, long allocator, int driverCount, long expectedGroups, int priorBits) {
         try {
             return NativeCalls.check((long) CREATE_COUNT_ONLY.invokeExact(spec, allocator, driverCount, expectedGroups, priorBits));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Creates a keyed grouping whose partition merges stream directly into a bounded Top-N sort and destroy each partition.
+     */
+    public static long createTopN(
+            long spec,
+            long orderDesc,
+            long colDicts,
+            int colDictCount,
+            long allocator,
+            int driverCount,
+            long expectedGroups,
+            int priorBits
+    ) {
+        try {
+            return NativeCalls.check((long) CREATE_TOPN.invokeExact(
+                    spec, orderDesc, colDicts, (long) colDictCount, allocator, driverCount, expectedGroups, priorBits
+            ));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Creates a keyed grouping whose partition merges stream directly into an unkeyed outer aggregate and destroy each partition.
+     */
+    public static long createOuterAgg(
+            long spec,
+            long outerSpec,
+            long inputMap,
+            int inputMapCount,
+            long colDicts,
+            int colDictCount,
+            long allocator,
+            int driverCount,
+            long expectedGroups,
+            int priorBits
+    ) {
+        try {
+            return NativeCalls.check((long) CREATE_OUTER_AGG.invokeExact(
+                    spec, outerSpec, inputMap, (long) inputMapCount, colDicts, (long) colDictCount,
+                    allocator, driverCount, expectedGroups, priorBits
+            ));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -272,10 +334,45 @@ public final class NativeGroups {
         }
     }
 
+    /**
+     * The address of the first cell error recorded by a fused consumer, see {@link NativeExpressions#cellError}, or 0.
+     */
+    public static long fusedFailure(long grouping) {
+        try {
+            return NativeCalls.check((long) FUSED_FAILURE.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
     /** Runs a task of the round to its end, on any thread, with a driver that no other thread uses. */
     public static void merge(long grouping, long driver, long task) {
         try {
             NativeCalls.check((long) MERGE.invokeExact(grouping, driver, task));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Runs a task of the round on worker slot {@code workerId}, with a driver that no other thread uses.
+     * Returns 0 when ok, or {@link #MERGE_FAILED_CELL} when a fused consumer recorded a cell error.
+     */
+    public static int mergeWorker(long grouping, long driver, long task, int workerId) {
+        try {
+            return (int) NativeCalls.check((long) MERGE_WORKER.invokeExact(grouping, driver, task, workerId));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Writes the single-row result of a fused unkeyed outer aggregate into {@code batch}. Aggregate finalization
+     * errors travel on per-column {@code ColumnDesc.errors} in {@code batch}.
+     */
+    public static void outerRead(long grouping, long batch) {
+        try {
+            NativeCalls.check((long) OUTER_READ.invokeExact(grouping, batch));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -370,6 +467,42 @@ public final class NativeGroups {
     public static void renewReader(long reader, long excess) {
         try {
             NativeCalls.check((long) RENEW_READER.invokeExact(reader, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Renews a fused Top-N grouping with fresh order description and column dictionaries. */
+    public static void renewTopN(long grouping, int driverCount, long excess, long orderDesc, long colDicts, int colDictCount) {
+        try {
+            NativeCalls.check((long) RENEW_TOPN.invokeExact(grouping, driverCount, excess, orderDesc, colDicts, (long) colDictCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Renews a fused outer-aggregate grouping with fresh column dictionaries. */
+    public static void renewOuterAgg(long grouping, int driverCount, long excess, long colDicts, int colDictCount) {
+        try {
+            NativeCalls.check((long) RENEW_OUTER_AGG.invokeExact(grouping, driverCount, excess, colDicts, (long) colDictCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Writes {@code rowCount} rows starting at {@code from} of a fused Top-N result into {@code batch}. */
+    public static void topNRead(long grouping, long from, int rowCount, long batch) {
+        try {
+            NativeCalls.check((long) TOPN_READ.invokeExact(grouping, from, (long) rowCount, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Returns the number of surviving rows in a fused Top-N result, once complete. */
+    public static long topNRows(long grouping) {
+        try {
+            return NativeCalls.check((long) TOPN_ROWS.invokeExact(grouping));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

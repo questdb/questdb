@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.scan.IndexScan;
@@ -194,6 +195,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private boolean hasLongBatches;
     // whether the local sink reads only row counts and no column values
     private boolean isCountOnly;
+    private @Nullable NativeRun.GroupPushTarget tailGroupTarget;
     // whether the shared BufferPool was opened for this execution
     private boolean isPoolOpen;
     // whether this execution ever opened the shared BufferPool (retained after release for evidence)
@@ -504,6 +506,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         this.context = executionContext;
         isOpen = true;
         isCountOnly = false;
+        tailGroupTarget = null;
         isPoolOpen = false;
         hasUsedPool = false;
         isDeliveryOpen = false;
@@ -870,6 +873,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         isOpen = false;
         isCountOnly = false;
+        tailGroupTarget = null;
         hasSeededFirstObservations = false;
         isResumingAfterErrors = false;
         isDriver0LaunchDeferred = false;
@@ -1328,6 +1332,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (isCountOnly) {
                 pipeline.setCountOnly();
             }
+            if (tailGroupTarget != null) {
+                pipeline.setTailGroupTarget(tailGroupTarget, index);
+            }
             driver = new BatchDriver(this, index, pipeline, local);
             drivers.setQuick(index, driver);
         }
@@ -1528,6 +1535,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (sink.readsNoColumns()) {
             setCountOnly();
         }
+        final NativeRun.GroupPushTarget groupTarget = sink.asGroupPushTarget();
+        if (groupTarget != null) {
+            setTailGroupTarget(groupTarget);
+        }
         if (isSingleFrame) {
             return;
         }
@@ -1542,6 +1553,16 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             final BatchDriver driver = drivers.getQuick(i);
             if (driver != null) {
                 driver.getPipeline().setCountOnly();
+            }
+        }
+    }
+
+    private void setTailGroupTarget(NativeRun.GroupPushTarget target) {
+        tailGroupTarget = target;
+        for (int i = 0, n = drivers.size(); i < n; i++) {
+            final BatchDriver driver = drivers.getQuick(i);
+            if (driver != null) {
+                driver.getPipeline().setTailGroupTarget(target, i);
             }
         }
     }

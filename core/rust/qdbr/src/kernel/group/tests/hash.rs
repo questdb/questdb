@@ -7203,7 +7203,9 @@ fn bounded_push_step_next_round_step_and_reader_step_yield_resume_and_drop_clean
         let mut round_calls = 0usize;
         loop {
             round_calls += 1;
-            if let Some(tasks) = grouping.next_round_step().unwrap() {
+            if let crate::kernel::group::RoundStep::Tasks(tasks) =
+                grouping.next_round_step().unwrap()
+            {
                 if tasks == 0 {
                     break;
                 }

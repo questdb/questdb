@@ -28,6 +28,7 @@ package io.questdb.griffin.batch.plan;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.ChainTraits;
@@ -38,6 +39,7 @@ import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.PhysicalBatchGate;
 import io.questdb.griffin.batch.PhysicalGate;
 import io.questdb.griffin.batch.PhysicalGuardedSource;
+import io.questdb.griffin.batch.agg.AggregateFilters;
 import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.batch.agg.FillSpec;
 import io.questdb.griffin.batch.agg.GroupSpec;
@@ -61,6 +63,7 @@ import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
@@ -68,6 +71,7 @@ import io.questdb.cairo.lv.BatchLiveViewWindowFactory;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.InstantiatedIntervalBounds;
 import io.questdb.griffin.IntervalAnalysis;
@@ -77,6 +81,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -88,6 +94,7 @@ import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -98,6 +105,7 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanHints;
@@ -137,6 +145,7 @@ import static io.questdb.griffin.batch.plan.PlanRules.isGate;
 import static io.questdb.griffin.batch.plan.PlanRules.requiresLiveGetters;
 
 public final class BatchPlanGenerator {
+    private static final long MAX_FUSED_TOPN_LIMIT = 65_536;
     final BytecodeAssembler asm = new BytecodeAssembler();
     final CairoConfiguration configuration;
     final ObjList<BoundExpression> conjuncts = new ObjList<>();
@@ -999,6 +1008,12 @@ public final class BatchPlanGenerator {
         if (top >= base && state.chain.getQuick(top) instanceof AggregatePlan outer && isCountOverGroups(aggregate, outer)) {
             return countedGroups(rows, aggregate, outer, base, top - 1);
         }
+        if (top >= base && !state.context().getCairoEngine().getBatchTestHooks().isGroupMergeFusionDeclined()) {
+            final FusedGroupMatch fused = matchFusedGroups(aggregate, rows.metadata(), base, top);
+            if (fused != null) {
+                return fusedGroups(rows, aggregate, fused, base);
+            }
+        }
         final int drivers = state.parallelism().getDrivers();
         final PhysicalHashGroups groups = new PhysicalHashGroups(GroupSpec.of(aggregate, rows.metadata(), state.rowNumbers.get(aggregate)));
         final PhysicalSegment segment;
@@ -1099,6 +1114,285 @@ public final class BatchPlanGenerator {
                 && !sharedResults.isProducer(inner)
                 && !state.hasLevel4RuntimeFilters(inner)
                 && !aggregates.needsSort(inner, false);
+    }
+
+    /**
+     * Lowers a narrow per-partition fused {@code HashGroups -> Top-N} or {@code HashGroups -> unkeyed outer agg}
+     * over parallel/single-driver {@code rows}: each worker merges a partition L2-hot, streams it directly into the
+     * fused consumer, and destroys the partition immediately without retaining partitions or running
+     * {@code HashGroupsReader}.
+     */
+    private PlanRows fusedGroups(DriverRows rows, AggregatePlan inner, FusedGroupMatch match, int base) throws SqlException {
+        final int drivers = state.parallelism().getDrivers();
+        final PhysicalHashGroups groups = match.groups;
+        final PhysicalSegment segment;
+        try {
+            segment = rows.collect(groups);
+        } catch (Throwable th) {
+            Misc.free(groups, th);
+            throw th;
+        }
+        final ExplainNode label = explainer.explain(match.topPlan).detail("keys", printer.groupingKeysText(inner)).workers(1);
+        label.appendNote(match.isTopN ? "fuses partition merge into top-N" : "fuses partition merge into outer aggregate");
+        if (drivers > 1) {
+            label.appendNote("merges partial groups");
+        }
+        PhysicalHashGroupBy result = null;
+        final ObjList<PhysicalOperator<?>> operators = new ObjList<>();
+        try {
+            result = new PhysicalHashGroupBy(groups, segment.getHandle());
+            result.show(label);
+            operators.add(result);
+            result = null;
+            attachLevel4RuntimeFilters(operators, match.outputMetadata, match.topPlan);
+        } catch (Throwable th) {
+            if (result != null) {
+                Misc.free(result, th);
+            } else if (operators.size() == 0) {
+                Misc.free(groups, th);
+            }
+            Misc.freeObjList(operators, th);
+            Misc.free(segment, th);
+            throw th;
+        }
+        return pipeline(segment, match.outputMetadata, base, match.nextTop, null, operators);
+    }
+
+    private @Nullable FusedGroupMatch matchFusedGroups(AggregatePlan inner, RecordMetadata inputMeta, int base, int top)
+            throws SqlException {
+        if (top < base
+                || inner.isSingleGroup()
+                || inner.hasGroupingSets()
+                || sharedResults.isProducer(inner)
+                || state.hasLevel4RuntimeFilters(inner)
+                || aggregates.needsSort(inner, false)
+                || state.rowNumbers.get(inner) != null
+                || BatchAggregateCompiler.isRowCountOnly(inner)
+                || BatchAggregateCompiler.isSymbolDistinctCountOnly(inner)) {
+            return null;
+        }
+        int cursor = top;
+        ProjectPlan preProj = null;
+        IntList preMap = null;
+        if (state.chain.getQuick(cursor) instanceof ProjectPlan proj) {
+            if (sharedResults.isProducer(proj)
+                    || state.hasLevel4RuntimeFilters(proj)
+                    || hasUnstableStage(proj)
+                    || hasWalWait(proj)) {
+                return null;
+            }
+            preMap = extractPurePassThrough(proj, inner.getOutput());
+            if (preMap == null) {
+                return null;
+            }
+            preProj = proj;
+            cursor--;
+            if (cursor < base) {
+                return null;
+            }
+        }
+        final LogicalPlan consumer = state.chain.getQuick(cursor);
+        if (consumer instanceof SortPlan sort) {
+            return matchFusedTopN(inner, inputMeta, preProj, preMap, sort, cursor);
+        }
+        if (consumer instanceof AggregatePlan outer) {
+            return matchFusedOuterAgg(inner, inputMeta, preProj, preMap, outer, cursor);
+        }
+        return null;
+    }
+
+    private @Nullable FusedGroupMatch matchFusedTopN(
+            AggregatePlan inner,
+            RecordMetadata inputMeta,
+            @Nullable ProjectPlan preProj,
+            @Nullable IntList preMap,
+            SortPlan sort,
+            int sortIdx
+    ) throws SqlException {
+        if (!sort.requiresSort()
+                || sort.isReversal()
+                || sharedResults.isProducer(sort)
+                || state.hasLevel4RuntimeFilters(sort)
+                || lowering.sortPayload(sort) != null) {
+            return null;
+        }
+        final LimitPlan limit = lowering.sortLimit(sort);
+        if (limit == null
+                || BatchOpen.canSuspend(limit.getLo(), limit.getHi())
+                || PlanRules.readsSubquery(limit.getLo())
+                || (limit.getHi() != null && PlanRules.readsSubquery(limit.getHi()))) {
+            return null;
+        }
+        final LimitBounds.Values bounds = BatchOperatorLowering.constantBounds(limit);
+        if (bounds == null
+                || !bounds.isFirstN()
+                || bounds.getLimit() < 0
+                || bounds.getLimit() > MAX_FUSED_TOPN_LIMIT
+                || bounds.getSkipLast() != 0) {
+            return null;
+        }
+        final GroupSpec innerSpec = GroupSpec.of(inner, inputMeta);
+        if (!innerSpec.isRetainable()
+                || !innerSpec.hasIdentityNativeColumns()
+                || innerSpec.textLimits() != null
+                || innerSpec.hasRecordColumns()) {
+            return null;
+        }
+        final RecordMetadata innerMeta = innerSpec.getMetadata();
+        final OutputSchema sortInput = sort.getChild().getOutput();
+        final int keyCount = sort.getColumnIds().size();
+        if (keyCount == 0) {
+            return null;
+        }
+        final IntList sortKeys = new IntList(keyCount);
+        for (int i = 0; i < keyCount; i++) {
+            final int childCol = sortInput.getColumnIndexById(sort.getColumnIds().getQuick(i));
+            if (childCol < 0) {
+                return null;
+            }
+            final int innerCol = preMap != null ? preMap.getQuick(childCol) : childCol;
+            if (!isSupportedFusedSortKey(innerSpec, innerCol)) {
+                return null;
+            }
+            final boolean isDesc = sort.getDirections().getQuick(i) == SortDirection.DESCENDING;
+            final NullPlacement placement = sort.getNullPlacement(i);
+            sortKeys.add(placement != null
+                    ? SortColumn.encode(innerCol, isDesc, placement == NullPlacement.FIRST)
+                    : SortColumn.encode(innerCol, isDesc));
+        }
+        final IntList outputColumns;
+        final GenericRecordMetadata outMeta;
+        if (preProj != null) {
+            assert preMap != null;
+            outputColumns = preMap;
+            outMeta = projectedMetadata(innerMeta, preProj, preMap);
+        } else {
+            final int innerCols = innerMeta.getColumnCount();
+            outputColumns = new IntList(innerCols);
+            for (int i = 0; i < innerCols; i++) {
+                outputColumns.add(i);
+            }
+            outMeta = GenericRecordMetadata.copyOfNew(innerMeta);
+        }
+        outMeta.setTimestampIndex(PhysicalProperties.timestampIndex(sort));
+        final PhysicalHashGroups groups = PhysicalHashGroups.ofTopN(innerSpec, sortKeys, outputColumns, limit);
+        return new FusedGroupMatch(groups, outMeta, sort, sortIdx - 1, true);
+    }
+
+    private @Nullable FusedGroupMatch matchFusedOuterAgg(
+            AggregatePlan inner,
+            RecordMetadata inputMeta,
+            @Nullable ProjectPlan preProj,
+            @Nullable IntList preMap,
+            AggregatePlan outer,
+            int outerIdx
+    ) throws SqlException {
+        if (!outer.isSingleGroup()
+                || outer.hasGroupingSets()
+                || outer.getAggregates().size() == 0) {
+            return null;
+        }
+        final ObjList<FunctionExpression> calls = outer.getAggregates();
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionExpression rawCall = calls.getQuick(i);
+            final FunctionExpression baseCall = rawCall.withoutAggregateFilters();
+            if (AggregateFilters.condition(rawCall, baseCall.getArgumentCount()) != null) {
+                return null;
+            }
+            final AggregateLowering.Family family = baseCall.getOverload().getAggregateLowering();
+            if (!isCombinableOuterFamily(family)) {
+                return null;
+            }
+            for (int a = 0, argCount = baseCall.getArgumentCount(); a < argCount; a++) {
+                if (!(baseCall.argumentAt(a) instanceof ColumnExpression col && !col.isCast())) {
+                    return null;
+                }
+            }
+        }
+        final GroupSpec innerSpec = GroupSpec.of(inner, inputMeta);
+        if (!innerSpec.isRetainable()
+                || !innerSpec.hasIdentityNativeColumns()
+                || innerSpec.textLimits() != null
+                || innerSpec.hasRecordColumns()) {
+            return null;
+        }
+        final RecordMetadata innerMeta = innerSpec.getMetadata();
+        final RecordMetadata outerInputMeta = preProj != null ? projectedMetadata(innerMeta, preProj, preMap) : innerMeta;
+        final GroupSpec outerSpec = GroupSpec.of(outer, outerInputMeta);
+        if (outerSpec.hasProjection()
+                || !outerSpec.isRetainable()
+                || outerSpec.getSetCount() != 1
+                || outerSpec.textLimits() != null
+                || outerSpec.hasRecordColumns()) {
+            return null;
+        }
+        final IntList outerArgs = outerSpec.getArgumentColumns();
+        for (int i = 0, n = outerArgs.size(); i < n; i++) {
+            final int argCol = outerArgs.getQuick(i);
+            if (ColumnType.isSymbol(outerInputMeta.getColumnType(argCol))) {
+                final int innerCol = preMap != null ? preMap.getQuick(argCol) : argCol;
+                if (!innerSpec.isPassThroughStaticSymbol(innerCol)) {
+                    return null;
+                }
+            }
+        }
+        final IntList inputMap = preMap != null ? preMap : new IntList(0);
+        final PhysicalHashGroups groups = PhysicalHashGroups.ofOuterAgg(innerSpec, outerSpec, inputMap);
+        return new FusedGroupMatch(groups, outerSpec.getMetadata(), outer, outerIdx - 1, false);
+    }
+
+    private static @Nullable IntList extractPurePassThrough(ProjectPlan proj, OutputSchema childOutput) {
+        if (proj.hasUpdateConversions()) {
+            return null;
+        }
+        final ObjList<BoundExpression> exprs = proj.getExpressions();
+        final IntList map = new IntList(exprs.size());
+        for (int i = 0, n = exprs.size(); i < n; i++) {
+            if (!(exprs.getQuick(i) instanceof ColumnExpression col) || col.isCast()) {
+                return null;
+            }
+            final int idx = childOutput.getColumnIndexById(col.getColumnId());
+            if (idx < 0) {
+                return null;
+            }
+            map.add(idx);
+        }
+        return map;
+    }
+
+    private static boolean isCombinableOuterFamily(@Nullable AggregateLowering.Family family) {
+        if (family == null) {
+            return false;
+        }
+        return switch (family) {
+            case COUNT_STAR, COUNT, SUM, MIN, MAX, AVG, AVG_RESCALE,
+                 BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR,
+                 VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isSupportedFusedSortKey(GroupSpec innerSpec, int col) {
+        final int type = innerSpec.getMetadata().getColumnType(col);
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR,
+                 ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.IPv4, ColumnType.UUID,
+                 ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                 ColumnType.GEOLONG, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256,
+                 ColumnType.VARCHAR, ColumnType.STRING -> true;
+            case ColumnType.SYMBOL -> innerSpec.isPassThroughStaticSymbol(col);
+            default -> false;
+        };
+    }
+
+    private static GenericRecordMetadata projectedMetadata(RecordMetadata base, ProjectPlan proj, IntList map) {
+        final GenericRecordMetadata out = new GenericRecordMetadata();
+        for (int i = 0, n = map.size(); i < n; i++) {
+            out.add(TableColumnMetadata.copyOf(base, map.getQuick(i), PlanRules.uniqueName(out, LogicalPlans.outputColumnName(proj, i))));
+        }
+        return out;
     }
 
     private static RecordMetadata rowCountMetadata(AggregatePlan outer) {
@@ -1380,6 +1674,28 @@ public final class BatchPlanGenerator {
                     metadata = outerMetadata;
                     i--;
                     attachLevel4RuntimeFilters(operators, metadata, outer);
+                } else if (i > base && stage instanceof AggregatePlan inner && !BatchAggregatePlanner.canStream(inner)
+                        && lowering.groupLimit(inner) == null && !hasUnionProjection && groupTop == i && !deferResult
+                        && !state.context().getCairoEngine().getBatchTestHooks().isGroupMergeFusionDeclined()) {
+                    final FusedGroupMatch fused = matchFusedGroups(inner, metadata, base, i - 1);
+                    if (fused != null) {
+                        final int start = operators.size();
+                        fused.groups.getSpec().addProjection(operators, state.scope());
+                        operators.add(new PhysicalHashGroupBy(fused.groups, null));
+                        PhysicalOperator.joinLast(operators, start);
+                        operators.getLast().show(
+                                explainer.explain(fused.topPlan)
+                                        .detail("keys", printer.groupingKeysText(inner))
+                                        .appendNote(fused.isTopN ? "fuses partition merge into top-N" : "fuses partition merge into outer aggregate")
+                                        .choice(aggregates.serialChoice(inner))
+                        );
+                        metadata = fused.outputMetadata;
+                        i = fused.nextTop + 1;
+                        attachLevel4RuntimeFilters(operators, metadata, fused.topPlan);
+                    } else {
+                        metadata = lowering.lower(stage, scan, segment, metadata, operators, true);
+                        attachLevel4RuntimeFilters(operators, metadata, stage);
+                    }
                 } else if (groupTop < i || hasUnionProjection || deferResult) {
                     metadata = lowering.lowerOrderSensitive(i, groupTop, scan, segment, metadata, operators, hasUnionProjection || deferResult);
                     i = groupTop;
@@ -1795,6 +2111,32 @@ public final class BatchPlanGenerator {
             return new PhysicalBatchGate(new PhysicalGate(predicate), rowMetadata.getColumnCount());
         }
         return PhysicalFilter.of(predicate, input, leadingMetadata(metadata, input.getColumnCount()), rowMetadata, driverReads, state.scope());
+    }
+
+    /**
+     * Narrow per-partition fused consumer match over a keyed {@link AggregatePlan}:
+     * either bounded {@code HashGroups -> Top-N} or {@code HashGroups -> single-layer unkeyed outer agg}.
+     */
+    private static final class FusedGroupMatch {
+        final PhysicalHashGroups groups;
+        final boolean isTopN;
+        final int nextTop;
+        final RecordMetadata outputMetadata;
+        final LogicalPlan topPlan;
+
+        private FusedGroupMatch(
+                PhysicalHashGroups groups,
+                RecordMetadata outputMetadata,
+                LogicalPlan topPlan,
+                int nextTop,
+                boolean isTopN
+        ) {
+            this.groups = groups;
+            this.outputMetadata = outputMetadata;
+            this.topPlan = topPlan;
+            this.nextTop = nextTop;
+            this.isTopN = isTopN;
+        }
     }
 
     /**

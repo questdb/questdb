@@ -61,6 +61,7 @@ use crate::kernel::expr::pieces::columns_from;
 use crate::kernel::expr::program::flags;
 use crate::kernel::expr::rows::{self, FilterMaskCapture};
 use crate::kernel::expr::state::{Filtered, Known, Options, State};
+use crate::kernel::group::{GroupDriver, GroupInput, Grouping};
 use crate::kernel::held::shared;
 use crate::kernel::join::{EitherBuild, EitherProbe};
 use crate::kernel::lists::{pop, renew_room, renew_swapped, Excess, Renew};
@@ -70,6 +71,7 @@ use crate::kernel::row_store::{FilterMask, RowBatch};
 use crate::kernel::runtime_filter::probe::ProbeScratch;
 use crate::kernel::runtime_filter::{FilterState, RuntimeFilter};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use crate::kernel::tokens::Tokens;
 use crate::kernel::BATCH_ROWS;
 use std::ops::Range;
 use std::sync::Arc;
@@ -119,6 +121,18 @@ pub enum Step<'a> {
         filter: &'a RuntimeFilter,
         key_columns: &'a [u32],
     },
+    /// Pushes each intermediate batch directly into `driver` of `grouping` inside the same
+    /// pipeline call, avoiding intermediate batch handoff and a second FFI call.
+    GroupPush {
+        grouping: &'a Grouping,
+        driver: &'a mut GroupDriver,
+        /// Per-column lasting flags (0 or 1); empty when no column's texts outlive the batch.
+        lasting: &'a [u8],
+        /// First row token of the current input batch (`(morsel << 32) | morsel_rows`).
+        first_token: u64,
+        /// Whether tokens count down (`!token`) for backward scans.
+        is_backward: bool,
+    },
 }
 
 /// What the caller of [`Pipeline::next`] does with the output.
@@ -147,6 +161,8 @@ pub struct Pipeline {
     rows: usize,
     /// See [`Sizing::bytes`].
     batch_bytes: usize,
+    /// Total rows pushed into a trailing [`Step::GroupPush`] during the current input batch.
+    group_pushed_rows: u64,
     stages: AcVec<Stage>,
 }
 
@@ -238,7 +254,7 @@ struct Input {
 impl Renew for Pipeline {
     fn renew(&mut self, excess: &mut Excess) {
         self.columns.renew(excess);
-        (self.rows, self.batch_bytes) = (0, 0);
+        (self.rows, self.batch_bytes, self.group_pushed_rows) = (0, 0, 0);
         self.stages.iter_mut().for_each(|stage| stage.renew(excess));
         self.stop();
     }
@@ -286,8 +302,14 @@ impl Pipeline {
             columns: AcVec::new_in(allocator.clone()),
             rows: 0,
             batch_bytes: 0,
+            group_pushed_rows: 0,
             stages: AcVec::new_in(allocator.clone()),
         }
+    }
+
+    /// Total rows pushed into a trailing [`Step::GroupPush`] during the current input batch.
+    pub fn group_pushed_rows(&self) -> u64 {
+        self.group_pushed_rows
     }
 
     /// Takes a batch for `steps` steps, and forgets the last one.
@@ -312,6 +334,7 @@ impl Pipeline {
         self.columns.extend_from_slice(columns)?;
         self.rows = rows;
         self.batch_bytes = sizing.bytes;
+        self.group_pushed_rows = 0;
         while self.stages.len() < steps {
             self.stages.push(Stage::new(&self.allocator)?)?;
         }
@@ -407,6 +430,69 @@ impl Pipeline {
                     None => (self.columns.as_slice(), self.rows, None),
                 };
                 let step = step(at)?;
+                if let Step::GroupPush {
+                    grouping,
+                    driver,
+                    lasting,
+                    first_token,
+                    is_backward,
+                } = step
+                {
+                    if !is_last {
+                        return Err(KernelError::invalid("group push must be the last step"));
+                    }
+                    if rows == 0 {
+                        input.taken = 0;
+                        input.is_open = false;
+                        continue;
+                    }
+                    let base = first_token.wrapping_add(self.group_pushed_rows);
+                    let tokens = if is_backward {
+                        Tokens::Down(!base)
+                    } else {
+                        Tokens::From(base)
+                    };
+                    // StageFew copies variable-width texts into stage-owned buffers reused on later
+                    // batches, so never treat columns coming through Active::Few as lasting.
+                    let group_lasting = if before.iter().any(|s| matches!(s.active, Active::Few)) {
+                        &[][..]
+                    } else {
+                        lasting
+                    };
+                    let group_input = GroupInput { columns, rows, tokens, lasting: group_lasting };
+                    // SAFETY: forwarded to the caller; `columns` stay valid for the call and
+                    // `driver` belongs exclusively to this thread.
+                    let group_progress = unsafe { driver.push_step(grouping, &group_input) }?;
+                    match group_progress {
+                        Progress::NeedsInput => {
+                            self.group_pushed_rows =
+                                self.group_pushed_rows.wrapping_add(rows as u64);
+                            input.taken = rows;
+                            input.is_open = false;
+                            continue;
+                        }
+                        Progress::NotDone => {
+                            // S4 bounded compaction quantum: input is already ingested; re-entry
+                            // resumes compaction without re-pushing the rows.
+                            input.is_open = true;
+                            target.clear();
+                            target.end(0, None)?;
+                            return Ok(Progress::NotDone);
+                        }
+                        Progress::Failed => {
+                            let err = driver.failure().copied();
+                            target.clear();
+                            target.end(0, err.as_ref())?;
+                            self.stop();
+                            return Ok(Progress::Failed);
+                        }
+                        _ => {
+                            return Err(KernelError::invalid(
+                                "unexpected progress from group push",
+                            ));
+                        }
+                    }
+                }
                 // a projection leaves as many rows as it reads; a count-only filter emits no columns
                 let is_selective = !matches!(step, Step::Project { .. } | Step::FilterCount { .. });
                 let options = (stage_usage, self.batch_bytes);
@@ -911,6 +997,11 @@ impl Input {
                     _ => {}
                 }
                 return Ok(progress);
+            }
+            Step::GroupPush { .. } => {
+                return Err(KernelError::invalid(
+                    "group push must run at the pipeline tail",
+                ));
             }
         }
         Ok(Progress::NeedsInput)

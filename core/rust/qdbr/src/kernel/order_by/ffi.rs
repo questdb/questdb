@@ -74,7 +74,7 @@ mod flags {
 
 /// What Java writes of a [`Spec`].
 #[repr(C)]
-struct OrderByDesc {
+pub(crate) struct OrderByDesc {
     keys: *const KeyDesc,
     /// An address for each key.
     dictionaries: *const u64,
@@ -121,7 +121,7 @@ type Operator = Held<OrderBy>;
 /// # Safety
 /// `desc` is null or live as long as the result, as are its addresses, which hold what their
 /// counts say.
-unsafe fn spec_of<'a>(desc: *const OrderByDesc) -> KernelResult<Spec<'a>> {
+pub(crate) unsafe fn spec_of<'a>(desc: *const OrderByDesc) -> KernelResult<Spec<'a>> {
     // SAFETY: forwarded to the caller, here and below.
     let desc = unsafe { live(desc, "description") }?;
     if desc.flags & !flags::ALL != 0 {

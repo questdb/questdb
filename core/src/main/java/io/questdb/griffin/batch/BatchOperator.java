@@ -122,6 +122,14 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Returns the fused native group-push target when this operator is a single-driver native hash GROUP BY that
+     * can run as the trailing step of a {@link NativeRun}, or null otherwise.
+     */
+    default NativeRun.@Nullable GroupPushTarget asGroupPushTarget() {
+        return null;
+    }
+
+    /**
      * Whether the Rust engine can do the work of {@link #execute} with that of the operators next to this one, see
      * {@link NativeRun}, for the execution that opened, as {@link #addTo} then tells it.
      */
