@@ -4910,47 +4910,6 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHavingAggregateOnlyInHaving() throws Exception {
-        assertMemoryLeak(() -> {
-            createHavingTable();
-            assertQuery("SELECT sym, max(x) FROM t GROUP BY sym HAVING min(x) >= 2 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tmax
-                            \t3
-                            b\t7
-                            """);
-            assertQuery("SELECT sym FROM t GROUP BY sym HAVING abs(sum(x) - 10) < 3")
-                    .noLeakCheck()
-                    .returns("""
-                            sym
-                            b
-                            """);
-            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sum(CASE WHEN x > 2 THEN 1 ELSE 0 END) > 0 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tcount
-                            \t1
-                            b\t2
-                            """);
-            assertQuery("SELECT sym FROM t GROUP BY sym HAVING count(DISTINCT x) = 2 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns("""
-                            sym
-                            a
-                            b
-                            """);
-            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count(*) > 1 AND count() < 3 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tcount
-                            a\t2
-                            b\t2
-                            """);
-        });
-    }
-
-    @Test
     public void testSumOfOppositeInfinitiesIsNull() throws Exception {
         // Infinity + -Infinity is NaN, and so is every sum that adds to it, whatever values follow and however the plan
         // splits the rows: keys 1, across partitions, and 2, within one, are NULL though 5.0 is their last value. Key 3
@@ -5023,74 +4982,6 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHavingAliases() throws Exception {
-        assertMemoryLeak(() -> {
-            createHavingTable();
-            // an alias that a non-grouped input column shares reads the selected value
-            assertQuery("SELECT sym, sum(x) x FROM t GROUP BY sym HAVING x > 3 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tx
-                            b\t12
-                            """);
-            // a grouping key reads the key, whatever value an alias of its name selects
-            assertQuery("SELECT sym k, count() sym FROM t GROUP BY k HAVING sym = 'a'")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\tsym
-                            a\t2
-                            """);
-            // an aggregate reads its input, not an alias
-            assertQuery("SELECT sym, count() x FROM t GROUP BY sym HAVING sum(x) > 3")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tx
-                            b\t2
-                            """);
-            assertQuery("SELECT sym, count() \"my c\" FROM t GROUP BY sym HAVING \"my c\" > 1 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tmy c
-                            a\t2
-                            b\t2
-                            """);
-            assertQuery("SELECT sym, max(x) - min(x) r FROM t GROUP BY sym HAVING r > 0 AND max(x) > 3")
-                    .noLeakCheck()
-                    .returns("""
-                            sym\tr
-                            b\t2
-                            """);
-            assertQuery("SELECT x % 2 k, sum(x) FROM t WHERE x IS NOT NULL GROUP BY k HAVING k > 0")
-                    .noLeakCheck()
-                    .returns("""
-                            k\tsum
-                            1\t16
-                            """);
-            assertQuery("SELECT x % 2 k, sum(x) FROM t WHERE x IS NOT NULL GROUP BY 1 HAVING x % 2 > 0")
-                    .noLeakCheck()
-                    .returns("""
-                            k\tsum
-                            1\t16
-                            """);
-            assertQuery("SELECT sym, count() FROM t tt GROUP BY sym HAVING tt.sym = 'a'")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            sym\tcount
-                            a\t2
-                            """);
-            assertQuery("SELECT sym, count() FROM t tt GROUP BY sym HAVING t.sym = 'a'")
-                    .noLeakCheck()
-                    .fails(50, "Invalid table name or alias");
-            // a qualified name is never an alias
-            assertQuery("SELECT sym, sum(x) x FROM t GROUP BY sym HAVING t.x > 3")
-                    .noLeakCheck()
-                    .fails(48, "column must appear in GROUP BY clause or aggregate function");
-        });
-    }
-
-    @Test
     public void testKeyedVectorizedNullKeyWrapUpOfSumAndAvg() throws Exception {
         assertMemoryLeak(() -> {
             final ObjList<String> ddl = new ObjList<>();
@@ -5119,41 +5010,6 @@ public class GroupByTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
-        });
-    }
-
-    @Test
-    public void testHavingAliasesInArguments() throws Exception {
-        assertMemoryLeak(() -> {
-            createHavingTable();
-            final String smallAndLarge = """
-                    sym\ts
-                    \t3
-                    a\t3
-                    b\t12
-                    """;
-            final String large = """
-                    sym\ts
-                    b\t12
-                    """;
-            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING s BETWEEN 3 AND 12 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns(smallAndLarge);
-            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING 5 BETWEEN 4 AND s ORDER BY sym")
-                    .noLeakCheck()
-                    .returns(large);
-            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING s IN (3, 12) ORDER BY sym")
-                    .noLeakCheck()
-                    .returns(smallAndLarge);
-            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING coalesce(s, 0, 1) > 3 ORDER BY sym")
-                    .noLeakCheck()
-                    .returns(large);
-            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING CASE s WHEN 12 THEN true ELSE false END ORDER BY sym")
-                    .noLeakCheck()
-                    .returns(large);
-            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING CASE WHEN s > 3 THEN true ELSE false END ORDER BY sym")
-                    .noLeakCheck()
-                    .returns(large);
         });
     }
 
@@ -5327,6 +5183,180 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyedVectorizedShortColumnTopsInParallel() throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (db, compiler, ctx) -> {
+            // 6_000 rows of the first day, written before v SHORT, whose rows read 0, then 2_000 rows of the next days
+            db.execute("CREATE TABLE t AS (SELECT ('k' || (x % 5))::SYMBOL k, (x * 10_000_000)::TIMESTAMP ts FROM long_sequence(6_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            db.execute("ALTER TABLE t ADD COLUMN v SHORT", ctx);
+            db.execute("INSERT INTO t SELECT ('k' || (x % 7))::SYMBOL, (86_400_000_000 + x * 100_000_000)::TIMESTAMP, (x % 9 - 4)::SHORT "
+                    + "FROM long_sequence(2_000)", ctx);
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(db, 4).with(ctx.getSecurityContext())) {
+                // frames of a few rows, which the four workers aggregate at once, most of them column tops; then a frame a
+                // partition, whose column top takes more than one block of zeros
+                for (int frameRows : new int[]{64, 100_000}) {
+                    context.changePageFrameSizes(Math.min(frameRows, 10_000), frameRows);
+                    for (String key : new String[]{"k", "hour(ts)"}) {
+                        final String query = "SELECT " + key + " key, sum(v) s, avg(v) a, min(v) mn, max(v) mx FROM t ORDER BY key";
+                        final String expectedPlan = context.getQueryEngine() == QueryEngine.BATCH
+                                // 1-arg TestWorkerPool uses WorkerPoolMode.LEGACY without a fiber host, so BATCH plans a 1-worker Group By.
+                                ? "Group By"
+                                : "GroupBy vectorized: true workers: 4";
+                        TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, new StringSink()), expectedPlan);
+                        // the INT values of v take the row-by-row group by, which reads the column tops as SHORT does
+                        TestUtils.assertSqlCursors(compiler, context,
+                                "SELECT " + key + " key, sum(v::INT) s, avg(v::INT) a, min(v::INT) mn, max(v::INT) mx FROM t ORDER BY key", query, LOG);
+                    }
+                }
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testHavingAggregateOnlyInHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT sym, max(x) FROM t GROUP BY sym HAVING min(x) >= 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tmax
+                            \t3
+                            b\t7
+                            """);
+            assertQuery("SELECT sym FROM t GROUP BY sym HAVING abs(sum(x) - 10) < 3")
+                    .noLeakCheck()
+                    .returns("""
+                            sym
+                            b
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sum(CASE WHEN x > 2 THEN 1 ELSE 0 END) > 0 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            \t1
+                            b\t2
+                            """);
+            assertQuery("SELECT sym FROM t GROUP BY sym HAVING count(DISTINCT x) = 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym
+                            a
+                            b
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count(*) > 1 AND count() < 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingAliases() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            // an alias that a non-grouped input column shares reads the selected value
+            assertQuery("SELECT sym, sum(x) x FROM t GROUP BY sym HAVING x > 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tx
+                            b\t12
+                            """);
+            // a grouping key reads the key, whatever value an alias of its name selects
+            assertQuery("SELECT sym k, count() sym FROM t GROUP BY k HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tsym
+                            a\t2
+                            """);
+            // an aggregate reads its input, not an alias
+            assertQuery("SELECT sym, count() x FROM t GROUP BY sym HAVING sum(x) > 3")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tx
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, count() \"my c\" FROM t GROUP BY sym HAVING \"my c\" > 1 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tmy c
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, max(x) - min(x) r FROM t GROUP BY sym HAVING r > 0 AND max(x) > 3")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tr
+                            b\t2
+                            """);
+            assertQuery("SELECT x % 2 k, sum(x) FROM t WHERE x IS NOT NULL GROUP BY k HAVING k > 0")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tsum
+                            1\t16
+                            """);
+            assertQuery("SELECT x % 2 k, sum(x) FROM t WHERE x IS NOT NULL GROUP BY 1 HAVING x % 2 > 0")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tsum
+                            1\t16
+                            """);
+            assertQuery("SELECT sym, count() FROM t tt GROUP BY sym HAVING tt.sym = 'a'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            """);
+            assertQuery("SELECT sym, count() FROM t tt GROUP BY sym HAVING t.sym = 'a'")
+                    .noLeakCheck()
+                    .fails(50, "Invalid table name or alias");
+            // a qualified name is never an alias
+            assertQuery("SELECT sym, sum(x) x FROM t GROUP BY sym HAVING t.x > 3")
+                    .noLeakCheck()
+                    .fails(48, "column must appear in GROUP BY clause or aggregate function");
+        });
+    }
+
+    @Test
+    public void testHavingAliasesInArguments() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String smallAndLarge = """
+                    sym\ts
+                    \t3
+                    a\t3
+                    b\t12
+                    """;
+            final String large = """
+                    sym\ts
+                    b\t12
+                    """;
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING s BETWEEN 3 AND 12 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(smallAndLarge);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING 5 BETWEEN 4 AND s ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING s IN (3, 12) ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(smallAndLarge);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING coalesce(s, 0, 1) > 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING CASE s WHEN 12 THEN true ELSE false END ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING CASE WHEN s > 3 THEN true ELSE false END ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+        });
+    }
+
+    @Test
     public void testHavingAliasesOfComputedValues() throws Exception {
         // HAVING filters the values the select list shows, as WHERE does over the query as a derived table
         assertMemoryLeak(() -> {
@@ -5428,36 +5458,6 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(12, "unknown function name: nofunc(SYMBOL)");
         });
-    }
-
-    @Test
-    public void testKeyedVectorizedShortColumnTopsInParallel() throws Exception {
-        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (db, compiler, ctx) -> {
-            // 6_000 rows of the first day, written before v SHORT, whose rows read 0, then 2_000 rows of the next days
-            db.execute("CREATE TABLE t AS (SELECT ('k' || (x % 5))::SYMBOL k, (x * 10_000_000)::TIMESTAMP ts FROM long_sequence(6_000)) "
-                    + "TIMESTAMP(ts) PARTITION BY DAY", ctx);
-            db.execute("ALTER TABLE t ADD COLUMN v SHORT", ctx);
-            db.execute("INSERT INTO t SELECT ('k' || (x % 7))::SYMBOL, (86_400_000_000 + x * 100_000_000)::TIMESTAMP, (x % 9 - 4)::SHORT "
-                    + "FROM long_sequence(2_000)", ctx);
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(db, 4).with(ctx.getSecurityContext())) {
-                // frames of a few rows, which the four workers aggregate at once, most of them column tops; then a frame a
-                // partition, whose column top takes more than one block of zeros
-                for (int frameRows : new int[]{64, 100_000}) {
-                    context.changePageFrameSizes(Math.min(frameRows, 10_000), frameRows);
-                    for (String key : new String[]{"k", "hour(ts)"}) {
-                        final String query = "SELECT " + key + " key, sum(v) s, avg(v) a, min(v) mn, max(v) mx FROM t ORDER BY key";
-                        final String expectedPlan = context.getQueryEngine() == QueryEngine.BATCH
-                                // 1-arg TestWorkerPool uses WorkerPoolMode.LEGACY without a fiber host, so BATCH plans a 1-worker Group By.
-                                ? "Group By"
-                                : "GroupBy vectorized: true workers: 4";
-                        TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, new StringSink()), expectedPlan);
-                        // the INT values of v take the row-by-row group by, which reads the column tops as SHORT does
-                        TestUtils.assertSqlCursors(compiler, context,
-                                "SELECT " + key + " key, sum(v::INT) s, avg(v::INT) a, min(v::INT) mn, max(v::INT) mx FROM t ORDER BY key", query, LOG);
-                    }
-                }
-            }
-        }, configuration, LOG));
     }
 
     @Test

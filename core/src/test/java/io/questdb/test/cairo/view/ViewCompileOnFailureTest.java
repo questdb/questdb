@@ -57,9 +57,9 @@ public class ViewCompileOnFailureTest extends AbstractViewTest {
     private static final int DEPTH = 16;
     private static final String FAILING_SELECT_PREFIX = "SELECT no_such_col FROM (";
     private static final String NO_SUCH_COL = "Invalid column: no_such_col";
-    // Every shape but EXISTS and a sub-query LIMIT gets through binding, which is as far as these
-    // tests compile. Binding rejects those two, at the innermost level it reaches first, so no
-    // materialized view carries them; a failing statement does.
+    // Every shape but EXISTS (on legacy) and a sub-query LIMIT gets through binding, which is as far as these
+    // tests compile. Binding rejects those two (EXISTS on legacy only), at the innermost level it reaches first,
+    // so no materialized view carries them; a failing statement does.
     private static final Shape[] SHAPES = {
             new Shape("IN", "", ViewCompileOnFailureTest::wrapIn, "SELECT s FROM v"),
             new Shape("NOT IN", "", q -> "SELECT s FROM t WHERE s NOT IN (" + q + ")", "SELECT s FROM v"),

@@ -15592,6 +15592,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanNotContaining("Sort")
                     .withPlanNotContaining("sort")
                     .returns("""
                             ts\tv
