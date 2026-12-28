@@ -26,6 +26,7 @@ package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -36,6 +37,8 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.view.NoOpViewStateStore;
 import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.cairo.view.ViewCompilerTask;
+import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.view.ViewMetadata;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.view.ViewStateStore;
 import io.questdb.cairo.view.ViewStateStoreImpl;
@@ -215,6 +218,191 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         } finally {
             LogFactory.disableGuaranteedLogging(CairoEngine.class, ViewCompilerJob.class);
         }
+    }
+
+    @Test
+    public void testAwaitingInitialCompileChainedViewsLogAtInfoUntilBaseArrives() throws Exception {
+        final String invalidRecordRE = "updating view state \\[view=(v|v_dep), invalid=true";
+        final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
+
+        assertMemoryLeak(() -> {
+            createTableWithRowsAndViews();
+
+            execute("RENAME TABLE t TO t_away");
+            drainViewQueue();
+
+            setCurrentMicros(ALTER_MICROS);
+            resetViewStateAwaitingInitialCompile("v");
+            resetViewStateAwaitingInitialCompile("v_dep");
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                engine.enqueueCompileView(engine.verifyTableName("v"));
+                engine.enqueueCompileView(engine.verifyTableName("v_dep"));
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                assertViewInvalid("v_dep", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+                Assert.assertTrue(capture.countLoggedRE(invalidRecordRE) >= 2);
+
+                execute("RENAME TABLE t_away TO t");
+                drainViewQueue();
+                assertViewStatus("v", "valid", "", "2025-06-19T11:00:00.000000Z");
+                assertViewStatus("v_dep", "valid", "", "2025-06-19T11:00:00.000000Z");
+                assertQuery("SELECT * FROM v_dep")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a
+                                1
+                                2
+                                """);
+                capture.drain();
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+
+                execute("DROP TABLE t");
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                assertViewInvalid("v_dep", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(2, capture.countLoggedRE(errorInvalidRecordRE));
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testAwaitingInitialCompileFailureLogsAtInfoAndSubsequentBreakLogsAtError() throws Exception {
+        final String invalidRecordRE = "updating view state \\[view=v, invalid=true";
+        final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
+
+        assertMemoryLeak(() -> {
+            createTableWithRowsAndView();
+
+            execute("RENAME TABLE t TO t_away");
+            drainViewQueue();
+
+            setCurrentMicros(ALTER_MICROS);
+            resetViewStateAwaitingInitialCompile("v");
+            assertViewStateFlags("v", true, false);
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                // First compile while base table has not arrived yet: invalidates at INFO, not ERROR.
+                engine.enqueueCompileView(engine.verifyTableName("v"));
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                assertViewStateFlags("v", false, true);
+                capture.drain();
+                assertEquals(1, capture.countLoggedRE(invalidRecordRE));
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+
+                // Repeated compile while base table is still missing stays at INFO.
+                engine.enqueueCompileView(engine.verifyTableName("v"));
+                drainViewQueue();
+                capture.drain();
+                assertEquals(2, capture.countLoggedRE(invalidRecordRE));
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+
+                // Base table arrives: view heals to valid.
+                execute("RENAME TABLE t_away TO t");
+                drainViewQueue();
+                assertViewStatus("v", "valid", "", "2025-06-19T11:00:00.000000Z");
+                assertQuery("SELECT * FROM v")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a
+                                1
+                                2
+                                """);
+                capture.drain();
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+
+                // Subsequent genuine breakage flips valid -> invalid at ERROR.
+                execute("DROP TABLE t");
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(1, capture.countLoggedRE(errorInvalidRecordRE));
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testAwaitingInitialCompileStaleUpdatePreservesFlag() throws Exception {
+        final String invalidRecordRE = "updating view state \\[view=v, invalid=true";
+        final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
+
+        assertMemoryLeak(() -> {
+            createTableWithRowsAndView();
+
+            execute("RENAME TABLE t TO t_away");
+            drainViewQueue();
+
+            // Enqueue a compile at CREATE_MICROS, then recreate the view state at ALTER_MICROS (> CREATE_MICROS)
+            // so the earlier queued compile is stale and skipped.
+            setCurrentMicros(CREATE_MICROS);
+            engine.enqueueCompileView(engine.verifyTableName("v"));
+            setCurrentMicros(ALTER_MICROS);
+            resetViewStateAwaitingInitialCompile("v");
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                drainViewQueue();
+                assertViewStateFlags("v", true, false);
+
+                // Real compile at ALTER_MICROS still sees isAwaitingInitialCompile == true and logs at INFO.
+                engine.enqueueCompileView(engine.verifyTableName("v"));
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(1, capture.countLoggedRE(invalidRecordRE));
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testAwaitingInitialCompileSuccessClearsFlagSoSubsequentBreakLogsAtError() throws Exception {
+        final String invalidRecordRE = "updating view state \\[view=v, invalid=true";
+        final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
+
+        assertMemoryLeak(() -> {
+            createTableWithRowsAndView();
+
+            setCurrentMicros(ALTER_MICROS);
+            resetViewStateAwaitingInitialCompile("v");
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                // Base table is already present: first compile succeeds and clears the awaiting flag.
+                engine.enqueueCompileView(engine.verifyTableName("v"));
+                drainViewQueue();
+                assertViewStateFlags("v", false, false);
+                capture.drain();
+                assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
+
+                // Subsequent breakage must log at ERROR.
+                execute("DROP TABLE t");
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(1, capture.countLoggedRE(errorInvalidRecordRE));
+            } finally {
+                capture.stop();
+            }
+        });
     }
 
     @Test
@@ -668,6 +856,63 @@ public class ViewCompilerJobTest extends AbstractViewTest {
     }
 
     @Test
+    public void testDefaultCreateViewStateLogsFirstCompileFailureAtError() throws Exception {
+        final String invalidRecordRE = "updating view state \\[view=v, invalid=true";
+        final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
+
+        assertMemoryLeak(() -> {
+            createTableWithRowsAndView();
+
+            execute("RENAME TABLE t TO t_away");
+            drainViewQueue();
+
+            setCurrentMicros(ALTER_MICROS);
+            final TableToken viewToken = engine.verifyTableName("v");
+            final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(viewToken);
+            Assert.assertNotNull(viewDefinition);
+            final ViewStateStore store = engine.getViewStateStore();
+            final CairoException dupEx = Assert.assertThrows(
+                    CairoException.class,
+                    () -> store.createViewState(viewDefinition, true)
+            );
+            TestUtils.assertContains(dupEx.getFlyweightMessage(), "view state already exists");
+
+            final ViewState directState = new ViewState(viewDefinition, ViewMetadata.newInstance(viewToken), ALTER_MICROS);
+            Assert.assertFalse(directState.isAwaitingInitialCompile());
+            Assert.assertFalse(directState.isInvalid());
+            Assert.assertEquals(ALTER_MICROS, directState.getUpdateTimestamp());
+
+            store.removeViewState(viewToken);
+            store.createViewState(viewDefinition, false);
+            assertViewStateFlags("v", false, false);
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                engine.enqueueCompileView(viewToken);
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(1, capture.countLoggedRE(invalidRecordRE));
+                assertEquals(1, capture.countLoggedRE(errorInvalidRecordRE));
+
+                // Default 1-arg overload (used at startup boot) also sets isAwaitingInitialCompile = false.
+                store.removeViewState(viewToken);
+                store.createViewState(viewDefinition);
+                assertViewStateFlags("v", false, false);
+                engine.enqueueCompileView(viewToken);
+                drainViewQueue();
+                assertViewInvalid("v", "table does not exist [table=t]");
+                capture.drain();
+                assertEquals(2, capture.countLoggedRE(invalidRecordRE));
+                assertEquals(2, capture.countLoggedRE(errorInvalidRecordRE));
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testDropViewRemovesItsPendingBusyRetry() throws Exception {
         // DROP VIEW removes the pending busy retry of the view. A retry that a drain already queued
         // when the view is dropped finds no view, and compiles nothing.
@@ -955,8 +1200,13 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         // consumes its queue.
         assertMemoryLeak(() -> {
             createTableWithRowsAndView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(viewToken);
+            Assert.assertNotNull(viewDefinition);
             final ViewStateStore noOpStore = NoOpViewStateStore.INSTANCE;
-            Assert.assertEquals(Numbers.LONG_NULL, noOpStore.scheduleCompileBusyRetry(engine.verifyTableName("v"), ALTER_MICROS));
+            noOpStore.createViewState(viewDefinition, true);
+            Assert.assertNull(noOpStore.getViewState(viewToken));
+            Assert.assertEquals(Numbers.LONG_NULL, noOpStore.scheduleCompileBusyRetry(viewToken, ALTER_MICROS));
             setCurrentMicros(Long.MAX_VALUE - 1);
             noOpStore.enqueueDueCompileBusyRetries();
             Assert.assertFalse(noOpStore.tryDequeueCompilerTask(new ViewCompilerTask()));
@@ -1384,6 +1634,22 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         TestUtils.assertContains(reason, expectedReasonFragment);
     }
 
+    private static void assertViewStateFlags(
+            String viewName,
+            boolean isExpectedAwaitingInitialCompile,
+            boolean isExpectedInvalid
+    ) {
+        final ViewState viewState = engine.getViewStateStore().getViewState(engine.verifyTableName(viewName));
+        Assert.assertNotNull(viewState);
+        viewState.lockForRead();
+        try {
+            Assert.assertEquals(isExpectedAwaitingInitialCompile, viewState.isAwaitingInitialCompile());
+            Assert.assertEquals(isExpectedInvalid, viewState.isInvalid());
+        } finally {
+            viewState.unlockAfterRead();
+        }
+    }
+
     // a line of assertCompilerTasks(): the name of the table or view, the update timestamp, and
     // whether the task is a busy retry
     private static String compilerTask(String tableName, long updateTimestamp, boolean isBusyRetry) {
@@ -1477,6 +1743,15 @@ public class ViewCompilerJobTest extends AbstractViewTest {
                 viewState.unlockAfterRead();
             }
         }
+    }
+
+    private static void resetViewStateAwaitingInitialCompile(String viewName) {
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(viewToken);
+        Assert.assertNotNull(viewDefinition);
+        final ViewStateStore store = engine.getViewStateStore();
+        store.removeViewState(viewToken);
+        store.createViewState(viewDefinition, true);
     }
 
     private void assertViewAbsent(String viewName) throws Exception {

@@ -5172,6 +5172,87 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHavingRefresh() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE base (ts #TIMESTAMP, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:10:00', 'a', 1),
+                        ('2024-01-01T01:10:00', 'b', 6),
+                        ('2024-01-01T03:10:00', 'a', 3),
+                        ('2024-01-02T05:10:00', 'b', 4),
+                        ('2024-01-02T06:10:00', 'a', 2)
+                    """);
+            drainQueues();
+            execute("CREATE MATERIALIZED VIEW mv0 AS (SELECT ts, sym, count() c, max(v) m FROM base SAMPLE BY 1d HAVING max(v) < 5) PARTITION BY DAY");
+            execute("""
+                    CREATE MATERIALIZED VIEW mv1 AS (
+                        SELECT timestamp_floor('1d', ts) ts, sym, count() c, max(v) m FROM base GROUP BY 1, 2 HAVING max(v) < 5 ORDER BY ts
+                    ) PARTITION BY DAY
+                    """);
+            execute("CREATE MATERIALIZED VIEW mv2 AS (SELECT ts, sum(c) total FROM mv0 SAMPLE BY 1M HAVING sum(c) > 3) PARTITION BY MONTH");
+            execute("CREATE MATERIALIZED VIEW mv3 REFRESH MANUAL AS (SELECT ts, sym, count() c, max(v) m FROM base SAMPLE BY 1d HAVING max(v) < 5) PARTITION BY DAY");
+            execute("REFRESH MATERIALIZED VIEW mv3 FULL");
+            execute("""
+                    CREATE MATERIALIZED VIEW mv4 AS (
+                        SELECT timestamp_floor('1d', ts) ts, sym, count() c, max(v) m FROM base GROUP BY timestamp_floor('1d', ts), sym HAVING max(v) < 5
+                    ) PARTITION BY DAY
+                    """);
+            // mv2 refreshes once the WAL of mv0, its base, applies
+            drainQueues();
+            drainQueues();
+            assertValidViews();
+            final String created = """
+                    ts\tsym\tc\tm
+                    2024-01-01T00:00:00.000000Z\ta\t2\t3.0
+                    2024-01-02T00:00:00.000000Z\ta\t1\t2.0
+                    2024-01-02T00:00:00.000000Z\tb\t1\t4.0
+                    """;
+            assertHavingViews(created, """
+                    ts\ttotal
+                    2024-01-01T00:00:00.000000Z\t4
+                    """);
+            assertHavingView("mv3", created);
+
+            // a bucket that stops meeting the HAVING clause leaves the views
+            execute("INSERT INTO base VALUES ('2024-01-01T05:00:00', 'a', 7), ('2024-01-03T01:00:00', 'b', 1)");
+            drainQueues();
+            drainQueues();
+            final String refreshed = """
+                    ts\tsym\tc\tm
+                    2024-01-02T00:00:00.000000Z\ta\t1\t2.0
+                    2024-01-02T00:00:00.000000Z\tb\t1\t4.0
+                    2024-01-03T00:00:00.000000Z\tb\t1\t1.0
+                    """;
+            assertValidViews();
+            assertHavingViews(refreshed, "ts\ttotal\n");
+
+            // a manual view keeps its rows until each refresh, of a range of the buckets and then of all
+            assertHavingView("mv3", created);
+            execute("REFRESH MATERIALIZED VIEW mv3 RANGE FROM '2024-01-01' TO '2024-01-01T23:59:59'");
+            drainQueues();
+            assertHavingView("mv3", """
+                    ts\tsym\tc\tm
+                    2024-01-02T00:00:00.000000Z\ta\t1\t2.0
+                    2024-01-02T00:00:00.000000Z\tb\t1\t4.0
+                    """);
+            execute("REFRESH MATERIALIZED VIEW mv3 FULL");
+            drainQueues();
+            assertHavingView("mv3", refreshed);
+
+            assertQuery("SHOW CREATE MATERIALIZED VIEW mv0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ddl
+                            CREATE MATERIALIZED VIEW 'mv0' WITH BASE 'base' REFRESH IMMEDIATE AS (
+                            SELECT ts, sym, count() c, max(v) m FROM base SAMPLE BY 1d HAVING max(v) < 5
+                            ) PARTITION BY DAY;
+                            """);
+        });
+    }
+
+    @Test
     public void testHugeSampleByInterval() throws Exception {
         assertMemoryLeak(() -> {
             Rnd rnd = TestUtils.generateRandom(LOG);
@@ -16333,6 +16414,25 @@ public class MatViewTest extends AbstractCairoTest {
         }
     }
 
+    private void assertHavingView(String viewName, String expected) throws Exception {
+        assertQuery("SELECT ts, sym, c, m FROM " + viewName + " ORDER BY ts, sym")
+                .timestamp("ts")
+                .expectSize()
+                .noLeakCheck()
+                .returns(replaceExpectedTimestamp(expected));
+    }
+
+    private void assertHavingViews(String expected, String expectedTotals) throws Exception {
+        assertHavingView("mv0", expected);
+        assertHavingView("mv1", expected);
+        assertHavingView("mv4", expected);
+        assertQuery("SELECT ts, total FROM mv2")
+                .timestamp("ts")
+                .expectSize()
+                .noLeakCheck()
+                .returns(replaceExpectedTimestamp(expectedTotals));
+    }
+
     private void assertMaxClustersCapCommits(String basePartitionBy, String viewName, long expectedCommits) throws Exception {
         final String baseName = viewName + "_base";
         executeWithRewriteTimestamp(
@@ -16633,6 +16733,13 @@ public class MatViewTest extends AbstractCairoTest {
                 gbpusd\t2024-09-10T12:01:02.123456Z\t2024-09-10T12:00:00.000000Z
                 null\t\t2024-09-10T12:00:00.000000Z
                 """);
+    }
+
+    private void assertValidViews() throws Exception {
+        assertQuery("SELECT view_name, invalidation_reason FROM materialized_views() WHERE view_status <> 'valid'")
+                .noRandomAccess()
+                .noLeakCheck()
+                .returns("view_name\tinvalidation_reason\n");
     }
 
     private void assertViewMatchesQuery(String query) throws Exception {
