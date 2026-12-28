@@ -30,6 +30,7 @@ use crate::kernel::lists::{renew_room, Excess, Renew};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use std::alloc::{AllocError, Allocator, Layout};
 use std::ptr::{self, NonNull};
+use std::simd::{u8x16, u8x32};
 
 /// The alignment of a block: a cache line, so that a row whose stride divides a
 /// line never spans two.
@@ -789,35 +790,202 @@ impl RowBuffer {
     }
 }
 
-/// Copies a row of `size` bytes: a few words without the call of a `memcpy`, which takes
-/// longer than the copy.
+/// Maximum row size copied with inline SIMD word moves instead of `ptr::copy_nonoverlapping`.
+const INLINE_COPY_LIMIT: usize = 256;
+
+#[inline(always)]
+unsafe fn load_8(from: u64) -> u64 {
+    // SAFETY: forwarded to the caller.
+    unsafe { (from as *const u64).read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn store_8(to: u64, value: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe { (to as *mut u64).write_unaligned(value) }
+}
+
+#[inline(always)]
+unsafe fn load_16(from: u64) -> u8x16 {
+    // SAFETY: forwarded to the caller.
+    unsafe { (from as *const u8x16).read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn store_16(to: u64, value: u8x16) {
+    // SAFETY: forwarded to the caller.
+    unsafe { (to as *mut u8x16).write_unaligned(value) }
+}
+
+#[inline(always)]
+unsafe fn load_32(from: u64) -> u8x32 {
+    // SAFETY: forwarded to the caller.
+    unsafe { (from as *const u8x32).read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn store_32(to: u64, value: u8x32) {
+    // SAFETY: forwarded to the caller.
+    unsafe { (to as *mut u8x32).write_unaligned(value) }
+}
+
+#[inline(always)]
+unsafe fn copy_8(from: u64, to: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe { store_8(to, load_8(from)) }
+}
+
+#[inline(always)]
+unsafe fn copy_16(from: u64, to: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe { store_16(to, load_16(from)) }
+}
+
+#[inline(always)]
+unsafe fn copy_32(from: u64, to: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe { store_32(to, load_32(from)) }
+}
+
+/// Copies a compile-time multiple-of-8 size with non-overlapping 32-, 16-, and 8-byte moves.
+///
+/// # Safety
+/// As for [`copy_row`].
+#[inline(always)]
+unsafe fn copy_fixed<const SIZE: usize>(from: u64, to: u64) {
+    let mut off = 0usize;
+    while off + 32 <= SIZE {
+        // SAFETY: forwarded to the caller.
+        unsafe { copy_32(from + off as u64, to + off as u64) };
+        off += 32;
+    }
+    if SIZE - off >= 16 {
+        // SAFETY: forwarded to the caller.
+        unsafe { copy_16(from + off as u64, to + off as u64) };
+        off += 16;
+    }
+    if SIZE - off >= 8 {
+        // SAFETY: forwarded to the caller.
+        unsafe { copy_8(from + off as u64, to + off as u64) };
+    }
+}
+
+/// Copies `size` bytes (`32 <= size <= INLINE_COPY_LIMIT`) with 32-byte moves and a trailing
+/// 32-byte move that overlaps only when `size` is not a multiple of 32.
+///
+/// # Safety
+/// As for [`copy_row`], and `size >= 32`.
+#[inline(always)]
+unsafe fn copy_small_32(from: u64, to: u64, size: usize) {
+    let limit = ((size - 1) & !31) as u64;
+    let tail = (size - 32) as u64;
+    let mut off = 0u64;
+    while off < limit {
+        // SAFETY: forwarded to the caller.
+        unsafe { copy_32(from + off, to + off) };
+        off += 32;
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe { copy_32(from + tail, to + tail) };
+}
+
+/// Copies a row of `size` bytes: inline SIMD word moves up to [`INLINE_COPY_LIMIT`] without a
+/// `memcpy` call, which takes longer than the copy.
 ///
 /// # Safety
 /// Both rows are that long, and do not overlap.
 #[inline(always)]
 pub unsafe fn copy_row(from: u64, to: u64, size: usize) {
-    /// # Safety
-    /// As for [`copy_row`], with `N` words.
-    #[inline(always)]
-    unsafe fn copy<const N: usize>(from: u64, to: u64) {
-        // SAFETY: forwarded to the caller.
-        unsafe { (to as *mut [u64; N]).write_unaligned((from as *const [u64; N]).read_unaligned()) }
-    }
     // SAFETY: forwarded to the caller, in every arm.
     unsafe {
         match size {
             0 => {}
-            8 => copy::<1>(from, to),
-            16 => copy::<2>(from, to),
-            24 => copy::<3>(from, to),
-            32 => copy::<4>(from, to),
+            1 => (to as *mut u8).write((from as *const u8).read()),
+            2..=3 => {
+                let tail = (size - 2) as u64;
+                let a = (from as *const u16).read_unaligned();
+                let b = ((from + tail) as *const u16).read_unaligned();
+                (to as *mut u16).write_unaligned(a);
+                ((to + tail) as *mut u16).write_unaligned(b);
+            }
+            4..=7 => {
+                let tail = (size - 4) as u64;
+                let a = (from as *const u32).read_unaligned();
+                let b = ((from + tail) as *const u32).read_unaligned();
+                (to as *mut u32).write_unaligned(a);
+                ((to + tail) as *mut u32).write_unaligned(b);
+            }
+            8 => copy_8(from, to),
+            9..=15 => {
+                let tail = (size - 8) as u64;
+                let a = load_8(from);
+                let b = load_8(from + tail);
+                store_8(to, a);
+                store_8(to + tail, b);
+            }
+            16 => copy_16(from, to),
+            17..=31 => {
+                let tail = (size - 16) as u64;
+                let a = load_16(from);
+                let b = load_16(from + tail);
+                store_16(to, a);
+                store_16(to + tail, b);
+            }
+            32 => copy_32(from, to),
+            33..=INLINE_COPY_LIMIT => copy_small_32(from, to, size),
             _ => ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, size),
         }
     }
 }
 
-/// Copies rows of `size` bytes, each from the first address of a pair to the second one. Asks for
-/// the size once, where [`copy_row`] does for each row.
+/// Dispatched batch row copy for `32..=INLINE_COPY_LIMIT` so AVX2/AVX-512 tiers use 32-byte
+/// vector moves without calling libc `memcpy`/`memmove`.
+struct CopyRowsTask<I> {
+    rows: I,
+    size: usize,
+}
+
+impl<I: Iterator<Item = (u64, u64)>> SimdTask for CopyRowsTask<I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        #[inline(always)]
+        unsafe fn each<const SIZE: usize>(rows: impl Iterator<Item = (u64, u64)>) {
+            for (from, to) in rows {
+                // SAFETY: forwarded from `copy_rows`.
+                unsafe { copy_fixed::<SIZE>(from, to) };
+            }
+        }
+        let Self { rows, size } = self;
+        // SAFETY: forwarded from `copy_rows`, in every arm.
+        unsafe {
+            match size {
+                32 => each::<32>(rows),
+                40 => each::<40>(rows),
+                48 => each::<48>(rows),
+                56 => each::<56>(rows),
+                64 => each::<64>(rows),
+                72 => each::<72>(rows),
+                80 => each::<80>(rows),
+                88 => each::<88>(rows),
+                96 => each::<96>(rows),
+                104 => each::<104>(rows),
+                112 => each::<112>(rows),
+                120 => each::<120>(rows),
+                128 => each::<128>(rows),
+                _ => {
+                    for (from, to) in rows {
+                        copy_small_32(from, to, size);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copies rows of `size` bytes, each from the first address of a pair to the second one. Chooses
+/// the move width once per batch, where [`copy_row`] checks for each row.
 ///
 /// # Safety
 /// As for [`copy_row`].
@@ -829,7 +997,7 @@ pub unsafe fn copy_rows(rows: impl Iterator<Item = (u64, u64)>, size: usize) {
     unsafe fn each<const SIZE: usize>(rows: impl Iterator<Item = (u64, u64)>) {
         for (from, to) in rows {
             // SAFETY: forwarded to the caller.
-            unsafe { copy_row(from, to, SIZE) };
+            unsafe { copy_fixed::<SIZE>(from, to) };
         }
     }
     // SAFETY: forwarded to the caller, in every arm.
@@ -839,8 +1007,115 @@ pub unsafe fn copy_rows(rows: impl Iterator<Item = (u64, u64)>, size: usize) {
             8 => each::<8>(rows),
             16 => each::<16>(rows),
             24 => each::<24>(rows),
-            32 => each::<32>(rows),
+            32..=INLINE_COPY_LIMIT => dispatch(Tier::detect(), CopyRowsTask { rows, size }),
             _ => rows.for_each(|(from, to)| copy_row(from, to, size)),
+        }
+    }
+}
+
+/// Loads `N32 * 32 + HAS16 * 16 + HAS8 * 8` bytes from `from` once into registers and writes
+/// them to every target address.
+///
+/// # Safety
+/// As for [`fill_rows`].
+#[inline(always)]
+unsafe fn fill_fixed<const N32: usize, const HAS16: bool, const HAS8: bool>(
+    from: u64,
+    mut targets: impl Iterator<Item = u64>,
+) {
+    let Some(mut to) = targets.next() else {
+        return;
+    };
+    // SAFETY: forwarded to the caller; `targets` is non-empty.
+    unsafe {
+        let mut v32 = [u8x32::splat(0); N32];
+        for (i, slot) in v32.iter_mut().enumerate() {
+            *slot = load_32(from + (i * 32) as u64);
+        }
+        let off16 = (N32 * 32) as u64;
+        let v16 = if HAS16 {
+            load_16(from + off16)
+        } else {
+            u8x16::splat(0)
+        };
+        let off8 = off16 + if HAS16 { 16 } else { 0 };
+        let v8 = if HAS8 { load_8(from + off8) } else { 0 };
+        loop {
+            for (i, &chunk) in v32.iter().enumerate() {
+                store_32(to + (i * 32) as u64, chunk);
+            }
+            if HAS16 {
+                store_16(to + off16, v16);
+            }
+            if HAS8 {
+                store_8(to + off8, v8);
+            }
+            let Some(next) = targets.next() else {
+                break;
+            };
+            to = next;
+        }
+    }
+}
+
+/// Dispatched batch broadcast of a single `size`-byte template row (`32..=128` multiples of 8)
+/// from registers to every address in `targets`.
+struct FillRowsTask<I> {
+    from: u64,
+    targets: I,
+    size: usize,
+}
+
+impl<I: Iterator<Item = u64>> SimdTask for FillRowsTask<I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { from, targets, size } = self;
+        // SAFETY: forwarded from `fill_rows`, in every arm.
+        unsafe {
+            match size {
+                32 => fill_fixed::<1, false, false>(from, targets),
+                40 => fill_fixed::<1, false, true>(from, targets),
+                48 => fill_fixed::<1, true, false>(from, targets),
+                56 => fill_fixed::<1, true, true>(from, targets),
+                64 => fill_fixed::<2, false, false>(from, targets),
+                72 => fill_fixed::<2, false, true>(from, targets),
+                80 => fill_fixed::<2, true, false>(from, targets),
+                88 => fill_fixed::<2, true, true>(from, targets),
+                96 => fill_fixed::<3, false, false>(from, targets),
+                104 => fill_fixed::<3, false, true>(from, targets),
+                112 => fill_fixed::<3, true, false>(from, targets),
+                120 => fill_fixed::<3, true, true>(from, targets),
+                128 => fill_fixed::<4, false, false>(from, targets),
+                _ => {
+                    for to in targets {
+                        copy_small_32(from, to, size);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copies the `size`-byte row at `from` to every address in `targets`, keeping the template in
+/// registers across the batch for multiples of 8 up to 128 bytes.
+///
+/// # Safety
+/// Every target and `from` are `size` bytes long and do not overlap.
+#[inline(always)]
+pub unsafe fn fill_rows(from: u64, targets: impl Iterator<Item = u64>, size: usize) {
+    // SAFETY: forwarded to the caller, in every arm.
+    unsafe {
+        match size {
+            0 => {}
+            8 => fill_fixed::<0, false, true>(from, targets),
+            16 => fill_fixed::<0, true, false>(from, targets),
+            24 => fill_fixed::<0, true, true>(from, targets),
+            32..=INLINE_COPY_LIMIT => {
+                dispatch(Tier::detect(), FillRowsTask { from, targets, size });
+            }
+            _ => copy_rows(targets.map(|to| (from, to)), size),
         }
     }
 }
@@ -855,17 +1130,103 @@ mod tests {
 
     #[test]
     fn copies_rows_of_any_size() {
-        for size in 0..=48 {
-            let from: Vec<u8> = (0..3 * 48).map(|byte| byte as u8 + 1).collect();
-            let mut to = vec![0u8; 3 * 50];
-            let (source, target) = (from.as_ptr() as u64, to.as_mut_ptr() as u64);
-            // the rows of the target follow each other in the reverse order
-            let rows = (0..3u64).map(|row| (source + row * 48, target + (2 - row) * 50));
-            // SAFETY: both vectors have the rows.
-            unsafe { copy_rows(rows, size) };
-            for (row, bytes) in to.chunks(50).rev().enumerate() {
-                assert_eq!(bytes[..size], from[row * 48..][..size]);
-                assert!(bytes[size..].iter().all(|&byte| byte == 0));
+        let mut sizes: Vec<usize> = (0..=33).collect();
+        sizes.extend([
+            37, 40, 48, 56, 63, 64, 65, 72, 80, 88, 96, 104, 112, 120, 128, 129, 192, 255, 256,
+            257, 300, 1024,
+        ]);
+        for &size in &sizes {
+            for align_offset in [0usize, 1, 3, 7] {
+                let stride = size + 17;
+                for row_count in [0usize, 1, 3, 37] {
+                    let from_len = align_offset + row_count.max(1) * stride;
+                    let from: Vec<u8> = (0..from_len)
+                        .map(|i| ((i.wrapping_mul(131) ^ size.wrapping_mul(17)) as u8) | 1)
+                        .collect();
+                    let mut to = vec![0xA5u8; align_offset + row_count * stride + 16];
+                    let src_base = from.as_ptr() as u64 + align_offset as u64;
+                    let dst_base = to.as_mut_ptr() as u64 + align_offset as u64;
+
+                    // Test copy_rows with reversed destination order.
+                    let pairs = (0..row_count).map(|row| {
+                        let dst_row = row_count - 1 - row;
+                        (
+                            src_base + (row * stride) as u64,
+                            dst_base + (dst_row * stride) as u64,
+                        )
+                    });
+                    // SAFETY: disjoint buffers with at least `size` bytes per row.
+                    unsafe { copy_rows(pairs, size) };
+                    assert!(to[..align_offset].iter().all(|&b| b == 0xA5));
+                    for row in 0..row_count {
+                        let src_slice = &from[align_offset + row * stride..][..size];
+                        let dst_row = row_count - 1 - row;
+                        let dst_off = align_offset + dst_row * stride;
+                        assert_eq!(
+                            &to[dst_off..dst_off + size],
+                            src_slice,
+                            "copy_rows mismatch size={size} align={align_offset} rows={row_count} row={row}"
+                        );
+                        assert!(
+                            to[dst_off + size..dst_off + stride]
+                                .iter()
+                                .all(|&b| b == 0xA5),
+                            "copy_rows overwrote guard bytes size={size}"
+                        );
+                    }
+
+                    // Test copy_row directly.
+                    to.fill(0x5Au8);
+                    for row in 0..row_count {
+                        let dst_row = row_count - 1 - row;
+                        // SAFETY: disjoint buffers with at least `size` bytes per row.
+                        unsafe {
+                            copy_row(
+                                src_base + (row * stride) as u64,
+                                dst_base + (dst_row * stride) as u64,
+                                size,
+                            );
+                        }
+                    }
+                    for row in 0..row_count {
+                        let src_slice = &from[align_offset + row * stride..][..size];
+                        let dst_row = row_count - 1 - row;
+                        let dst_off = align_offset + dst_row * stride;
+                        assert_eq!(
+                            &to[dst_off..dst_off + size],
+                            src_slice,
+                            "copy_row mismatch size={size} align={align_offset} rows={row_count} row={row}"
+                        );
+                        assert!(
+                            to[dst_off + size..dst_off + stride]
+                                .iter()
+                                .all(|&b| b == 0x5A),
+                            "copy_row overwrote guard bytes size={size}"
+                        );
+                    }
+
+                    // Test fill_rows broadcasting a single template row to every destination.
+                    to.fill(0x3Cu8);
+                    let targets = (0..row_count)
+                        .map(|row| dst_base + ((row_count - 1 - row) * stride) as u64);
+                    // SAFETY: `src_base` has `size` bytes and does not overlap `to`.
+                    unsafe { fill_rows(src_base, targets, size) };
+                    let template = &from[align_offset..align_offset + size];
+                    for row in 0..row_count {
+                        let dst_off = align_offset + row * stride;
+                        assert_eq!(
+                            &to[dst_off..dst_off + size],
+                            template,
+                            "fill_rows mismatch size={size} align={align_offset} rows={row_count} row={row}"
+                        );
+                        assert!(
+                            to[dst_off + size..dst_off + stride]
+                                .iter()
+                                .all(|&b| b == 0x3C),
+                            "fill_rows overwrote guard bytes size={size}"
+                        );
+                    }
+                }
             }
         }
     }

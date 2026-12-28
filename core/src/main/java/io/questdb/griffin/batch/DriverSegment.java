@@ -1572,7 +1572,15 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * {@code earlyColumns} read first: those of a scan that no index selects, or groups, see {@code RetainedGroups}.
      */
     public @Nullable RetainedRows retainRows(IntHashSet earlyColumns, RowRetention.Publishing publishing) {
-        return scan == null || !scan.isIndexed() ? retainRows(null, earlyColumns, publishing) : null;
+        return retainRows(earlyColumns, publishing, null);
+    }
+
+    /**
+     * As {@link #retainRows(IntHashSet, RowRetention.Publishing)}, with published column indices {@code toldColumns}
+     * whose values the consumer decodes from its sort entries rather than storing or locating.
+     */
+    public @Nullable RetainedRows retainRows(IntHashSet earlyColumns, RowRetention.Publishing publishing, @Nullable IntHashSet toldColumns) {
+        return scan == null || !scan.isIndexed() ? retainRows(null, earlyColumns, publishing, toldColumns) : null;
     }
 
     /**
@@ -1807,6 +1815,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     private @Nullable RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing) {
+        return retainRows(columns, earlyColumns, publishing, null);
+    }
+
+    private @Nullable RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing,
+                                            @Nullable IntHashSet toldColumns) {
         final RowRetention retention = rows.getInput().rowRetention();
         if (retention == null) {
             return null;
@@ -1832,7 +1845,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             return null;
         }
         if (earlyColumns == null) {
-            return retention.retainRows(scanColumns, null, publishing);
+            return retention.retainRows(scanColumns, null, publishing, toldColumns);
         }
         for (int i = 0, n = earlyColumns.size(); i < n; i++) {
             final int column = mapping.getQuick(earlyColumns.get(i));
@@ -1840,7 +1853,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 early.add(column);
             }
         }
-        return retention.retainRows(scanColumns, early, publishing);
+        return retention.retainRows(scanColumns, early, publishing, toldColumns);
     }
 
     /**

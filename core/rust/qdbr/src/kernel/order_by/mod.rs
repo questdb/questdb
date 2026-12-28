@@ -197,10 +197,10 @@ enum Naming {
 }
 
 impl Naming {
-    fn of(spec: &Spec) -> Self {
+    fn of(spec: &Spec, is_all_told: bool) -> Self {
         match spec.locator {
             _ if spec.is_reversed => Self::Driver,
-            Some(offset) if spec.columns.is_empty() => Self::Locator(offset),
+            Some(offset) if is_all_told => Self::Locator(offset),
             _ if spec.limit.rows != u64::MAX || spec.has_ids => Self::Driver,
             _ => Self::Morsel,
         }
@@ -284,9 +284,8 @@ impl OrderBy {
     /// Each address of a dictionary is 0 or as for [`Symbols::at`].
     pub unsafe fn new(spec: &Spec, allocator: &QdbAllocator) -> KernelResult<Self> {
         check_spec(spec)?;
-        let naming = Naming::of(spec);
         // SAFETY: forwarded to the caller.
-        let keys = unsafe { keys_of(spec, naming, allocator) }?;
+        let (naming, keys) = unsafe { plan_keys(spec, allocator) }?;
         // rows that need no sort have no entries
         let told = (!spec.is_reversed).then_some(&keys);
         let shape = Shape::new(spec.columns, spec.locator, told, allocator)?;
@@ -325,7 +324,14 @@ impl OrderBy {
     /// As for [`OrderBy::new`], and no other call uses the operator.
     pub unsafe fn renew(&mut self, spec: &Spec) -> KernelResult<()> {
         check_spec(spec)?;
-        let mut is_same = self.naming == Naming::of(spec)
+        let expected_naming = match self.naming {
+            Naming::Locator(_) if !spec.is_reversed => match spec.locator {
+                Some(offset) => Naming::Locator(offset),
+                None => Naming::of(spec, false),
+            },
+            _ => Naming::of(spec, false),
+        };
+        let mut is_same = self.naming == expected_naming
             && self.has_ids == spec.has_ids
             && self.tie_mask == spec.tie_mask
             && self.is_reversed == spec.is_reversed
@@ -337,9 +343,9 @@ impl OrderBy {
         let mut keys = spec.keys.iter();
         if is_same && keys.any(|key| SqlType::of(key.ty) == SqlType::SYMBOL) {
             // SAFETY: forwarded to the caller, here and below.
-            let keys = unsafe { keys_of(spec, self.naming, &allocator) }?;
-            // the size of the entries depends on the number of symbols
-            is_same = keys.words() == self.keys.words();
+            let (naming, keys) = unsafe { plan_keys(spec, &allocator) }?;
+            // the size of the entries and choice of naming depend on the number of symbols
+            is_same = naming == self.naming && keys.words() == self.keys.words();
             if is_same {
                 new_keys = Some(keys);
             }
@@ -772,6 +778,12 @@ impl OrderBy {
         self.references(from, places)?;
         batch.clear();
         if matches!(self.naming, Naming::Locator(_)) {
+            for (_, ty, key) in self.shape.told() {
+                batch.compute(ty, 0, |values, _| {
+                    self.sort
+                        .read_key(&self.keys, key, from..from + rows, self.tier, values)
+                })?;
+            }
             batch.compute(SqlType::LONG, 0, |locators, _| {
                 locators.dense::<u64>(rows)?.copy_from_slice(places);
                 Ok(())
@@ -919,6 +931,40 @@ impl Copies {
             kept: AcVec::new_in(allocator.clone()),
         })
     }
+}
+
+/// Chooses [`Naming`] and builds [`SortKeys`] for `spec`. When a locator is present and every
+/// requested column is told by fixed-size sort entries, [`Naming::Locator`] avoids allocating a
+/// row store for locators while decoding the told key columns straight from the entries.
+///
+/// # Safety
+/// As for [`OrderBy::new`].
+unsafe fn plan_keys(spec: &Spec, allocator: &QdbAllocator) -> KernelResult<(Naming, SortKeys)> {
+    if !spec.is_reversed {
+        if let Some(offset) = spec.locator {
+            let locator_naming = Naming::Locator(offset);
+            // SAFETY: forwarded to the caller.
+            let keys = unsafe { keys_of(spec, locator_naming, allocator) }?;
+            let is_all_told = spec.columns.iter().all(|column| {
+                let (col, ty) = column.parts();
+                keys.value_key(col as usize, ty).is_some()
+            });
+            if is_all_told {
+                return Ok((locator_naming, keys));
+            }
+            let naming = Naming::of(spec, false);
+            // `Naming::Morsel` and `Naming::Locator` both pass `is_ordered = spec.tie_mask != 0`,
+            // and `Naming::Driver` matches them whenever `spec.tie_mask != 0`.
+            if naming == Naming::Morsel || spec.tie_mask != 0 {
+                return Ok((naming, keys));
+            }
+            // SAFETY: forwarded to the caller.
+            return Ok((naming, unsafe { keys_of(spec, naming, allocator) }?));
+        }
+    }
+    let naming = Naming::of(spec, false);
+    // SAFETY: forwarded to the caller.
+    Ok((naming, unsafe { keys_of(spec, naming, allocator) }?))
 }
 
 /// The keys of `spec`, with the ranks of the symbols of the dictionaries that are known and

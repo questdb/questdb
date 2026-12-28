@@ -588,7 +588,12 @@ public final class TableScan extends AbstractTableScan {
      */
     @Override
     public ScanRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing) {
-        return retain(new ScanRows(this, columns, earlyColumns, publishing, false));
+        return retain(new ScanRows(this, columns, earlyColumns, publishing, false, null));
+    }
+
+    @Override
+    public ScanRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing, @Nullable IntHashSet toldColumns) {
+        return retain(new ScanRows(this, columns, earlyColumns, publishing, false, toldColumns));
     }
 
     /**
@@ -606,7 +611,7 @@ public final class TableScan extends AbstractTableScan {
      */
     ScanRows retainIndexRows() {
         assert index != null;
-        return retain(new ScanRows(this, null, null, Publishing.ANY_ORDER, true));
+        return retain(new ScanRows(this, null, null, Publishing.ANY_ORDER, true, null));
     }
 
     /**

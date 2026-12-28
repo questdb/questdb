@@ -5413,6 +5413,50 @@ pub unsafe fn load_apart(
     }
 }
 
+/// Reads a fixed-width column of type `ty` whose rows lie on pre-validated pages: row `i` reads
+/// element `places[i]` from page base `bases[frames[i]]` without per-row bounds or null-page
+/// checks. Callers validate each referenced frame once before calling this loop and fall back to
+/// [`load_apart`] whenever a referenced frame is absent or out of bounds.
+///
+/// # Safety
+/// Every `frame` in `frames` is `< bases.len()`, every `bases[frame]` is a valid non-null address
+/// holding at least `(places[i] + 1) * width` readable bytes without overflow or address wrap, and
+/// as for [`load`].
+pub unsafe fn load_apart_fixed(
+    ty: SqlType,
+    frames: &[u16],
+    places: &[u32],
+    bases: &[u64],
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if ty.is_variable() {
+        return Err(KernelError::invalid(format!(
+            "load_apart_fixed does not accept variable type {ty}"
+        )));
+    }
+    null_of(ty)?;
+    if frames.len() != places.len() {
+        return Err(KernelError::invalid(format!(
+            "mismatched frame ({}) and place ({}) counts",
+            frames.len(),
+            places.len()
+        )));
+    }
+    let rows = frames.len();
+    let width = out.width();
+    // SAFETY: forwarded to the caller, in every arm.
+    unsafe {
+        of_width!(width, T => {
+            let values = out.dense::<T>(rows)?;
+            for ((value, &frame), &place) in values.iter_mut().zip(frames).zip(places) {
+                let base = *bases.get_unchecked(frame as usize);
+                *value = (base as *const T).add(place as usize).read_unaligned();
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Which rows of a batch read which rows of a column of `rows` rows: each of `moves` is a row of the
 /// batch, and the one of the column that it reads. Those that read the same one follow each other.
 /// The batch has all its values after the one that `is_last`.

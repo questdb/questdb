@@ -52,6 +52,15 @@ public interface RowRetention {
     RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing);
 
     /**
+     * As {@link #retainRows(IntList, IntHashSet, Publishing)}, where {@code toldColumns} lists the published column
+     * indices whose values the consumer already holds in its sort entries and reads back from there rather than
+     * storing or locating.
+     */
+    default RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing, @Nullable IntHashSet toldColumns) {
+        return retainRows(columns, earlyColumns, publishing);
+    }
+
+    /**
      * How a consumer publishes the rows that it keeps.
      */
     enum Publishing {

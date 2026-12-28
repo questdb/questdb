@@ -85,7 +85,9 @@ mod texts;
 mod writer;
 
 pub use batch::{ColumnBuffer, Mapping, RowBatch, RowBatchDesc};
-pub use block::{address_rows, copy_row, copy_rows, Block, RowArray, RowBuffer, RowList, RowRun};
+pub use block::{
+    address_rows, copy_row, copy_rows, fill_rows, Block, RowArray, RowBuffer, RowList, RowRun,
+};
 pub use columns::{keep_error, ColumnReader, Failed, FailedCells, NULL_FLAG};
 pub use fetch::{RowFetch, Texts};
 pub use layout::{Field, RowLayout};

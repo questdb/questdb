@@ -146,8 +146,9 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         this.batches = new DriverBatches(metadata, keyColumns, driverCount, memory);
         // rows that come in an order of the first key are about in the places they leave in, or in those from the other end
         final boolean isScattered = bounds == null && inputOrder == PhysicalSortedInput.InputOrder.NONE && !ties.isMirrored();
+        final IntHashSet toldColumns = toldColumns(metadata, keys, bounds, ties);
         final RetainedRows retained = segment != null
-                ? segment.retainRows(keyColumns, isScattered ? RowRetention.Publishing.SORTED : RowRetention.Publishing.ANY_ORDER) : null;
+                ? segment.retainRows(keyColumns, isScattered ? RowRetention.Publishing.SORTED : RowRetention.Publishing.ANY_ORDER, toldColumns) : null;
         listCopiedColumns(retained);
         this.scanRows = hasLocatedColumns() ? retained : null;
         this.records = KeptRecords.of(metadata);
@@ -174,6 +175,80 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
             Misc.free(bounds, th);
             throw th;
         }
+    }
+
+    private static boolean isToldType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN,
+                 ColumnType.BYTE,
+                 ColumnType.SHORT,
+                 ColumnType.CHAR,
+                 ColumnType.INT,
+                 ColumnType.LONG,
+                 ColumnType.DATE,
+                 ColumnType.TIMESTAMP,
+                 ColumnType.IPv4,
+                 ColumnType.GEOBYTE,
+                 ColumnType.GEOSHORT,
+                 ColumnType.GEOINT,
+                 ColumnType.GEOLONG,
+                 ColumnType.UUID,
+                 ColumnType.LONG256,
+                 ColumnType.DECIMAL8,
+                 ColumnType.DECIMAL16,
+                 ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128,
+                 ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Returns the output column indices whose values Rust's fixed-size sort entries decode directly via
+     * {@code Shape::told}, matching {@code SortKeys::value_key} and {@code Key::has_value}.
+     */
+    private static @Nullable IntHashSet toldColumns(RecordMetadata metadata, IntList keys, @Nullable LimitBounds bounds,
+                                                    PhysicalSortedInput.TieOrder ties) {
+        if (ties.isMirrored() || keys.size() == 0) {
+            return null;
+        }
+        int keyBytes = ties.mask() != 0 || ties.hasRowIds() || bounds != null ? Long.BYTES : 0;
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final int column = SortColumn.columnIndex(keys.getQuick(i));
+            final int type = metadata.getColumnType(column);
+            final int tag = ColumnType.tagOf(type);
+            if (tag == ColumnType.VARCHAR || tag == ColumnType.STRING) {
+                return null;
+            }
+            if (tag == ColumnType.SYMBOL) {
+                // Under a LIMIT, a growing or large symbol dictionary falls back to unranked variable entries.
+                if (bounds != null) {
+                    return null;
+                }
+                keyBytes += Integer.BYTES;
+            } else {
+                final int size = ColumnType.sizeOf(type);
+                if (size <= 0) {
+                    return null;
+                }
+                keyBytes += size;
+            }
+            if (keyBytes > 32) {
+                return null;
+            }
+        }
+        IntHashSet told = null;
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final int column = SortColumn.columnIndex(keys.getQuick(i));
+            if (isToldType(metadata.getColumnType(column))) {
+                if (told == null) {
+                    told = new IntHashSet();
+                }
+                told.add(column);
+            }
+        }
+        return told;
     }
 
     @Override

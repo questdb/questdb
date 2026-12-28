@@ -146,11 +146,16 @@ public class SortedGroupsTest extends AbstractCairoTest {
                     // When located is empty, OrderBy drops the 8-byte locator column (stride 40 -> 32, saving 262_144 bytes).
                     Assert.assertTrue("empty located omits locator column in OrderBy: withLocated=" + withLocatedBytes + ", withoutLocated=" + withoutLocatedBytes,
                             withLocatedBytes - withoutLocatedBytes >= groupsCount * Long.BYTES / 4);
-                    // With a fixed-size key decoded from sort entries (LONG), empty located drops StoredRows entirely.
+                    // With a fixed-size key decoded from sort entries (LONG), Naming::Locator coexists with told keys,
+                    // so BOTH longWithLocated and longWithoutLocated drop StoredRows entirely (no 8-byte locator row store).
                     final long longWithLocated = assertSortedBytes(longWithLocatedSql, MemoryTag.NATIVE_TREE_CHAIN, compiler, context);
                     final long longWithoutLocated = assertSortedBytes(longWithoutLocatedSql, MemoryTag.NATIVE_TREE_CHAIN, compiler, context);
-                    Assert.assertTrue("empty located drops StoredRows locator: withLocated=" + longWithLocated + ", withoutLocated=" + longWithoutLocated,
-                            longWithLocated - longWithoutLocated >= groupsCount * Long.BYTES / 4);
+                    Assert.assertTrue("Naming::Locator with told LONG key drops StoredRows: withLocated=" + longWithLocated
+                                    + ", withoutLocated=" + longWithoutLocated,
+                            Math.abs(longWithLocated - longWithoutLocated) < groupsCount * Long.BYTES / 4);
+                    Assert.assertTrue("both omit StoredRows relative to copied DOUBLE keys: withLocated=" + longWithLocated
+                                    + ", doubleWithLocated=" + withLocatedBytes,
+                            withLocatedBytes - longWithLocated >= groupsCount * 4 * Double.BYTES);
                     engine.execute("DROP ALL", context);
                 },
                 configuration,
