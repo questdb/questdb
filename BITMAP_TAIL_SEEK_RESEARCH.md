@@ -150,6 +150,38 @@ final run had a 113.8 ms `munmap`, a 26.3 ms `mremap`/write-side hold, and a
 milliseconds and can delay mapping changes, but the measured lock waits do
 not span the 0.69-0.86 second service bursts. The bursts' immediate measured
 cause is synchronous file-page waiting on both available HTTP workers.
+Linux v7.0 `filemap_fault()` may release `mmap_lock` before waiting for I/O;
+the sampled fault stack alone does not establish that the lock was held for
+the whole wait.
+
+## Four HTTP workers: screening experiment
+
+Hypothesis: if two workers stall together on file-page faults, four workers
+will keep serving queries during the partition split. Alternative: the long
+fault wait is intermittent and a repeat with two workers will also avoid the
+large burst. The same verified seed, cursor JAR, QWP schedule, and tracing
+were used; only `http.worker.count` changed from two to four. A subsequent
+two-worker run tested the alternative. The O3 rewrite amount still varied.
+
+| Run | HTTP workers | E2E p99 (ms) | E2E p99.9 (ms) | E2E max (ms) | Responses >=100 ms after O3 began | Visibility max (s) | Dead physical rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `global-a` | 2 | 7.66 | 607.14 | 688.29 | 2,634 | 11.10 | 131,622,959 |
+| `global-w4` | 4 | 10.62 | 513.75 | 588.34 | 0 | 13.96 | 128,983,366 |
+| `global-2r` | 2 | 3.86 | 62.84 | 209.34 | 390 | 11.85 | 130,748,044 |
+
+All 1,858 responses above 100 ms in the four-worker run occurred in the
+first second, before O3 began at second two. Its post-O3 maximum was 92.47 ms.
+The two-worker repeat also had no large burst at the partition split; its 390
+responses above 100 ms occurred at the first O3 operation. All three runs
+showed the WAL visibility backlog around commit 344. In the first two-worker
+run, Systing sampled both HTTP workers waiting in `folio_wait_bit_common()`
+over several intervals. The repeat sampled both there in one interval, but
+client delays in that period stayed below 100 ms. Four workers did not remove
+the WAL backlog, and this sequence does not isolate a worker-count benefit.
+It also increased measured server task-clock from 633 to 752 CPU-seconds and
+major faults from 13,809 to 39,882 versus the first two-worker run; cache
+history and physical rewrite differences prevent attributing those costs to
+worker count. Do not change the default from this evidence.
 
 ## Reproduction and limits
 
