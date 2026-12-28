@@ -69,6 +69,10 @@ public final class BatchView implements QuietCloseable {
     public @Nullable BatchView deferredBase;
     public @Nullable DeferredProjection deferredProjection;
     public int deferredRowLo;
+    // pre-encoded protocol block produced on a parallel driver thread, or null when raw columns are used
+    private @Nullable EncodedBlock encodedBlock;
+    // starting row index within encodedBlock for this view (non-zero when sliced by BatchLimit)
+    private int encodedRowOffset;
     // that of the outputs of the first driver, see ExecutionMemory, or null for another view
     private @Nullable ExecutionMemory executionMemory;
     private BatchView ownedDeferredBase;
@@ -138,6 +142,8 @@ public final class BatchView implements QuietCloseable {
         buffers.clear();
         intLists.clear();
         memoryTracker = null;
+        encodedBlock = null;
+        encodedRowOffset = 0;
         rowCount = 0;
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -362,8 +368,29 @@ public final class BatchView implements QuietCloseable {
         deferredProjection = null;
         deferredRowLo = 0;
         rowError = null;
+        encodedBlock = null;
+        encodedRowOffset = 0;
         hasRowIds = false;
         rowCount = 0;
+    }
+
+    void clearEncodedBlock() {
+        encodedBlock = null;
+        encodedRowOffset = 0;
+    }
+
+    @Nullable EncodedBlock getEncodedBlock() {
+        return encodedBlock;
+    }
+
+    int getEncodedRowOffset() {
+        return encodedRowOffset;
+    }
+
+    void setEncodedBlock(EncodedBlock block, int rowCount) {
+        this.encodedBlock = block;
+        this.encodedRowOffset = 0;
+        this.rowCount = rowCount;
     }
 
     /**
@@ -489,6 +516,15 @@ public final class BatchView implements QuietCloseable {
      * the deferred projection that computes them, and their ids.
      */
     public void slice(BatchView input, int rowLo, int rowCount) {
+        if (input.encodedBlock != null) {
+            clearViews();
+            encodedBlock = input.encodedBlock;
+            encodedRowOffset = input.encodedRowOffset + rowLo;
+            this.rowCount = rowCount;
+            return;
+        }
+        encodedBlock = null;
+        encodedRowOffset = 0;
         passRowIds(input, rowLo);
         deferredProjection = input.deferredProjection;
         if (input.deferredProjection != null) {
@@ -571,6 +607,8 @@ public final class BatchView implements QuietCloseable {
         }
         failure = releaseBuffers(keepFixedColumns, failure);
         memoryTracker = null;
+        encodedBlock = null;
+        encodedRowOffset = 0;
         rowCount = 0;
         hasRowIds = false;
         return failure;

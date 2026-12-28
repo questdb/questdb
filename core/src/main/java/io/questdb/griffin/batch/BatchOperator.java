@@ -401,6 +401,14 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Whether this operator is a forward-only row slicer (positive LIMIT without retaining rows
+     * from the end) that can pass pre-encoded driver blocks through via {@link BatchView#slice}.
+     */
+    default boolean isForwardSliceOnly() {
+        return false;
+    }
+
+    /**
      * Whether this operator is a LIMIT stage that handles deferred row errors.
      */
     default boolean isLimit() {

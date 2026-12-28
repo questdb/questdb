@@ -635,7 +635,17 @@ unsafe fn encode_binary_simd_blocks<I: Isa>(
                             }
                         }
                     }
+                    let block_out_start = out.pos();
                     out.advance(total_bytes);
+                    // SAFETY: `rows_written + fit_rows <= max_rows`.
+                    unsafe {
+                        out.record_fixed_row_ends(
+                            rows_written,
+                            fit_rows,
+                            block_out_start,
+                            fixed_row_len,
+                        );
+                    }
                     rows_written += fit_rows;
                 }
             }
@@ -745,6 +755,8 @@ unsafe fn encode_binary_simd_blocks<I: Isa>(
                 });
             }
             out.patch_be32_at(row_start + 1, msg_len as u32);
+            // SAFETY: `rows_written < max_rows`.
+            unsafe { out.record_row_end(rows_written) };
             rows_written += 1;
         }
         offset += chunk;
@@ -825,6 +837,8 @@ unsafe fn encode_loop<I: Isa, const ALL_BINARY: bool>(
             });
         }
         out.patch_be32_at(row_start + 1, msg_len as u32);
+        // SAFETY: `rows_written < max_rows`.
+        unsafe { out.record_row_end(rows_written) };
         rows_written += 1;
     }
 

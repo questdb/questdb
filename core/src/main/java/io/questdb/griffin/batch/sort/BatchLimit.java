@@ -355,6 +355,11 @@ final class BatchLimit implements BatchOperator {
     }
 
     @Override
+    public boolean isForwardSliceOnly() {
+        return keepRowCount == 0;
+    }
+
+    @Override
     public boolean isLimit() {
         return true;
     }

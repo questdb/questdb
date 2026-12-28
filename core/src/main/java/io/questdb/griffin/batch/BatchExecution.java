@@ -803,6 +803,7 @@ public final class BatchExecution implements QuietCloseable {
             }
             try {
                 resumeOpen(waitSink);
+                sink.onOpenSettled();
                 if (rows == 0) {
                     return ResultBatch.Status.READY;
                 }

@@ -566,8 +566,8 @@ public final class BatchRecord implements Record, QuietCloseable {
         assert addresses != null;
         hasStaticKeys = false;
         identityStep = 0;
-        // a deferred projection computes the values of its rows, see #at
-        final int count = batch != null && batch.deferredProjection == null ? batch.getColumnCount() : 0;
+        // a deferred projection computes the values of its rows, see #at; an encoded batch holds wire bytes, not raw columns
+        final int count = batch != null && batch.deferredProjection == null && batch.getEncodedBlock() == null ? batch.getColumnCount() : 0;
         if (addresses.length < count) {
             addresses = new long[count];
         }

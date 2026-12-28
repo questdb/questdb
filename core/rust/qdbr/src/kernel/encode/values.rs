@@ -44,16 +44,60 @@ pub struct BufWriter {
     ptr: *mut u8,
     cap: usize,
     pos: usize,
+    row_ends: *mut u32,
+    row_ends_base: u32,
 }
 
 impl BufWriter {
-    /// Creates a writer over `[ptr, ptr + cap)`.
+    /// Creates a writer over `[ptr, ptr + cap)` that also records each completed row's cumulative
+    /// end offset (`row_ends_base + pos`) into `row_ends` when `row_ends` is non-null.
     ///
     /// # Safety
-    /// When `cap > 0`, `ptr` points to `cap` writable bytes valid for the lifetime of the writer.
+    /// When `cap > 0`, `ptr` points to `cap` writable bytes. When `row_ends` is non-null, it
+    /// points to at least `max_rows` writable `u32` entries and `row_ends_base + cap <= i32::MAX`.
     #[inline(always)]
-    pub unsafe fn new(ptr: *mut u8, cap: usize) -> Self {
-        Self { ptr, cap, pos: 0 }
+    pub unsafe fn new(ptr: *mut u8, cap: usize, row_ends: *mut u32, row_ends_base: u32) -> Self {
+        Self { ptr, cap, pos: 0, row_ends, row_ends_base }
+    }
+
+    /// Records the cumulative byte end offset for completed row `row_idx` when row indexing is active.
+    ///
+    /// # Safety
+    /// `row_idx` must be `< max_rows` validated when constructing this writer.
+    #[inline(always)]
+    pub unsafe fn record_row_end(&mut self, row_idx: usize) {
+        if !self.row_ends.is_null() {
+            // SAFETY: caller guarantees `row_idx < max_rows` and `row_ends_base + pos <= i32::MAX`.
+            unsafe {
+                *self.row_ends.add(row_idx) = self.row_ends_base + self.pos as u32;
+            }
+        }
+    }
+
+    /// Records cumulative byte end offsets for `count` contiguous fixed-length rows starting at
+    /// `start_pos` in the output buffer.
+    ///
+    /// # Safety
+    /// `start_idx + count` must be `<= max_rows` validated when constructing this writer.
+    #[inline(always)]
+    pub unsafe fn record_fixed_row_ends(
+        &mut self,
+        start_idx: usize,
+        count: usize,
+        start_pos: usize,
+        row_len: usize,
+    ) {
+        if !self.row_ends.is_null() {
+            let mut end = self.row_ends_base + start_pos as u32;
+            let step = row_len as u32;
+            for r in 0..count {
+                end += step;
+                // SAFETY: caller guarantees `start_idx + r < max_rows` and `end <= i32::MAX`.
+                unsafe {
+                    *self.row_ends.add(start_idx + r) = end;
+                }
+            }
+        }
     }
 
     #[inline(always)]

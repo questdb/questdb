@@ -545,6 +545,16 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     public void setCursor(RecordCursor cursor) {
         this.cursor = cursor;
         resultBatch = ResultBatch.ofNetworkCursor(cursor);
+        if (resultBatch != null && httpConnectionContext.getChunkedResponse().getWriteAvailable() >= 0) {
+            resultBatch.enableParallelJson(
+                    recordCursorFactory.getMetadata(),
+                    columnSkewList,
+                    columnCount,
+                    quoteLargeNum,
+                    skip,
+                    stop
+            );
+        }
     }
 
     @TestOnly
@@ -931,10 +941,30 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         while (count < stop && resultBatch.ensureRows(
                 stop == Long.MAX_VALUE ? Long.MAX_VALUE : stop - count
         )) {
+            final int rows = (int) Math.min(stop - count, resultBatch.remaining());
+            if (resultBatch.hasEncodedBlock()) {
+                final int copied = resultBatch.copyEncodedBytes(
+                        rows,
+                        count == skip,
+                        response.getWriteAddress(),
+                        response.getWriteAvailable()
+                );
+                if (copied > 0) {
+                    response.advanceWritePtr(copied);
+                    response.bookmark();
+                }
+                if (!resultBatch.isEncodedSliceComplete()) {
+                    throw NoSpaceLeftInResponseBufferException.instance(1, response.getWriteAvailable(), 0);
+                }
+                final int written = resultBatch.consumeCompletedEncodedRows();
+                count += written;
+                counter.add(written);
+                httpConnectionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                continue;
+            }
             if (!resultBatch.canReadByColumn()) {
                 return;
             }
-            final int rows = (int) Math.min(stop - count, resultBatch.remaining());
             final BatchProtocolEncoder encoder = getBatchEncoder();
             final int status = encoder.encodeJson(
                     resultBatch,
@@ -967,6 +997,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 return;
             }
         }
+        if (count >= stop && countRows) {
+            resultBatch.disableParallelEncoding();
+        }
     }
 
     private void doNextRecordLoop(
@@ -977,6 +1010,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             doNextRecordBatch(response, columnCount);
         }
         if (doQueryNextRecord()) {
+            if (record == null) {
+                record = cursor.getRecord();
+            }
             doRecordFetchLoop(response, columnCount);
         } else {
             onResumeQuerySuffix(response, columnCount);
@@ -1017,6 +1053,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 final long nanos = nanosecondClock.getTicks();
                 final long size = cursor.size();
                 if (size < 0) {
+                    resultBatch.disableParallelEncoding();
                     while (resultBatch.ensureRows()) {
                         final int rows = resultBatch.remaining();
                         resultBatch.skip(rows);
@@ -1287,7 +1324,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             int columnCount
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         if (cursorHasRows) {
-            doRecordFetchLoop(response, columnCount);
+            if (resultBatch != null && record == null) {
+                doNextRecordLoop(response, columnCount);
+            } else {
+                doRecordFetchLoop(response, columnCount);
+            }
         } else {
             onResumeQuerySuffix(response, columnCount);
         }
@@ -1481,7 +1522,20 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 resultBatch.skip(rows);
                 counter.add(rows);
             }
-            cursorHasRows = resultBatch.advanceRow();
+            if (resultBatch.ensureRows(1)) {
+                if (resultBatch.hasEncodedBlock()) {
+                    cursorHasRows = true;
+                    count = counter.get();
+                    columnIndex = 0;
+                    columnValueFullySent = true;
+                    record = null;
+                    return;
+                }
+                resultBatch.nextRow();
+                cursorHasRows = true;
+            } else {
+                cursorHasRows = false;
+            }
         } else {
             while (counter.get() < skip && cursor.hasNext()) {
                 counter.inc();

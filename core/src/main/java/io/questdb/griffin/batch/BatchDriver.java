@@ -137,6 +137,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     // the windows whose pages the driver waited for, and the most pages it reserved for a window, in this execution
     private long pageWaits;
     private BatchLease pending;
+    // per-driver protocol encoder when parallel driver-side encoding is enabled, null otherwise
+    private @Nullable DriverProtocolEncoder protocolEncoder;
     // the decompressed pages the driver reserved in its tracker for the windows of its morsel, see admitPages
     private long reservedPageBytes;
     private long reservedPagePeak;
@@ -172,6 +174,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         spare = null;
         failure = Misc.freeBestEffort(failure, stageOutputs);
         failure = Misc.freeBestEffort(failure, windowCopier);
+        failure = Misc.freeBestEffort(failure, protocolEncoder);
+        protocolEncoder = null;
         failure = Misc.freeBestEffort(failure, circuitBreaker);
         circuitBreaker = null;
         CairoException.rethrowCleanupFailure(failure);
@@ -293,6 +297,17 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
 
     WindowCopier getWindowCopier() {
         return windowCopier;
+    }
+
+    boolean tryEncodeLease(BatchView result, BatchLease lease) {
+        final ParallelEncodeContext ctx = segment.getDelivery().getParallelEncodeContext();
+        if (ctx == null || !ctx.isActive()) {
+            return false;
+        }
+        if (protocolEncoder == null) {
+            protocolEncoder = new DriverProtocolEncoder();
+        }
+        return protocolEncoder.tryEncode(ctx, result, lease, memoryTracker);
     }
 
     boolean isRunning() {
@@ -1185,6 +1200,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         if (isWindowCopierOpen) {
             isWindowCopierOpen = false;
             windowCopier.release();
+        }
+        if (protocolEncoder != null) {
+            failure = protocolEncoder.release(failure);
         }
         isMorselOpen = false;
         isParkedWithPages = false;

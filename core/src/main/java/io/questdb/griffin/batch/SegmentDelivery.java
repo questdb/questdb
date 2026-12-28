@@ -169,6 +169,14 @@ public interface SegmentDelivery {
     int getBatchWriterCount();
 
     /**
+     * The parallel protocol encoding context attached to this delivery, or null when this delivery
+     * does not support parallel driver-side protocol encoding.
+     */
+    default @Nullable ParallelEncodeContext getParallelEncodeContext() {
+        return null;
+    }
+
+    /**
      * Whether the first failure of a driver to arrive fails the execution at once, as the consumer reads the rows in any
      * order; otherwise the consumer raises the failure of a morsel once it reaches the morsel.
      */

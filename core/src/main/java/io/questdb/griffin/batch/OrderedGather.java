@@ -72,6 +72,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     // the distinct owners of the storage the queued and borrowed leases read, each tagged with the ordinal of the slot
     // charged for its capacity
     private final OwnerTally owners = new OwnerTally();
+    private final ParallelEncodeContext parallelEncode = new ParallelEncodeContext();
     private final ParkedPageEvictor pageEvictor;
     private final MorselScheduler scheduler;
     private final ObjList<Slot> slots;
@@ -316,6 +317,11 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     @Override
     public int getBatchWriterCount() {
         return driverCount + 1;
+    }
+
+    @Override
+    public ParallelEncodeContext getParallelEncodeContext() {
+        return parallelEncode;
     }
 
     /**
@@ -615,7 +621,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         } finally {
             wakeCapacityWaiters(released);
         }
-        return leaseDrainer.returnReleased(failure, true);
+        return parallelEncode.release(leaseDrainer.returnReleased(failure, true));
     }
 
     /**
@@ -623,6 +629,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      */
     @Override
     public void stop() {
+        parallelEncode.disable();
         QueryBudget released = null;
         try {
             synchronized (this) {
@@ -719,6 +726,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         truncateWaiters(0);
         headWaiters.clear();
         pageEvictor.clear();
+        parallelEncode.reset(tracker, driverCount);
         if (tracker != null && tracker.hasLimit()) {
             tracker.getBudget().register(aheadAccount);
         }

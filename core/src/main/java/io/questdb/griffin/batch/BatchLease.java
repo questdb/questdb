@@ -72,10 +72,15 @@ public final class BatchLease implements QuietCloseable, Consumer<BatchView> {
             }
             rowError.clear();
             rowError.setError(error.buildException());
+            view.clearEncodedBlock();
             view.setRowCount(0);
             view.setRowError(rowError);
             return;
         }
+        if (driver != null && driver.tryEncodeLease(result, this)) {
+            return;
+        }
+        view.clearEncodedBlock();
         for (int i = 0, n = view.getColumnCount(); i < n; i++) {
             view.getColumn(i).copyFrom(result.getColumn(i));
         }
@@ -86,6 +91,19 @@ public final class BatchLease implements QuietCloseable, Consumer<BatchView> {
         } else {
             view.retainColumns(this);
         }
+    }
+
+    /**
+     * Takes ownership of a driver-encoded {@link EncodedBlock} whose initial reference (refcount = 1)
+     * belongs to this lease, dropping raw column references so source windows and stage buffers can
+     * be reused immediately.
+     */
+    void adoptEncodedBlock(EncodedBlock block, int rowCount) {
+        assert owners.size() == 0;
+        owners.checkCapacity(owners.size() + 1);
+        view.clearViews();
+        view.setEncodedBlock(block, rowCount);
+        owners.add(block);
     }
 
     int getOrdinal() {

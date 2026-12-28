@@ -28,8 +28,8 @@ use crate::kernel::boundary::{
     assert_layout, live_mut, non_negative, read, slice_at, slice_at_mut,
 };
 use crate::kernel::encode::{
-    encode_batch, EncodeColSpec, EncodeOptions, EncodeStatus, Format, FLAG_HAS_PRECEDING_ROW,
-    FLAG_QUOTE_LARGE_NUM,
+    encode_batch_indexed, EncodeColSpec, EncodeOptions, EncodeStatus, Format,
+    FLAG_HAS_PRECEDING_ROW, FLAG_QUOTE_LARGE_NUM,
 };
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::input::ColumnDesc;
@@ -91,6 +91,55 @@ pub unsafe extern "C" fn qdb_encode_batch(
                 max_rows,
                 out_buf,
                 out_cap,
+                std::ptr::null_mut(),
+                0,
+                false,
+                out_result,
+            )
+        }
+    })
+}
+
+/// Encodes up to `max_rows` starting at `start_row` into `[out_buf, out_buf + out_cap)` and
+/// records each completed row's cumulative byte end offset (`row_ends_base + pos`) into
+/// `out_row_ends[0..rows_written)`.
+///
+/// # Safety
+/// All pointers must reference valid memory for their stated counts and sizes for the
+/// duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn qdb_encode_batch_indexed(
+    columns: *const ColumnDesc,
+    column_count: i32,
+    col_specs: *const EncodeColSpec,
+    spec_count: i32,
+    format: i32,
+    flags: i32,
+    start_row: i32,
+    max_rows: i32,
+    out_buf: *mut u8,
+    out_cap: i64,
+    out_row_ends: *mut u32,
+    row_ends_base: i32,
+    out_result: *mut EncodeResultDesc,
+) -> i64 {
+    read("native encode indexed", || {
+        // SAFETY: validated inside `encode_ffi`.
+        unsafe {
+            encode_ffi(
+                columns,
+                column_count,
+                col_specs,
+                spec_count,
+                format,
+                flags,
+                start_row,
+                max_rows,
+                out_buf,
+                out_cap,
+                out_row_ends,
+                row_ends_base,
+                true,
                 out_result,
             )
         }
@@ -109,6 +158,9 @@ unsafe fn encode_ffi(
     max_rows: i32,
     out_buf: *mut u8,
     out_cap: i64,
+    out_row_ends: *mut u32,
+    row_ends_base: i32,
+    is_indexed: bool,
     out_result: *mut EncodeResultDesc,
 ) -> KernelResult<()> {
     let col_count = usize::try_from(non_negative(column_count as i64, "column_count")?)
@@ -121,6 +173,8 @@ unsafe fn encode_ffi(
         .map_err(|_| KernelError::invalid("max_rows overflows usize"))?;
     let out_cap = usize::try_from(non_negative(out_cap, "out_cap")?)
         .map_err(|_| KernelError::invalid("out_cap overflows usize"))?;
+    let base = u32::try_from(non_negative(row_ends_base as i64, "row_ends_base")?)
+        .map_err(|_| KernelError::invalid("row_ends_base overflows u32"))?;
 
     let fmt = Format::from_code(format)?;
     let delimiter = ((flags >> 8) & 0xFF) as u8;
@@ -135,9 +189,18 @@ unsafe fn encode_ffi(
     let cols = unsafe { slice_at(columns, col_count, "columns") }?;
     let specs = unsafe { slice_at(col_specs, spec_count, "col_specs") }?;
     let out = unsafe { slice_at_mut(out_buf, out_cap, "out_buf") }?;
+    let row_ends = if is_indexed {
+        Some((
+            unsafe { slice_at_mut(out_row_ends, max_rows, "out_row_ends") }?,
+            base,
+        ))
+    } else {
+        None
+    };
     let result = unsafe { live_mut(out_result, "out_result") }?;
 
-    let outcome = unsafe { encode_batch(cols, specs, options, start_row, max_rows, out)? };
+    let outcome =
+        unsafe { encode_batch_indexed(cols, specs, options, start_row, max_rows, out, row_ends)? };
     result.rows_written = outcome.rows_written as i32;
     result.status = match outcome.status {
         EncodeStatus::Ok => 0,

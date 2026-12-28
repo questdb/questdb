@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.DelegatingRecord;
@@ -36,9 +37,13 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.BitSet;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
@@ -52,15 +57,33 @@ import java.util.function.Consumer;
  * that close alone ends the execution: it releases the pipeline, unregisters the query and returns its memory tracker.
  */
 public final class ResultBatch extends SubqueryRows implements Consumer<BatchView> {
+    private static final IntList EMPTY_INT_LIST = new IntList(0);
+    private static final long PARALLEL_ENCODE_MIN_ROWS = 4L * BatchRuntime.BATCH_ROW_COUNT;
+
     private final Output output;
     private final Source source;
     private final TaskWait.Sink waitSink;
+    private @Nullable EncodedBlock activeEncodedBlock;
+    private @Nullable ParallelEncodeContext attachedParallelEncode;
     private BatchView batch;
     private long batchSeq;
+    private long encodedSliceByteEnd;
+    private long encodedSliceBytePos;
+    private int encodedSliceRows;
     private RuntimeException failure;
-    private Status status;
+    private boolean isParallelConfigured;
+    private boolean isPendingParallelAttach;
+    private boolean isPendingQuoteLargeNum;
     private int nextRow;
+    private int pendingColumnCount;
+    private char pendingCsvDelimiter;
+    private int pendingFormat;
+    private int pendingFormatCodeCount;
+    private @Nullable BitSet pendingFormatCodes;
+    private @Nullable RecordMetadata pendingMetadata;
+    private @Nullable IntList pendingSkewList;
     private int rowCount;
+    private Status status;
 
     private ResultBatch(Source source, Output output, @Nullable TaskWait.Sink waitSink) {
         this.waitSink = waitSink;
@@ -99,6 +122,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         batchSeq++;
         rowCount = batch.getRowCount();
         nextRow = 0;
+        clearActiveEncodedSlice();
     }
 
     /** Moves to the next row for a consumer that reads row by row and may stop at any of them, see {@link Source#pollResult}. */
@@ -111,7 +135,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     }
 
     public long contiguousAddress(int column, int shift) {
-        if (!output.hasDirectColumns || batch.deferredProjection != null) {
+        if (!output.hasDirectColumns || batch.getEncodedBlock() != null || batch.deferredProjection != null) {
             return 0;
         }
         final long address = batch.getColumn(column).contiguousAddress(shift);
@@ -126,7 +150,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     }
 
     public @Nullable ColumnView denseColumn(int index) {
-        if (!output.hasDirectColumns || batch.deferredProjection != null) {
+        if (!output.hasDirectColumns || batch.getEncodedBlock() != null || batch.deferredProjection != null) {
             return null;
         }
         final ColumnView column = batch.getColumn(index);
@@ -135,12 +159,188 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
 
     /** The column {@code index} of the batch with the mapping of its rows, or null where the batch is no set of columns. */
     public @Nullable ColumnView mappedColumn(int index) {
-        return output.hasDirectColumns && batch.deferredProjection == null ? batch.getColumn(index) : null;
+        return output.hasDirectColumns && batch.getEncodedBlock() == null && batch.deferredProjection == null ? batch.getColumn(index) : null;
     }
 
     /** Whether the current output can be read by column without changing the order of evaluation or row errors. */
     public boolean canReadByColumn() {
-        return output.hasDirectColumns && batch.deferredProjection == null && !batch.hasRowErrors();
+        return output.hasDirectColumns && batch.getEncodedBlock() == null && batch.deferredProjection == null && !batch.hasRowErrors();
+    }
+
+    /**
+     * Completes an active pre-encoded byte slice, advancing {@link #nextRow} and returning the
+     * exact number of rows emitted by that slice.
+     */
+    public int consumeCompletedEncodedRows() {
+        assert isEncodedSliceComplete();
+        final int rows = encodedSliceRows;
+        nextRow += rows;
+        clearActiveEncodedSlice();
+        return rows;
+    }
+
+    /**
+     * Begins or resumes copying pre-encoded wire bytes for up to {@code maxRows} from the current
+     * batch into {@code [dstAddr, dstAddr + dstCap)}.
+     * <p>
+     * When {@code isSkipFirstByte} is true and a new slice begins, skips byte 0 of the slice
+     * (used by HTTP JSON to strip the leading comma before the first row in {@code dataset}).
+     */
+    public int copyEncodedBytes(int maxRows, boolean isSkipFirstByte, long dstAddr, long dstCap) {
+        assert maxRows > 0 && dstCap >= 0;
+        if (dstCap <= 0) {
+            return 0;
+        }
+        final EncodedBlock block;
+        if (activeEncodedBlock != null) {
+            block = activeEncodedBlock;
+        } else {
+            block = batch.getEncodedBlock();
+            assert block != null;
+            final int rows = Math.min(maxRows, remaining());
+            final int rowLo = batch.getEncodedRowOffset() + nextRow;
+            final int rowHi = rowLo + rows;
+            long start = block.rowStartOffset(rowLo);
+            final long end = block.rowEndOffset(rowHi - 1);
+            if (isSkipFirstByte) {
+                assert start < end && Unsafe.getByte(block.getDataAddress() + start) == ',';
+                start++;
+            }
+            activeEncodedBlock = block;
+            encodedSliceRows = rows;
+            encodedSliceBytePos = start;
+            encodedSliceByteEnd = end;
+        }
+        final long remainingBytes = encodedSliceByteEnd - encodedSliceBytePos;
+        if (remainingBytes <= 0) {
+            return 0;
+        }
+        final int toCopy = (int) Math.min(remainingBytes, Math.min(dstCap, Integer.MAX_VALUE));
+        Vect.memcpy(dstAddr, block.getDataAddress() + encodedSliceBytePos, toCopy);
+        encodedSliceBytePos += toCopy;
+        return toCopy;
+    }
+
+    /**
+     * Stops parallel drivers from pre-encoding further batches (for example when counting
+     * remaining rows after an HTTP LIMIT stop).
+     */
+    public void disableParallelEncoding() {
+        isPendingParallelAttach = false;
+        pendingMetadata = null;
+        pendingSkewList = null;
+        pendingFormatCodes = null;
+        if (attachedParallelEncode != null) {
+            attachedParallelEncode.disable();
+        }
+    }
+
+    /**
+     * Enables parallel driver-side CSV block encoding when this cursor runs on multiple drivers
+     * and the target row range warrants parallel setup.
+     */
+    public void enableParallelCsv(RecordMetadata metadata, char delimiter, long skip, long stop) {
+        if (isParallelConfigured || batchSeq > 0) {
+            return;
+        }
+        isParallelConfigured = true;
+        if (stop != Long.MAX_VALUE && stop - skip <= PARALLEL_ENCODE_MIN_ROWS) {
+            return;
+        }
+        if (source.isOpenPending()) {
+            pendingFormat = NativeEncode.FORMAT_CSV;
+            pendingMetadata = metadata;
+            pendingCsvDelimiter = delimiter;
+            isPendingParallelAttach = true;
+            return;
+        }
+        attachParallelCsv(metadata, delimiter);
+    }
+
+    /**
+     * Enables parallel driver-side HTTP JSON block encoding when this cursor runs on multiple
+     * drivers and the target row range warrants parallel setup.
+     */
+    public void enableParallelJson(
+            RecordMetadata metadata,
+            IntList columnSkewList,
+            int columnCount,
+            boolean isQuoteLargeNum,
+            long skip,
+            long stop
+    ) {
+        if (isParallelConfigured || batchSeq > 0) {
+            return;
+        }
+        isParallelConfigured = true;
+        if (stop != Long.MAX_VALUE && stop - skip <= PARALLEL_ENCODE_MIN_ROWS) {
+            return;
+        }
+        if (source.isOpenPending()) {
+            pendingFormat = NativeEncode.FORMAT_JSON;
+            pendingMetadata = metadata;
+            pendingColumnCount = columnCount;
+            isPendingQuoteLargeNum = isQuoteLargeNum;
+            if (columnSkewList.size() > 0) {
+                pendingSkewList = new IntList(columnSkewList.size());
+                pendingSkewList.addAll(columnSkewList);
+            } else {
+                pendingSkewList = null;
+            }
+            isPendingParallelAttach = true;
+            return;
+        }
+        attachParallelJson(metadata, columnSkewList, columnCount, isQuoteLargeNum);
+    }
+
+    /**
+     * Enables parallel driver-side PGWire DataRow block encoding when this cursor runs on
+     * multiple drivers and the query row bound warrants parallel setup.
+     */
+    public void enableParallelPg(
+            RecordMetadata metadata,
+            int columnCount,
+            int formatCodeCount,
+            @Nullable BitSet formatCodes
+    ) {
+        if (isParallelConfigured || batchSeq > 0) {
+            return;
+        }
+        isParallelConfigured = true;
+        if (source.isOpenPending()) {
+            pendingFormat = NativeEncode.FORMAT_PG;
+            pendingMetadata = metadata;
+            pendingColumnCount = columnCount;
+            pendingFormatCodeCount = formatCodeCount;
+            if (formatCodes != null && formatCodeCount > 0) {
+                pendingFormatCodes = new BitSet();
+                for (int i = 0; i < formatCodeCount; i++) {
+                    if (formatCodes.get(i)) {
+                        pendingFormatCodes.set(i);
+                    }
+                }
+            } else {
+                pendingFormatCodes = null;
+            }
+            isPendingParallelAttach = true;
+            return;
+        }
+        attachParallelPg(metadata, columnCount, formatCodeCount, formatCodes);
+    }
+
+    /** Whether the current batch carries driver-encoded wire bytes with remaining unconsumed rows. */
+    public boolean hasEncodedBlock() {
+        return batch != null && batch.getEncodedBlock() != null && remaining() > 0;
+    }
+
+    /** Whether the active pre-encoded slice has finished copying all its bytes into the output buffer. */
+    public boolean isEncodedSliceComplete() {
+        return activeEncodedBlock != null && encodedSliceBytePos >= encodedSliceByteEnd;
+    }
+
+    /** Returns whether parallel driver-side block encoding is active for this execution. */
+    public boolean isParallelEncodeEnabled() {
+        return attachedParallelEncode != null && attachedParallelEncode.isActive();
     }
 
     public @Nullable TableScan getProjectionScan() {
@@ -166,7 +366,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
      * are evaluated as they are read. A column can publish another dictionary in every batch.
      */
     public @Nullable SymbolTable getSymbolTable(int column) {
-        if (!output.hasDirectColumns || batch.deferredProjection != null) {
+        if (!output.hasDirectColumns || batch.getEncodedBlock() != null || batch.deferredProjection != null) {
             return null;
         }
         return batch.getColumn(column).getSymbolTable();
@@ -196,6 +396,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public Status failed(RuntimeException failure) {
         this.failure = failure;
         rowCount = nextRow = 0;
+        clearActiveEncodedSlice();
         return Status.FAILED;
     }
 
@@ -282,8 +483,102 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     }
 
     public void skip(int count) {
+        assert activeEncodedBlock == null : "cannot skip rows mid-encoded slice";
         assert count >= 0 && count <= remaining();
         nextRow += count;
+    }
+
+    void onOpenSettled() {
+        if (!isPendingParallelAttach) {
+            return;
+        }
+        isPendingParallelAttach = false;
+        final RecordMetadata metadata = pendingMetadata;
+        final IntList skewList = pendingSkewList;
+        final BitSet formatCodes = pendingFormatCodes;
+        pendingMetadata = null;
+        pendingSkewList = null;
+        pendingFormatCodes = null;
+        if (metadata == null) {
+            return;
+        }
+        switch (pendingFormat) {
+            case NativeEncode.FORMAT_CSV -> attachParallelCsv(metadata, pendingCsvDelimiter);
+            case NativeEncode.FORMAT_JSON -> attachParallelJson(
+                    metadata,
+                    skewList != null ? skewList : EMPTY_INT_LIST,
+                    pendingColumnCount,
+                    isPendingQuoteLargeNum
+            );
+            case NativeEncode.FORMAT_PG -> attachParallelPg(
+                    metadata,
+                    pendingColumnCount,
+                    pendingFormatCodeCount,
+                    formatCodes
+            );
+            default -> {
+            }
+        }
+    }
+
+    private void attachParallelCsv(RecordMetadata metadata, char delimiter) {
+        final ParallelEncodeContext ctx = findParallelEncodeContext();
+        if (ctx != null && ctx.configureCsv(metadata, delimiter)) {
+            attachedParallelEncode = ctx;
+        }
+    }
+
+    private void attachParallelJson(
+            RecordMetadata metadata,
+            IntList columnSkewList,
+            int columnCount,
+            boolean isQuoteLargeNum
+    ) {
+        final ParallelEncodeContext ctx = findParallelEncodeContext();
+        if (ctx != null && ctx.configureJson(metadata, columnSkewList, columnCount, isQuoteLargeNum)) {
+            attachedParallelEncode = ctx;
+        }
+    }
+
+    private void attachParallelPg(
+            RecordMetadata metadata,
+            int columnCount,
+            int formatCodeCount,
+            @Nullable BitSet formatCodes
+    ) {
+        final ParallelEncodeContext ctx = findParallelEncodeContext();
+        if (ctx != null && ctx.configurePg(metadata, columnCount, formatCodeCount, formatCodes)) {
+            attachedParallelEncode = ctx;
+        }
+    }
+
+    private void clearActiveEncodedSlice() {
+        activeEncodedBlock = null;
+        encodedSliceRows = 0;
+        encodedSliceBytePos = 0;
+        encodedSliceByteEnd = 0;
+    }
+
+    private @Nullable ParallelEncodeContext findParallelEncodeContext() {
+        if (!output.hasDirectColumns) {
+            return null;
+        }
+        final BatchPipeline pipeline = output.pipeline;
+        if (!(pipeline.source instanceof DriverSegment segment)) {
+            return null;
+        }
+        final int opCount = pipeline.operators.size();
+        if (opCount > 1 || (opCount == 1 && !pipeline.operators.getQuick(0).isForwardSliceOnly())) {
+            return null;
+        }
+        if (segment.getActiveDriverCount() <= 1 || segment.isAloneOpen() || segment.isSingleFrame()) {
+            return null;
+        }
+        final long bound = pipeline.rowBound();
+        if (bound >= 0 && bound <= PARALLEL_ENCODE_MIN_ROWS) {
+            return null;
+        }
+        return segment.getDelivery().getParallelEncodeContext();
     }
 
     BatchView currentBatch() {
@@ -465,8 +760,9 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         final void of(@Nullable BatchView batch) {
             this.batch = batch;
             if (record != null) {
-                record.of(batch);
-                if (batch == null && deferred != null) {
+                final BatchView recordBatch = batch != null && batch.getEncodedBlock() != null ? null : batch;
+                record.of(recordBatch);
+                if (recordBatch == null && deferred != null) {
                     deferred.of(null);
                 }
             }

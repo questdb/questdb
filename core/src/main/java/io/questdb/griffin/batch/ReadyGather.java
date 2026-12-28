@@ -62,6 +62,7 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
     // the storage owners the batches that the consumer has not returned read, each tagged with its driver
     private OwnerTally owners;
     private ParkedPageEvictor pageEvictor;
+    private @Nullable ParallelEncodeContext parallelEncode;
     private ArrayDeque<BatchLease> ready;
     // whether the last take found every morsel delivered
     private boolean isEnded;
@@ -117,6 +118,12 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
         Arrays.fill(heldLeases, 0);
         Arrays.fill(ordinals, -1);
         pageEvictor.clear();
+        if (driverCount > 1) {
+            if (parallelEncode == null) {
+                parallelEncode = new ParallelEncodeContext();
+            }
+            parallelEncode.reset(tracker, driverCount);
+        }
         if (tracker != null && tracker.hasLimit()) {
             tracker.getBudget().register(evictorAccount);
         }
@@ -135,6 +142,11 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
     @Override
     public synchronized boolean reparkAfterPageEviction(BatchDriver driver) {
         return pageEvictor.reparkAfterPageEviction(driver, isStopped);
+    }
+
+    @Override
+    public @Nullable ParallelEncodeContext getParallelEncodeContext() {
+        return driverCount > 1 ? parallelEncode : null;
     }
 
     @Override
@@ -210,11 +222,15 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
             }
             clearTracker();
         }
-        return leaseDrainer.returnReleased(failure, true);
+        failure = leaseDrainer.returnReleased(failure, true);
+        return parallelEncode != null ? parallelEncode.release(failure) : failure;
     }
 
     @Override
     public void stop() {
+        if (parallelEncode != null) {
+            parallelEncode.disable();
+        }
         synchronized (this) {
             isStopped = true;
             parkedCount = 0;

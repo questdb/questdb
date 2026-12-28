@@ -2563,19 +2563,48 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 sqlExecutionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
                 cursor.setDeliveryPaused(false);
             }
-            final Record record = cursor.getRecord();
             if (outResendCursorRecord) {
-                outRecord(sqlExecutionContext, utf8Sink, record, columnCount);
+                outRecord(sqlExecutionContext, utf8Sink, cursor.getRecord(), columnCount);
                 recordStartAddress = utf8Sink.getSendBufferPtr();
             }
 
             if (resultBatch != null) {
                 final RecordMetadata metadata = factory.getMetadata();
+                if (utf8Sink.getSendBufferRemaining() >= 0) {
+                    resultBatch.enableParallelPg(
+                            metadata,
+                            columnCount,
+                            msgBindSelectFormatCodeCount,
+                            msgBindSelectFormatCodes
+                    );
+                }
                 while (sqlReturnRowCount < sqlReturnRowCountToBeSent && resultBatch.ensureRows(
                         sqlReturnRowCountToBeSent == Long.MAX_VALUE ? Long.MAX_VALUE : sqlReturnRowCountToBeSent - sqlReturnRowCount
                 )) {
                     final int rows = (int) Math.min(sqlReturnRowCountToBeSent - sqlReturnRowCount, resultBatch.remaining());
                     final long remaining = utf8Sink.getSendBufferRemaining();
+                    if (resultBatch.hasEncodedBlock() && remaining >= 0) {
+                        final int copied = resultBatch.copyEncodedBytes(
+                                rows,
+                                false,
+                                utf8Sink.getSendBufferPtr(),
+                                remaining
+                        );
+                        if (copied > 0) {
+                            utf8Sink.bump(copied);
+                            utf8Sink.bookmark();
+                            recordStartAddress = utf8Sink.getSendBufferPtr();
+                        }
+                        if (!resultBatch.isEncodedSliceComplete()) {
+                            outResendRecordHeader = false;
+                            throw NoSpaceLeftInResponseBufferException.instance(1, utf8Sink.getSendBufferRemaining(), utf8Sink.getSendBufferSize());
+                        }
+                        outResendRecordHeader = true;
+                        final int written = resultBatch.consumeCompletedEncodedRows();
+                        sqlReturnRowCount += written;
+                        sqlExecutionContext.getCircuitBreaker().statefulThrowExceptionIfTripped();
+                        continue;
+                    }
                     if (resultBatch.canReadByColumn() && remaining >= 0) {
                         final BatchProtocolEncoder encoder = getBatchEncoder();
                         final int status = encoder.encodePg(
@@ -2619,6 +2648,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     }
                 }
             } else {
+                final Record record = cursor.getRecord();
                 while (sqlReturnRowCount < sqlReturnRowCountToBeSent && cursor.hasNext()) {
                     outResendCursorRecord = true;
                     outResendRecordHeader = true;

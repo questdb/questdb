@@ -90,6 +90,24 @@ public final class NativeEncode {
             ValueLayout.JAVA_LONG  // out_result
     );
 
+    private static final MethodHandle ENCODE_BATCH_INDEXED = NativeCalls.bind(
+            "qdb_encode_batch_indexed",
+            ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, // columns
+            ValueLayout.JAVA_INT,  // column_count
+            ValueLayout.JAVA_LONG, // col_specs
+            ValueLayout.JAVA_INT,  // spec_count
+            ValueLayout.JAVA_INT,  // format
+            ValueLayout.JAVA_INT,  // flags
+            ValueLayout.JAVA_INT,  // start_row
+            ValueLayout.JAVA_INT,  // max_rows
+            ValueLayout.JAVA_LONG, // out_buf
+            ValueLayout.JAVA_LONG, // out_cap
+            ValueLayout.JAVA_LONG, // out_row_ends
+            ValueLayout.JAVA_INT,  // row_ends_base
+            ValueLayout.JAVA_LONG  // out_result
+    );
+
     private NativeEncode() {
     }
 
@@ -127,6 +145,47 @@ public final class NativeEncode {
                     maxRows,
                     outBuf,
                     outCap,
+                    outResult
+            ));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Encodes up to {@code maxRows} starting at {@code startRow} into {@code [outBuf, outBuf + outCap)}
+     * and records each completed row's cumulative byte end offset ({@code rowEndsBase + pos}) into
+     * {@code outRowEnds[0..rowsWritten)}.
+     */
+    public static void encodeBatchIndexed(
+            long columns,
+            int columnCount,
+            long colSpecs,
+            int specCount,
+            int format,
+            int flags,
+            int startRow,
+            int maxRows,
+            long outBuf,
+            long outCap,
+            long outRowEnds,
+            int rowEndsBase,
+            long outResult
+    ) {
+        try {
+            NativeCalls.check((long) ENCODE_BATCH_INDEXED.invokeExact(
+                    columns,
+                    columnCount,
+                    colSpecs,
+                    specCount,
+                    format,
+                    flags,
+                    startRow,
+                    maxRows,
+                    outBuf,
+                    outCap,
+                    outRowEnds,
+                    rowEndsBase,
                     outResult
             ));
         } catch (Throwable th) {

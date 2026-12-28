@@ -1458,3 +1458,488 @@ fn test_hostile_descriptors_rejected_without_ub() {
     assert_eq!(res.status, EncodeStatus::Fallback);
     assert_eq!(res.rows_written, 0);
 }
+
+#[test]
+fn test_encode_batch_indexed_row_ends_all_formats_and_resume() {
+    use crate::kernel::encode::encode_batch_indexed;
+
+    let ints: [i32; 70] = std::array::from_fn(|i| (i as i32) * 11 - 35);
+    let longs: [i64; 70] = std::array::from_fn(|i| (i as i64) * 1000 + 7);
+    let cols = [
+        fixed_col(SqlType::INT, &ints),
+        fixed_col(SqlType::LONG, &longs),
+    ];
+
+    // 1. CSV row_ends with split buffer resume.
+    let specs = [
+        EncodeColSpec { col_index: 0, flags: 0 },
+        EncodeColSpec { col_index: 1, flags: 0 },
+    ];
+    let csv_opts = EncodeOptions {
+        format: Format::Csv,
+        is_quote_large_num: false,
+        has_preceding_row: false,
+        csv_delimiter: b',',
+    };
+    let mut csv_buf = vec![0u8; 4096];
+    let mut csv_ends = vec![0u32; 70];
+    let r1 = unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            csv_opts,
+            0,
+            70,
+            &mut csv_buf[..80],
+            Some((&mut csv_ends[..], 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(r1.status, EncodeStatus::BufferFull);
+    assert!(r1.rows_written > 0 && r1.rows_written < 70);
+    let r2 = unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            csv_opts,
+            r1.rows_written,
+            70 - r1.rows_written,
+            &mut csv_buf[r1.bytes_written..],
+            Some((&mut csv_ends[r1.rows_written..], r1.bytes_written as u32)),
+        )
+    }
+    .unwrap();
+    assert_eq!(r2.status, EncodeStatus::Ok);
+    assert_eq!(r1.rows_written + r2.rows_written, 70);
+    let total_csv = r1.bytes_written + r2.bytes_written;
+    assert_eq!(csv_ends[69] as usize, total_csv);
+    for i in 0..70 {
+        let lo = if i == 0 { 0 } else { csv_ends[i - 1] as usize };
+        let hi = csv_ends[i] as usize;
+        let expected = format!("{},{}\r\n", ints[i], longs[i]);
+        assert_eq!(&csv_buf[lo..hi], expected.as_bytes());
+    }
+
+    // 2. JSON with has_preceding_row = true: every row begins with `,[`.
+    let json_opts = EncodeOptions {
+        format: Format::Json,
+        is_quote_large_num: false,
+        has_preceding_row: true,
+        csv_delimiter: b',',
+    };
+    let mut json_buf = vec![0u8; 4096];
+    let mut json_ends = vec![0u32; 70];
+    let rj = unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            json_opts,
+            0,
+            70,
+            &mut json_buf,
+            Some((&mut json_ends, 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rj.status, EncodeStatus::Ok);
+    assert_eq!(json_ends[69] as usize, rj.bytes_written);
+    for i in 0..70 {
+        let lo = if i == 0 { 0 } else { json_ends[i - 1] as usize };
+        let hi = json_ends[i] as usize;
+        let expected = format!(",[{},{}]", ints[i], longs[i]);
+        assert_eq!(&json_buf[lo..hi], expected.as_bytes());
+    }
+
+    // 3. PG binary (Stage 2A fixed-width 64-row SIMD block + 6-row tail) and PG text.
+    let bin_specs = [
+        EncodeColSpec { col_index: 0, flags: COL_FLAG_PG_BINARY },
+        EncodeColSpec { col_index: 1, flags: COL_FLAG_PG_BINARY },
+    ];
+    let pg_opts = EncodeOptions {
+        format: Format::Pg,
+        is_quote_large_num: false,
+        has_preceding_row: false,
+        csv_delimiter: b',',
+    };
+    let mut pg_bin_buf = vec![0u8; 4096];
+    let mut pg_bin_ends = vec![0u32; 70];
+    // Split mid-SIMD-block at 300 bytes to verify Stage 2A partial resume + base offset.
+    let rb1 = unsafe {
+        encode_batch_indexed(
+            &cols,
+            &bin_specs,
+            pg_opts,
+            0,
+            70,
+            &mut pg_bin_buf[..300],
+            Some((&mut pg_bin_ends, 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rb1.status, EncodeStatus::BufferFull);
+    assert!(rb1.rows_written > 0 && rb1.rows_written < 70);
+    let rb2 = unsafe {
+        encode_batch_indexed(
+            &cols,
+            &bin_specs,
+            pg_opts,
+            rb1.rows_written,
+            70 - rb1.rows_written,
+            &mut pg_bin_buf[rb1.bytes_written..],
+            Some((
+                &mut pg_bin_ends[rb1.rows_written..],
+                rb1.bytes_written as u32,
+            )),
+        )
+    }
+    .unwrap();
+    assert_eq!(rb2.status, EncodeStatus::Ok);
+    assert_eq!(rb1.rows_written + rb2.rows_written, 70);
+    // Each row is 7 (header) + 8 (int) + 12 (long) = 27 bytes.
+    for i in 0..70 {
+        let lo = if i == 0 {
+            0
+        } else {
+            pg_bin_ends[i - 1] as usize
+        };
+        let hi = pg_bin_ends[i] as usize;
+        assert_eq!(hi - lo, 27);
+        assert_eq!(pg_bin_buf[lo], b'D');
+    }
+
+    // PG text.
+    let mut pg_txt_buf = vec![0u8; 4096];
+    let mut pg_txt_ends = vec![0u32; 70];
+    let rt = unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            pg_opts,
+            0,
+            70,
+            &mut pg_txt_buf,
+            Some((&mut pg_txt_ends, 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rt.status, EncodeStatus::Ok);
+    assert_eq!(pg_txt_ends[69] as usize, rt.bytes_written);
+    for i in 0..70 {
+        let lo = if i == 0 {
+            0
+        } else {
+            pg_txt_ends[i - 1] as usize
+        };
+        let hi = pg_txt_ends[i] as usize;
+        assert_eq!(pg_txt_buf[lo], b'D');
+        let msg_len = u32::from_be_bytes(pg_txt_buf[lo + 1..lo + 5].try_into().unwrap()) as usize;
+        assert_eq!(hi - lo, msg_len + 1);
+    }
+
+    // 4. Validation: undersized row_ends slice, i32::MAX base overflow, and u32::MAX overflow return Err.
+    let mut tiny_ends = [0u32; 2];
+    assert!(unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            csv_opts,
+            0,
+            5,
+            &mut csv_buf,
+            Some((&mut tiny_ends, 0)),
+        )
+    }
+    .is_err());
+    assert!(unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            csv_opts,
+            0,
+            2,
+            &mut csv_buf[..64],
+            Some((&mut tiny_ends, i32::MAX as u32)),
+        )
+    }
+    .is_err());
+    assert!(unsafe {
+        encode_batch_indexed(
+            &cols,
+            &specs,
+            csv_opts,
+            0,
+            2,
+            &mut csv_buf[..64],
+            Some((&mut tiny_ends, u32::MAX)),
+        )
+    }
+    .is_err());
+
+    // 5. PG binary Stage 2B (mixed fixed nullable INT + variable VARCHAR) with buffer-full resume.
+    let nullable_ints: Vec<i32> = (0..70)
+        .map(|i| if i % 7 == 0 { nulls::INT } else { i * 5 })
+        .collect();
+    let vc_vals: Vec<Option<Vec<u8>>> = (0..70)
+        .map(|i| match i % 5 {
+            0 => None,
+            1 => Some(b"".to_vec()),
+            2 => Some(format!("s{i}").into_bytes()),
+            _ => Some(format!("long_payload_value_{i:04}").into_bytes()),
+        })
+        .collect();
+    let vc_refs: Vec<Option<&[u8]>> = vc_vals.iter().map(|v| v.as_deref()).collect();
+    let vc = OwnedVarchar::from_opts(&vc_refs);
+    let mixed_bin_cols = [fixed_col(SqlType::INT, &nullable_ints), vc.desc()];
+    let mixed_bin_specs = [
+        EncodeColSpec { col_index: 0, flags: COL_FLAG_PG_BINARY },
+        EncodeColSpec { col_index: 1, flags: COL_FLAG_PG_BINARY },
+    ];
+    let mut s2b_buf = vec![0u8; 8192];
+    let mut s2b_ends = vec![0u32; 70];
+    let rs1 = unsafe {
+        encode_batch_indexed(
+            &mixed_bin_cols,
+            &mixed_bin_specs,
+            pg_opts,
+            0,
+            70,
+            &mut s2b_buf[..420],
+            Some((&mut s2b_ends, 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rs1.status, EncodeStatus::BufferFull);
+    assert!(rs1.rows_written > 0 && rs1.rows_written < 70);
+    let rs2 = unsafe {
+        encode_batch_indexed(
+            &mixed_bin_cols,
+            &mixed_bin_specs,
+            pg_opts,
+            rs1.rows_written,
+            70 - rs1.rows_written,
+            &mut s2b_buf[rs1.bytes_written..],
+            Some((&mut s2b_ends[rs1.rows_written..], rs1.bytes_written as u32)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rs2.status, EncodeStatus::Ok);
+    assert_eq!(rs1.rows_written + rs2.rows_written, 70);
+    let s2b_total = rs1.bytes_written + rs2.bytes_written;
+    assert_eq!(s2b_ends[69] as usize, s2b_total);
+    for i in 0..70 {
+        let lo = if i == 0 { 0 } else { s2b_ends[i - 1] as usize };
+        let hi = s2b_ends[i] as usize;
+        assert_eq!(s2b_buf[lo], b'D');
+        let msg_len = u32::from_be_bytes(s2b_buf[lo + 1..lo + 5].try_into().unwrap()) as usize;
+        assert_eq!(hi - lo, msg_len + 1);
+    }
+
+    // 6. PG all-binary non-SIMD path (encode_loop::<I, true>, no fixed SIMD columns).
+    let vc_only_cols = [vc.desc()];
+    let vc_only_specs = [EncodeColSpec { col_index: 0, flags: COL_FLAG_PG_BINARY }];
+    let mut nsb_buf = vec![0u8; 4096];
+    let mut nsb_ends = vec![0u32; 70];
+    let rn1 = unsafe {
+        encode_batch_indexed(
+            &vc_only_cols,
+            &vc_only_specs,
+            pg_opts,
+            0,
+            70,
+            &mut nsb_buf[..300],
+            Some((&mut nsb_ends, 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rn1.status, EncodeStatus::BufferFull);
+    assert!(rn1.rows_written > 0 && rn1.rows_written < 70);
+    let rn2 = unsafe {
+        encode_batch_indexed(
+            &vc_only_cols,
+            &vc_only_specs,
+            pg_opts,
+            rn1.rows_written,
+            70 - rn1.rows_written,
+            &mut nsb_buf[rn1.bytes_written..],
+            Some((&mut nsb_ends[rn1.rows_written..], rn1.bytes_written as u32)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rn2.status, EncodeStatus::Ok);
+    assert_eq!(rn1.rows_written + rn2.rows_written, 70);
+    assert_eq!(nsb_ends[69] as usize, rn1.bytes_written + rn2.bytes_written);
+    for i in 0..70 {
+        let lo = if i == 0 { 0 } else { nsb_ends[i - 1] as usize };
+        let hi = nsb_ends[i] as usize;
+        assert_eq!(nsb_buf[lo], b'D');
+        let msg_len = u32::from_be_bytes(nsb_buf[lo + 1..lo + 5].try_into().unwrap()) as usize;
+        assert_eq!(hi - lo, msg_len + 1);
+    }
+
+    // 7. STATUS_FALLBACK (column with error_count > 0) leaves row_ends sentinel values untouched.
+    let mut err_col = fixed_col(SqlType::INT, &ints);
+    err_col.error_count = 1;
+    let err_cols = [err_col];
+    let err_specs = [EncodeColSpec { col_index: 0, flags: 0 }];
+    let sentinel = 0xDEAD_BEEFu32;
+    let mut fallback_ends = [sentinel; 5];
+    let rf = unsafe {
+        encode_batch_indexed(
+            &err_cols,
+            &err_specs,
+            csv_opts,
+            0,
+            5,
+            &mut csv_buf,
+            Some((&mut fallback_ends, 0)),
+        )
+    }
+    .unwrap();
+    assert_eq!(rf.status, EncodeStatus::Fallback);
+    assert_eq!(rf.rows_written, 0);
+    assert_eq!(rf.bytes_written, 0);
+    assert_eq!(fallback_ends, [sentinel; 5]);
+}
+
+#[cfg(feature = "jni-exports")]
+#[test]
+fn test_ffi_qdb_encode_batch_indexed_and_validation() {
+    use crate::kernel::boundary::FAILED;
+    use crate::kernel::encode::ffi::{qdb_encode_batch_indexed, EncodeResultDesc};
+
+    let ints: [i32; 3] = [10, 20, 30];
+    let cols = [fixed_col(SqlType::INT, &ints)];
+    let specs = [EncodeColSpec { col_index: 0, flags: 0 }];
+    let mut out = [0u8; 64];
+    let mut ends = [0u32; 3];
+    let mut res = EncodeResultDesc::default();
+
+    let rc = unsafe {
+        qdb_encode_batch_indexed(
+            cols.as_ptr(),
+            1,
+            specs.as_ptr(),
+            1,
+            2, // JSON
+            FLAG_HAS_PRECEDING_ROW,
+            0,
+            3,
+            out.as_mut_ptr(),
+            out.len() as i64,
+            ends.as_mut_ptr(),
+            0,
+            &mut res,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(res.status, 0);
+    assert_eq!(res.rows_written, 3);
+    assert_eq!(&out[..res.bytes_written as usize], b",[10],[20],[30]");
+    assert_eq!(ends, [5, 10, 15]);
+
+    // Negative row_ends_base returns FAILED.
+    let rc_neg_base = unsafe {
+        qdb_encode_batch_indexed(
+            cols.as_ptr(),
+            1,
+            specs.as_ptr(),
+            1,
+            2,
+            FLAG_HAS_PRECEDING_ROW,
+            0,
+            3,
+            out.as_mut_ptr(),
+            out.len() as i64,
+            ends.as_mut_ptr(),
+            -1,
+            &mut res,
+        )
+    };
+    assert_eq!(rc_neg_base, FAILED);
+
+    // Null out_row_ends with max_rows > 0 returns FAILED.
+    let rc_null_ends = unsafe {
+        qdb_encode_batch_indexed(
+            cols.as_ptr(),
+            1,
+            specs.as_ptr(),
+            1,
+            2,
+            FLAG_HAS_PRECEDING_ROW,
+            0,
+            3,
+            out.as_mut_ptr(),
+            out.len() as i64,
+            std::ptr::null_mut(),
+            0,
+            &mut res,
+        )
+    };
+    assert_eq!(rc_null_ends, FAILED);
+
+    // Unaligned out_row_ends pointer returns FAILED.
+    let mut aligned_ends = [0u32; 4];
+    let unaligned_ends = (aligned_ends.as_mut_ptr() as usize + 1) as *mut u32;
+    let rc_unaligned = unsafe {
+        qdb_encode_batch_indexed(
+            cols.as_ptr(),
+            1,
+            specs.as_ptr(),
+            1,
+            2,
+            FLAG_HAS_PRECEDING_ROW,
+            0,
+            3,
+            out.as_mut_ptr(),
+            out.len() as i64,
+            unaligned_ends,
+            0,
+            &mut res,
+        )
+    };
+    assert_eq!(rc_unaligned, FAILED);
+
+    // max_rows == 0 with null out_row_ends succeeds with 0 rows written and status == 0.
+    res = EncodeResultDesc { rows_written: 99, status: 99, bytes_written: 99 };
+    let rc_zero_rows = unsafe {
+        qdb_encode_batch_indexed(
+            cols.as_ptr(),
+            1,
+            specs.as_ptr(),
+            1,
+            2,
+            FLAG_HAS_PRECEDING_ROW,
+            0,
+            0,
+            out.as_mut_ptr(),
+            out.len() as i64,
+            std::ptr::null_mut(),
+            0,
+            &mut res,
+        )
+    };
+    assert_eq!(rc_zero_rows, 0);
+    assert_eq!(res.status, 0);
+    assert_eq!(res.rows_written, 0);
+    assert_eq!(res.bytes_written, 0);
+
+    // Base + out_cap > i32::MAX returns FAILED.
+    let rc_overflow = unsafe {
+        qdb_encode_batch_indexed(
+            cols.as_ptr(),
+            1,
+            specs.as_ptr(),
+            1,
+            2,
+            FLAG_HAS_PRECEDING_ROW,
+            0,
+            3,
+            out.as_mut_ptr(),
+            out.len() as i64,
+            ends.as_mut_ptr(),
+            i32::MAX,
+            &mut res,
+        )
+    };
+    assert_eq!(rc_overflow, FAILED);
+}

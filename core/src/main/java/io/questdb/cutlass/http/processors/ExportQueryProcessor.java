@@ -273,6 +273,14 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             } else {
                                 state.cursor = state.recordCursorFactory.getCursor(sqlExecutionContext);
                                 state.resultBatch = ResultBatch.ofNetworkCursor(state.cursor);
+                                if (state.resultBatch != null && context.getChunkedResponse().getWriteAvailable() >= 0) {
+                                    state.resultBatch.enableParallelCsv(
+                                            state.recordCursorFactory.getMetadata(),
+                                            state.delimiter,
+                                            state.skip,
+                                            state.stop
+                                    );
+                                }
                             }
                             runQuery = false;
                         } catch (TableReferenceOutOfDateException e) {
@@ -1049,7 +1057,25 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         break;
 
                     case QUERY_SETUP_FIRST_RECORD:
-                        state.hasNext = state.advanceCsvRow();
+                        if (state.resultBatch != null) {
+                            while (state.count < state.skip && state.resultBatch.ensureRows()) {
+                                final int rows = (int) Math.min(state.skip - state.count, state.resultBatch.remaining());
+                                state.resultBatch.skip(rows);
+                                state.count += rows;
+                            }
+                            if (state.count == state.skip && state.count < state.stop && state.resultBatch.ensureRows(1)) {
+                                if (state.resultBatch.hasEncodedBlock()) {
+                                    state.hasNext = false;
+                                } else {
+                                    state.resultBatch.nextRow();
+                                    state.hasNext = true;
+                                }
+                            } else {
+                                state.hasNext = false;
+                            }
+                        } else {
+                            state.hasNext = state.advanceCsvRow();
+                        }
                         // Advance queryState before calling header(). Why?
                         // header() call may fail, but it durably populates the headers, even if sending
                         // them fails. Header sending resumes prior to this loop, in `resumeResponseSend()` call.
@@ -1083,20 +1109,51 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                 state.resultBatch.skip(rows);
                                 state.count += rows;
                             }
-                            if (state.count >= state.stop && !state.countRows) {
+                            if (state.count >= state.stop) {
+                                if (state.countRows) {
+                                    state.resultBatch.disableParallelEncoding();
+                                    while (state.resultBatch.ensureRows()) {
+                                        final int rows = state.resultBatch.remaining();
+                                        state.resultBatch.skip(rows);
+                                        state.count += rows;
+                                        context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                                    }
+                                }
                                 state.queryState = QUERY_SUFFIX;
                                 break;
                             }
                             if (state.count >= state.skip && state.count < state.stop && response.getWriteAvailable() >= 0) {
                                 final RecordMetadata metadata = recFac.getMetadata();
-                                final BatchProtocolEncoder encoder = state.getBatchEncoder();
+                                BatchProtocolEncoder encoder = null;
                                 while (state.count < state.stop && state.resultBatch.ensureRows(
                                         state.stop == Long.MAX_VALUE ? Long.MAX_VALUE : state.stop - state.count
                                 )) {
+                                    final int rows = (int) Math.min(state.stop - state.count, state.resultBatch.remaining());
+                                    if (state.resultBatch.hasEncodedBlock()) {
+                                        final int copied = state.resultBatch.copyEncodedBytes(
+                                                rows,
+                                                false,
+                                                response.getWriteAddress(),
+                                                response.getWriteAvailable()
+                                        );
+                                        if (copied > 0) {
+                                            response.advanceWritePtr(copied);
+                                            response.bookmark();
+                                        }
+                                        if (!state.resultBatch.isEncodedSliceComplete()) {
+                                            throw NoSpaceLeftInResponseBufferException.instance(1, response.getWriteAvailable(), 0);
+                                        }
+                                        final int written = state.resultBatch.consumeCompletedEncodedRows();
+                                        state.count += written;
+                                        context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                                        continue;
+                                    }
                                     if (!state.resultBatch.canReadByColumn()) {
                                         break;
                                     }
-                                    final int rows = (int) Math.min(state.stop - state.count, state.resultBatch.remaining());
+                                    if (encoder == null) {
+                                        encoder = state.getBatchEncoder();
+                                    }
                                     final int status = encoder.encodeCsv(
                                             state.resultBatch,
                                             metadata,
@@ -1124,13 +1181,23 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                         break;
                                     }
                                 }
-                                if (state.count >= state.stop && !state.countRows) {
+                                if (state.count >= state.stop) {
+                                    if (state.countRows) {
+                                        state.resultBatch.disableParallelEncoding();
+                                        while (state.resultBatch.ensureRows()) {
+                                            final int rows = state.resultBatch.remaining();
+                                            state.resultBatch.skip(rows);
+                                            state.count += rows;
+                                            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                                        }
+                                    }
                                     state.queryState = QUERY_SUFFIX;
                                     break;
                                 }
                             }
                         }
                         if (state.record == null) {
+                            assert state.resultBatch == null || !state.resultBatch.hasEncodedBlock();
                             // check if cursor has any records
                             Record record = state.cursor.getRecord();
                             while (true) {

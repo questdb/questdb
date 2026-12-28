@@ -26,8 +26,8 @@
 //! CSV export, and HTTP JSON.
 //!
 //! Designed so both consumer-side delivery (`PGPipelineEntry`,
-//! `JsonQueryProcessorState`, `ExportQueryProcessor`) and future driver-side
-//! parallel morsel encoding call the exact same [`encode_batch`] entry point.
+//! `JsonQueryProcessorState`, `ExportQueryProcessor`) and driver-side parallel
+//! morsel encoding call [`encode_batch`] and [`encode_batch_indexed`].
 
 mod csv;
 mod datetime;
@@ -133,6 +133,47 @@ pub unsafe fn encode_batch(
     max_rows: usize,
     out: &mut [u8],
 ) -> KernelResult<EncodeOutcome> {
+    // SAFETY: forwarded to caller.
+    unsafe { encode_batch_indexed(columns, specs, options, start_row, max_rows, out, None) }
+}
+
+/// Encodes up to `max_rows` starting at `start_row` into `out`, optionally recording each
+/// completed row's cumulative end byte offset (`base + bytes_written`) into `row_ends`.
+///
+/// # Safety
+/// Every [`ColumnDesc`] referenced by `specs` must hold valid pointers and sizes for the
+/// duration of the call, including symbol dictionaries and `VARCHAR_SLICE` targets.
+pub unsafe fn encode_batch_indexed(
+    columns: &[ColumnDesc],
+    specs: &[EncodeColSpec],
+    options: EncodeOptions,
+    start_row: usize,
+    max_rows: usize,
+    out: &mut [u8],
+    row_ends: Option<(&mut [u32], u32)>,
+) -> KernelResult<EncodeOutcome> {
+    let (row_ends_ptr, row_ends_base) = match row_ends {
+        Some((ends, base)) => {
+            if ends.len() < max_rows {
+                return Err(KernelError::invalid(format!(
+                    "row_ends buffer too small [len={}, max_rows={max_rows}]",
+                    ends.len()
+                )));
+            }
+            let max_end = (base as u64)
+                .checked_add(out.len() as u64)
+                .filter(|&end| end <= i32::MAX as u64);
+            if max_end.is_none() {
+                return Err(KernelError::invalid(format!(
+                    "encoded block offset overflows i32 [base={base}, out_cap={}]",
+                    out.len()
+                )));
+            }
+            (ends.as_mut_ptr(), base)
+        }
+        None => (std::ptr::null_mut(), 0),
+    };
+
     if max_rows == 0 {
         return Ok(EncodeOutcome {
             rows_written: 0,
@@ -179,8 +220,9 @@ pub unsafe fn encode_batch(
     // falling back to a Vec only for wider schemas.
     const STACK_COLS: usize = 32;
     let mut sym_cache_count = 0usize;
-    // SAFETY: `out` is a valid mutable byte slice for the call.
-    let mut writer = unsafe { BufWriter::new(out.as_mut_ptr(), out.len()) };
+    // SAFETY: `out` is a valid mutable byte slice; `row_ends_ptr` and `row_ends_base` were validated above.
+    let mut writer =
+        unsafe { BufWriter::new(out.as_mut_ptr(), out.len(), row_ends_ptr, row_ends_base) };
     let tier = Tier::detect();
 
     if spec_count <= STACK_COLS {

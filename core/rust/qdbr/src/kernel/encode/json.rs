@@ -106,6 +106,8 @@ pub unsafe fn encode<I: Isa>(
                 status: EncodeStatus::BufferFull,
             });
         }
+        // SAFETY: `rows_written < max_rows`.
+        unsafe { out.record_row_end(rows_written) };
         rows_written += 1;
     }
 
