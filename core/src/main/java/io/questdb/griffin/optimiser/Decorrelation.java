@@ -1127,6 +1127,10 @@ final class Decorrelation implements OptimiserPass {
         final LogicalPlan domain = domains.buildDomain(source.getPosition());
         if (!(source instanceof JoinPlan join)) {
             final JoinPlan crossed = domains.crossDomain(source, domain, source.getPosition());
+            if (source instanceof HorizonJoinPlan horizon) {
+                // The join reads the rows of the horizon join, which its aggregate then no longer fuses with.
+                horizon.setConsumer(HorizonJoinPlan.Consumer.PROJECTION);
+            }
             final JoinInput domainStep = crossed.getInputs().getQuick(1);
             domains.keyMapped(domainStep, joined, keyBase, base, mappedEnd);
             final OutputSchema domainOutput = domain.getOutput();

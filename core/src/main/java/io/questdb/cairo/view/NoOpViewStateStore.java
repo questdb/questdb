@@ -40,6 +40,10 @@ public class NoOpViewStateStore implements ViewStateStore {
     }
 
     @Override
+    public void createViewState(ViewDefinition viewDefinition, boolean isAwaitingInitialCompile) {
+    }
+
+    @Override
     public void createViewState(ViewDefinition viewDefinition, @Nullable RecordMetadata metadata) {
     }
 
