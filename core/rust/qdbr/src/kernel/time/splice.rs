@@ -456,7 +456,10 @@ impl Splice {
     ) -> KernelResult<usize> {
         let pairs = self.pairs.chunks(BATCH_ROWS).nth(at).unwrap_or_default();
         for (side, input) in self.sides().into_iter().enumerate() {
-            let numbers = pairs.iter().map(|pair| pair[side]);
+            let numbers = pairs.iter().map(
+                #[inline(always)]
+                |pair| pair[side],
+            );
             // SAFETY: the pairs are rows of the inputs, or have no row.
             unsafe { input.rows().gather(numbers, addresses, batch) }?;
         }

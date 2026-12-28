@@ -1124,3 +1124,117 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
     }
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn join_free_part_ffi_handles_errors_block_joins_and_partial_teardown() {
+    // Null handle checks across all three FFI entry points.
+    assert_eq!(qdb_join_free_parts(null()), FAILED_CALL);
+    assert_eq!(qdb_join_part_bytes(null()), FAILED_CALL);
+    assert_eq!(qdb_join_free_part(null(), 0), FAILED_CALL);
+
+    let inputs = inputs();
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let allocator: *const QdbAllocator = &allocator;
+
+    // 1) Hash join (`EitherBuild::Hash`): pre-completion, bounds errors, partial free + renew,
+    //    and partial free + destroy.
+    let key = KeyDesc {
+        ty: SqlType::LONG.code(),
+        build: 0,
+        probe: 0,
+        is_null_equal: 1,
+    };
+    let stored = [0, 1].map(|column| TypedColumn { column, ty: SqlType::LONG.code() });
+    let output = [0u32, 1];
+    let hash_desc = SpecDesc {
+        kind: 0,
+        keys: &key,
+        key_count: 1,
+        stored: stored.as_ptr(),
+        stored_count: 2,
+        output: output.as_ptr(),
+        output_count: 2,
+        ..description()
+    };
+    let hash_spec = address(qdb_join_create_spec(&hash_desc, allocator));
+    let build = address(qdb_join_create_build(hash_spec, allocator, 4, 0));
+    let driver = address(qdb_join_create_build_driver(hash_spec, allocator));
+    let columns = inputs.build.descs.as_ptr();
+    let lasting = [0u8; 2];
+
+    // Before completion: 0 freeable parts, 0 part bytes, and `free_part` fails cleanly.
+    assert_eq!(
+        qdb_join_push(build, driver, columns, 2, 4, lasting.as_ptr()),
+        1
+    );
+    assert_eq!(qdb_join_free_parts(build), 0);
+    assert_eq!(qdb_join_part_bytes(build), 0);
+    assert_eq!(qdb_join_free_part(build, 0), FAILED_CALL);
+    assert!(!failure_message().is_empty());
+
+    // Complete build.
+    assert_eq!(qdb_join_finish(build, driver), 0);
+    loop {
+        let tasks = qdb_join_next_round(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
+        assert!(tasks >= 0, "{}", failure_message());
+        if tasks == 0 {
+            break;
+        }
+        for task in 0..tasks {
+            assert_eq!(qdb_join_merge(build, driver, task), 0);
+        }
+    }
+
+    let parts = qdb_join_free_parts(build);
+    assert!(parts >= 1);
+    assert!(qdb_join_part_bytes(build) > 0);
+    assert_eq!(qdb_join_free_part(build, -1), FAILED_CALL);
+    assert_eq!(qdb_join_free_part(build, parts), FAILED_CALL);
+
+    // Partial teardown (free part 0 twice idempotently) followed by renew + second build.
+    assert_eq!(qdb_join_free_part(build, 0), 0);
+    assert_eq!(qdb_join_free_part(build, 0), 0);
+    assert_eq!(qdb_join_renew_build(build, 4, 0), 0);
+    assert_eq!(qdb_join_renew_build_driver(driver, build, 0), 0);
+    assert_eq!(qdb_join_free_parts(build), 0);
+    assert_eq!(
+        qdb_join_push(build, driver, columns, 2, 4, lasting.as_ptr()),
+        1
+    );
+    assert_eq!(qdb_join_finish(build, driver), 0);
+    loop {
+        let tasks = qdb_join_next_round(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
+        assert!(tasks >= 0, "{}", failure_message());
+        if tasks == 0 {
+            break;
+        }
+        for task in 0..tasks {
+            assert_eq!(qdb_join_merge(build, driver, task), 0);
+        }
+    }
+    assert!(qdb_join_free_parts(build) >= 1);
+    // Partial free + destroy releases everything with zero leaks.
+    assert_eq!(qdb_join_free_part(build, 0), 0);
+    qdb_join_destroy_build_driver(driver);
+    qdb_join_destroy_build(build);
+    qdb_join_destroy_spec(hash_spec);
+
+    // 2) Block join (`EitherBuild::Block`, 0 keys): 0 freeable parts and `free_part` fails.
+    let block_desc = SpecDesc {
+        kind: 0,
+        stored: stored.as_ptr(),
+        stored_count: 2,
+        output: output.as_ptr(),
+        output_count: 2,
+        ..description()
+    };
+    let block_spec = address(qdb_join_create_spec(&block_desc, allocator));
+    let block_build = build_of(block_spec, &inputs.build, allocator);
+    assert_eq!(qdb_join_free_parts(block_build), 0);
+    assert_eq!(qdb_join_part_bytes(block_build), 0);
+    assert_eq!(qdb_join_free_part(block_build, 0), FAILED_CALL);
+    qdb_join_destroy_build(block_build);
+    qdb_join_destroy_spec(block_spec);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

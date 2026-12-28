@@ -1396,3 +1396,412 @@ fn can_fail_row_distinguishes_pure_interning_from_fallible_ops() {
     // 6) Hostile null handle rejected by FFI
     assert!(qdb_expr_can_fail_row(std::ptr::null()) < 0);
 }
+
+#[test]
+fn eq_symbol_long_null_constant_matches_scalar_and_handles_edge_cases() {
+    use SqlType as T;
+
+    let tas = TestAllocatorState::new();
+
+    // 1. Constant NULL text of every accepted text/NULL type compared against every numeric &
+    //    temporal column type (both IS NULL and IS NOT NULL, dense + sparse, across all tiers and
+    //    non-multiple-of-32/64 tail lengths). Verify against the scalar `equal_long` oracle
+    //    (driven by a per-row NULL STRING column).
+    let long_vals: [i64; 10] = [
+        LONG_NULL,
+        i64::MIN + 1,
+        -1_000,
+        -1,
+        0,
+        1,
+        42,
+        1_000,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let int_vals: [i32; 8] = [INT_NULL, i32::MIN + 1, -1, 0, 1, 42, i32::MAX - 1, i32::MAX];
+    let short_vals: [i16; 7] = [i16::MIN, i16::MIN + 1, -1, 0, 1, 42, i16::MAX];
+    let byte_vals: [i8; 7] = [i8::MIN, i8::MIN + 1, -1, 0, 1, 42, i8::MAX];
+
+    let build_null_const = |w: &mut Writer, kind: usize| match kind {
+        0 => w.constant(T::NULL, &[0]),
+        1 => w.null(T::STRING),
+        2 => w.null(T::VARCHAR),
+        _ => w.constant(T::CHAR, &0u16.to_le_bytes()),
+    };
+
+    // Check instruction count proves resolve inserts no conversion for BYTE/SHORT/INT/LONG/DATE/TIMESTAMP.
+    for col_ty in [
+        T::BYTE,
+        T::SHORT,
+        T::INT,
+        T::LONG,
+        T::DATE,
+        T::TIMESTAMP_MICRO,
+        T::TIMESTAMP_NANO,
+    ] {
+        for kind in 0..4 {
+            for flags in [0, flags::NEGATED] {
+                let mut w = Writer::default();
+                let null_arg = build_null_const(&mut w, kind);
+                let col = w.column(0, col_ty);
+                let eq = w.call_flags("EQ_SYMBOL_LONG", flags, T::BOOLEAN, &[null_arg, col]);
+                w.root(eq);
+                let program = parse(&w, &tas).unwrap();
+                assert_eq!(
+                    program.instrs().len(),
+                    3,
+                    "expected no conversion for {col_ty:?} kind={kind} flags={flags}"
+                );
+            }
+        }
+    }
+
+    // Build a multi-root program comparing fast constant-NULL path vs per-row NULL STRING oracle.
+    let mut w = Writer::default();
+    let null_str_col = 7u32;
+    let mask_col = 8u32;
+    let mut pairs = Vec::new();
+    let col_specs = [
+        (0u32, T::LONG),
+        (1, T::DATE),
+        (2, T::TIMESTAMP_MICRO),
+        (3, T::TIMESTAMP_NANO),
+        (4, T::INT),
+        (5, T::SHORT),
+        (6, T::BYTE),
+    ];
+    for &(col_idx, col_ty) in &col_specs {
+        for kind in 0..4 {
+            for flags in [0, flags::NEGATED] {
+                for is_sparse in [false, true] {
+                    let c_null = build_null_const(&mut w, kind);
+                    let c_val = w.column(col_idx, col_ty);
+                    let mut fast =
+                        w.call_flags("EQ_SYMBOL_LONG", flags, T::BOOLEAN, &[c_null, c_val]);
+                    let r_null = w.column(null_str_col, T::STRING);
+                    let r_val = w.column(col_idx, col_ty);
+                    let mut oracle =
+                        w.call_flags("EQ_SYMBOL_LONG", flags, T::BOOLEAN, &[r_null, r_val]);
+                    if is_sparse {
+                        let m0 = w.column(mask_col, T::BOOLEAN);
+                        let m1 = w.column(mask_col, T::BOOLEAN);
+                        fast = w.call("AND", T::BOOLEAN, &[m0, fast]);
+                        oracle = w.call("AND", T::BOOLEAN, &[m1, oracle]);
+                    }
+                    let f_root = w.roots.len();
+                    w.root(fast);
+                    let o_root = w.roots.len();
+                    w.root(oracle);
+                    pairs.push((f_root, o_root, col_ty, kind, flags, is_sparse));
+                }
+            }
+        }
+    }
+    let program = shared(parse(&w, &tas).unwrap(), &tas);
+
+    for tier in tiers() {
+        let mut s = State::new(program.clone(), tier, tas.allocator()).unwrap();
+        for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 67] {
+            let longs: Vec<i64> = long_vals.iter().copied().cycle().take(len).collect();
+            let ints: Vec<i32> = int_vals.iter().copied().cycle().take(len).collect();
+            let shorts: Vec<i16> = short_vals.iter().copied().cycle().take(len).collect();
+            let bytes: Vec<i8> = byte_vals.iter().copied().cycle().take(len).collect();
+            let null_strs_data: Vec<Bytes> = vec![None; len];
+            let null_strs = Column::strings(&null_strs_data);
+            let mask: Vec<u8> = (0..len).map(|i| (i % 5 == 2) as u8).collect();
+            let columns = [
+                fixed(T::LONG, &longs),
+                fixed(T::DATE, &longs),
+                fixed(T::TIMESTAMP_MICRO, &longs),
+                fixed(T::TIMESTAMP_NANO, &longs),
+                fixed(T::INT, &ints),
+                fixed(T::SHORT, &shorts),
+                fixed(T::BYTE, &bytes),
+                null_strs.desc(),
+                fixed(T::BOOLEAN, &mask),
+            ];
+            // SAFETY: columns outlive the evaluation.
+            unsafe { s.evaluate(&columns, len) }.unwrap();
+            let outputs = s.outputs();
+            for &(f_root, o_root, col_ty, kind, flags, is_sparse) in &pairs {
+                let got = values::<u8>(&outputs[f_root], len);
+                let exp = values::<u8>(&outputs[o_root], len);
+                assert_eq!(
+                    got, exp,
+                    "tier={tier:?} len={len} col_ty={col_ty:?} kind={kind} flags={flags} is_sparse={is_sparse}"
+                );
+            }
+            // Also check explicit expected semantics on LONG (index 0: kind=0, IS NULL, dense)
+            // and SHORT (no NULL -> IS NULL is always 0, IS NOT NULL is always 1).
+            let long_is_null = values::<u8>(&outputs[0], len);
+            let expected_long: Vec<u8> = longs.iter().map(|&v| (v == LONG_NULL) as u8).collect();
+            assert_eq!(long_is_null, expected_long);
+        }
+    }
+
+    // 2. Non-NULL constant strings (empty, valid numbers, LONG_NULL text, invalid text) MUST stay
+    //    on `equal_long` and match exact Java `EqSymLong` semantics.
+    let texts = [
+        "",
+        "0",
+        "42",
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "abc",
+    ];
+    let mut w2 = Writer::default();
+    for &text in &texts {
+        for flags in [0, flags::NEGATED] {
+            let c = w2.constant(T::STRING, &utf16(text));
+            let col = w2.column(0, T::LONG);
+            let root = w2.call_flags("EQ_SYMBOL_LONG", flags, T::BOOLEAN, &[c, col]);
+            w2.root(root);
+        }
+    }
+    let p2 = shared(parse(&w2, &tas).unwrap(), &tas);
+    for tier in tiers() {
+        let mut s = State::new(p2.clone(), tier, tas.allocator()).unwrap();
+        let columns = [fixed(T::LONG, &long_vals)];
+        // SAFETY: columns outlive the evaluation.
+        unsafe { s.evaluate(&columns, long_vals.len()) }.unwrap();
+        let outputs = s.outputs();
+        let mut idx = 0;
+        for &text in &texts {
+            let parsed = text.parse::<i64>().ok().filter(|&v| v != LONG_NULL);
+            for flags in [0, flags::NEGATED] {
+                let is_negated = flags != 0;
+                let expected: Vec<u8> = long_vals
+                    .iter()
+                    .map(|&v| {
+                        let is_eq = parsed.is_some_and(|p| p == v);
+                        (is_eq ^ is_negated) as u8
+                    })
+                    .collect();
+                assert_eq!(
+                    values::<u8>(&outputs[idx], long_vals.len()),
+                    expected,
+                    "tier={tier:?} text={text:?} is_negated={is_negated}"
+                );
+                idx += 1;
+            }
+        }
+    }
+
+    // 3. Scalar LONG constant with constant NULL text -> scalar output.
+    for &(val, expected_is_null) in &[(LONG_NULL, 1u8), (0, 0), (i64::MIN + 1, 0), (i64::MAX, 0)] {
+        let mut w3 = Writer::default();
+        let n = w3.null(T::STRING);
+        let c = w3.long(val);
+        let eq = w3.call("EQ_SYMBOL_LONG", T::BOOLEAN, &[n, c]);
+        w3.root(eq);
+        let n2 = w3.null(T::STRING);
+        let c2 = w3.long(val);
+        let ne = w3.call_flags("EQ_SYMBOL_LONG", flags::NEGATED, T::BOOLEAN, &[n2, c2]);
+        w3.root(ne);
+        let p3 = shared(parse(&w3, &tas).unwrap(), &tas);
+        let mut s = State::new(p3, Tier::detect(), tas.allocator()).unwrap();
+        // SAFETY: no columns.
+        unsafe { s.evaluate(&[], 17) }.unwrap();
+        assert_eq!(
+            values::<u8>(&s.outputs()[0], 17),
+            vec![expected_is_null; 17]
+        );
+        assert_eq!(
+            values::<u8>(&s.outputs()[1], 17),
+            vec![1 - expected_is_null; 17]
+        );
+    }
+
+    // 4. Non-digit CHAR arg1 with constant NULL still propagates InconvertibleChar error.
+    let mut w4 = Writer::default();
+    let n = w4.null(T::STRING);
+    let ch = w4.column(0, T::CHAR);
+    let eq = w4.call("EQ_SYMBOL_LONG", T::BOOLEAN, &[n, ch]);
+    w4.root(eq);
+    let p4 = shared(parse(&w4, &tas).unwrap(), &tas);
+    let mut s4 = State::new(p4, Tier::detect(), tas.allocator()).unwrap();
+    let chars = [b'0' as u16, b'5' as u16, b'x' as u16, 0u16];
+    let cols = [fixed(T::CHAR, &chars)];
+    // SAFETY: cols outlive evaluation.
+    unsafe { s4.evaluate(&cols, chars.len()) }.unwrap();
+    let err_rows: Vec<u32> = s4.errors().iter().map(|e| e.row).collect();
+    assert_eq!(err_rows, vec![2, 3]);
+    let got = values::<u8>(&s4.outputs()[0], chars.len());
+    assert_eq!(got[0], 0); // '0' -> 0 -> IS NULL is false
+    assert_eq!(got[1], 0); // '5' -> 5 -> IS NULL is false
+}
+
+#[test]
+fn eq_symbol_long_bind_arg0_null_ipv4_and_symbol_null_const() {
+    use SqlType as T;
+
+    let tas = TestAllocatorState::new();
+    let long_vals: Vec<i64> = [LONG_NULL, i64::MIN + 1, -1, 0, 1, 42, i64::MAX]
+        .into_iter()
+        .cycle()
+        .take(37)
+        .collect();
+
+    // 1. Bind-variable `arg 0` (`EQ_SYMBOL_LONG($0, col)`) mutated across re-executions on the
+    //    same State (`NULL` -> `"42"` -> `""` -> `"-9223372036854775808"` -> `NULL`), both `=`
+    //    and `!=`.
+    let mut wb = Writer::default();
+    let b0 = wb.bind(0, T::STRING);
+    let c0 = wb.column(0, T::LONG);
+    let r_eq = wb.call("EQ_SYMBOL_LONG", T::BOOLEAN, &[b0, c0]);
+    wb.root(r_eq);
+    let b1 = wb.bind(0, T::STRING);
+    let c1 = wb.column(0, T::LONG);
+    let r_ne = wb.call_flags("EQ_SYMBOL_LONG", flags::NEGATED, T::BOOLEAN, &[b1, c1]);
+    wb.root(r_ne);
+    let prog_b = shared(parse(&wb, &tas).unwrap(), &tas);
+    let cols = [fixed(T::LONG, &long_vals)];
+    let bind_inputs: [Option<&str>; 6] = [
+        None,
+        Some("42"),
+        Some(""),
+        Some("-1"),
+        Some("-9223372036854775808"),
+        None,
+    ];
+    for tier in tiers() {
+        let mut st = SlottedState::new(State::new(prog_b.clone(), tier, tas.allocator()).unwrap());
+        for &input in &bind_inputs {
+            let encoded = input.map(utf16);
+            st.bind_value(0, encoded.as_deref());
+            // SAFETY: cols outlive evaluation.
+            unsafe { st.evaluate(&cols, long_vals.len()) }.unwrap();
+            let parsed = input.and_then(|s| s.parse::<i64>().ok().filter(|&v| v != LONG_NULL));
+            let exp_eq: Vec<u8> = long_vals
+                .iter()
+                .map(|&v| {
+                    let is_eq = match input {
+                        None => v == LONG_NULL,
+                        Some(_) => parsed.is_some_and(|p| p == v),
+                    };
+                    is_eq as u8
+                })
+                .collect();
+            let exp_ne: Vec<u8> = exp_eq.iter().map(|&v| 1 - v).collect();
+            assert_eq!(
+                values::<u8>(&st.outputs()[0], long_vals.len()),
+                exp_eq,
+                "bind eq input={input:?} tier={tier:?}"
+            );
+            assert_eq!(
+                values::<u8>(&st.outputs()[1], long_vals.len()),
+                exp_ne,
+                "bind ne input={input:?} tier={tier:?}"
+            );
+        }
+    }
+
+    // 2. Constant NULL `arg 0` with `arg 1` of type `SqlType::NULL`.
+    for (kind, make_null) in [
+        (
+            "STRING_NULL",
+            (|w: &mut Writer| w.null(T::STRING)) as fn(&mut Writer) -> u16,
+        ),
+        ("BARE_NULL", |w: &mut Writer| w.constant(T::NULL, &[0])),
+    ] {
+        let mut wn = Writer::default();
+        let a0 = make_null(&mut wn);
+        let b0 = wn.constant(T::NULL, &[0]);
+        let r0 = wn.call("EQ_SYMBOL_LONG", T::BOOLEAN, &[a0, b0]);
+        wn.root(r0);
+        let a1 = make_null(&mut wn);
+        let b1 = wn.constant(T::NULL, &[0]);
+        let r1 = wn.call_flags("EQ_SYMBOL_LONG", flags::NEGATED, T::BOOLEAN, &[a1, b1]);
+        wn.root(r1);
+        let pn = shared(parse(&wn, &tas).unwrap(), &tas);
+        let mut s = State::new(pn, Tier::detect(), tas.allocator()).unwrap();
+        // SAFETY: no columns.
+        unsafe { s.evaluate(&[], 9) }.unwrap();
+        assert_eq!(
+            values::<u8>(&s.outputs()[0], 9),
+            vec![1u8; 9],
+            "{kind} IS NULL"
+        );
+        assert_eq!(
+            values::<u8>(&s.outputs()[1], 9),
+            vec![0u8; 9],
+            "{kind} IS NOT NULL"
+        );
+    }
+
+    // 3. Constant NULL `arg 0` with `arg 1` of type `SqlType::IPV4`: converts via `IPV4 -> LONG`
+    //    (sign-extending `i32` to `i64`, so no `IPV4` value becomes `LONG_NULL`, not even `0` or
+    //    `i32::MIN`) and matches the per-row NULL STRING oracle identically.
+    let ipv4_vals: [i32; 7] = [0, 1, 42, -1, i32::MIN, i32::MIN + 1, i32::MAX];
+    let mut wi = Writer::default();
+    for flags in [0, flags::NEGATED] {
+        let n = wi.null(T::STRING);
+        let ip = wi.column(0, T::IPV4);
+        let fast = wi.call_flags("EQ_SYMBOL_LONG", flags, T::BOOLEAN, &[n, ip]);
+        wi.root(fast);
+        let rn = wi.column(1, T::STRING);
+        let rip = wi.column(0, T::IPV4);
+        let oracle = wi.call_flags("EQ_SYMBOL_LONG", flags, T::BOOLEAN, &[rn, rip]);
+        wi.root(oracle);
+    }
+    let pi = shared(parse(&wi, &tas).unwrap(), &tas);
+    let null_strs_data: Vec<Bytes> = vec![None; ipv4_vals.len()];
+    let null_strs = Column::strings(&null_strs_data);
+    let ipv4_cols = [fixed(T::IPV4, &ipv4_vals), null_strs.desc()];
+    for tier in tiers() {
+        let mut s = State::new(pi.clone(), tier, tas.allocator()).unwrap();
+        // SAFETY: ipv4_cols outlive evaluation.
+        unsafe { s.evaluate(&ipv4_cols, ipv4_vals.len()) }.unwrap();
+        let out = s.outputs();
+        assert_eq!(
+            values::<u8>(&out[0], ipv4_vals.len()),
+            vec![0u8; ipv4_vals.len()],
+            "IPV4 IS NULL must be 0 for all values including 0 and i32::MIN"
+        );
+        assert_eq!(
+            values::<u8>(&out[0], ipv4_vals.len()),
+            values::<u8>(&out[1], ipv4_vals.len()),
+        );
+        assert_eq!(
+            values::<u8>(&out[2], ipv4_vals.len()),
+            vec![1u8; ipv4_vals.len()],
+            "IPV4 IS NOT NULL must be 1 for all values"
+        );
+        assert_eq!(
+            values::<u8>(&out[2], ipv4_vals.len()),
+            values::<u8>(&out[3], ipv4_vals.len()),
+        );
+    }
+
+    // 4. Constant `SYMBOL` NULL (`INT_NULL`) as `arg 0` with `LONG` column hits the vectorized
+    //    `is_null_number` path without conversion.
+    let mut ws = Writer::default();
+    let sym_null_0 = ws.constant(T::SYMBOL, &INT_NULL.to_le_bytes());
+    let col0 = ws.column(0, T::LONG);
+    let r_eq = ws.call("EQ_SYMBOL_LONG", T::BOOLEAN, &[sym_null_0, col0]);
+    ws.root(r_eq);
+    let sym_null_1 = ws.constant(T::SYMBOL, &INT_NULL.to_le_bytes());
+    let col1 = ws.column(0, T::LONG);
+    let r_ne = ws.call_flags(
+        "EQ_SYMBOL_LONG",
+        flags::NEGATED,
+        T::BOOLEAN,
+        &[sym_null_1, col1],
+    );
+    ws.root(r_ne);
+    let ps = parse(&ws, &tas).unwrap();
+    // 2 roots x (2 leaves + 1 EQ_SYMBOL_LONG) = 6 instructions (no conversion!).
+    assert_eq!(ps.instrs().len(), 6);
+    let ps = shared(ps, &tas);
+    let exp_eq: Vec<u8> = long_vals.iter().map(|&v| (v == LONG_NULL) as u8).collect();
+    let exp_ne: Vec<u8> = exp_eq.iter().map(|&v| 1 - v).collect();
+    for tier in tiers() {
+        let mut s = State::new(ps.clone(), tier, tas.allocator()).unwrap();
+        // SAFETY: cols outlive evaluation.
+        unsafe { s.evaluate(&cols, long_vals.len()) }.unwrap();
+        assert_eq!(values::<u8>(&s.outputs()[0], long_vals.len()), exp_eq);
+        assert_eq!(values::<u8>(&s.outputs()[1], long_vals.len()), exp_ne);
+    }
+}

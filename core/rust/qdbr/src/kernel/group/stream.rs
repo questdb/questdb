@@ -72,7 +72,10 @@ use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::state::State;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::group::bucket::{ComputedKey, Source};
-use crate::kernel::group::edges::{Exchange, Piece, Run, StreamGrouping};
+use crate::kernel::group::edges::{
+    BucketKey, Exchange, Held, InlineBytes, Piece, Run, StreamGrouping, INLINE_KEY_BYTES,
+    INLINE_STATE_BYTES,
+};
 use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
 use crate::kernel::group::read::GroupColumns;
 use crate::kernel::group::spec::{AggregateCall, GroupSpec};
@@ -247,7 +250,7 @@ struct Window {
     /// The number of each group's other keys, unless `is_single`.
     key_of: AcVec<u32>,
     /// The turns of the first groups, for a [mirrored](StreamSpec::is_mirrored) output.
-    turns: Option<Turns>,
+    turns: Option<Box<Turns, QdbAllocator>>,
     /// The number of groups that went out: the first ones, or those with the first turns.
     gone: usize,
     /// The groups before the open bucket.
@@ -278,7 +281,10 @@ impl Window {
             is_single: spec.groups.keys.is_none(),
             firsts: AcVec::new_in(allocator.clone()),
             key_of: AcVec::new_in(allocator.clone()),
-            turns: spec.is_mirrored.then(|| Turns::new(allocator)),
+            turns: spec
+                .is_mirrored
+                .then(|| Box::try_new_in(Turns::new(allocator), allocator.clone()))
+                .transpose()?,
             gone: 0,
             complete: 0,
             dropped: 0,
@@ -306,16 +312,16 @@ impl Window {
         self.dropped = 0;
     }
 
-    /// A copy of the states of `groups`.
-    fn copy_states(&self, groups: Range<usize>) -> KernelResult<RowArray> {
-        let mut states = RowArray::new(self.states.stride(), self.firsts.allocator())?;
+    /// Copies the states of `groups` into `states`.
+    fn copy_states_into(&self, groups: Range<usize>, states: &mut RowArray) -> KernelResult<()> {
+        states.clear();
         states.extend(groups.len())?;
         // SAFETY: both arrays have the rows, of the same size.
         unsafe {
             let size = groups.len() * states.stride();
             copy_row(self.states.row(groups.start), states.row(0), size);
         }
-        Ok(states)
+        Ok(())
     }
 
     /// Drops the groups that went out, and the buckets that have no other. Those of a bucket
@@ -348,7 +354,8 @@ impl Window {
             *first = first.saturating_sub(gone as u32);
         }
         drop_first(&mut self.key_of, gone);
-        if let Some(Turns { order, .. }) = &mut self.turns {
+        if let Some(turns) = &mut self.turns {
+            let order = &mut turns.order;
             drop_first(order, gone.min(order.len()));
             for group in order.iter_mut() {
                 *group -= gone as u32;
@@ -512,7 +519,7 @@ struct Place {
 struct Ready {
     piece: Piece,
     /// The turns of its groups, for a [mirrored](StreamSpec::is_mirrored) output.
-    turns: Option<Turns>,
+    turns: Option<Box<Turns, QdbAllocator>>,
 }
 
 /// The state of one driver of a stream GROUP BY.
@@ -520,9 +527,10 @@ pub struct StreamDriver {
     spec: Arc<StreamSpec, QdbAllocator>,
     tier: Tier,
     /// Computes the ordered key, unless it is a column of the input.
-    computed: Option<ComputedKey>,
-    keys: KeyReader,
-    others: Option<Others>,
+    computed: Option<Box<ComputedKey, QdbAllocator>>,
+    /// Reads bucket keys on paths that do not take direct computed runs; `ensure_keys` allocates it lazily.
+    keys: Option<Box<KeyReader, QdbAllocator>>,
+    others: Option<Box<Others, QdbAllocator>>,
     inputs: Inputs,
     stage: Stage,
     /// The number of the morsel, and once it ended that of the one behind it, if one follows.
@@ -583,7 +591,9 @@ impl Renew for StreamDriver {
         if let Some(computed) = &mut self.computed {
             computed.renew(excess);
         }
-        self.keys.renew(excess);
+        if let Some(keys) = &mut self.keys {
+            keys.renew(excess);
+        }
         if let Some(others) = &mut self.others {
             others.renew(excess);
         }
@@ -612,6 +622,14 @@ impl Renew for StreamDriver {
         self.query_error = None;
         self.output.renew(excess);
         self.output_rows = 1;
+        if let Some(keys) = &self.keys {
+            if excess.takes(keys.base_bytes()) {
+                self.keys = None;
+            }
+        }
+        if self.computed.is_some() && excess.takes(size_of::<ComputedKey>()) {
+            self.computed = None;
+        }
     }
 }
 
@@ -623,19 +641,22 @@ impl StreamDriver {
         let tier = Tier::detect();
         let others = match &spec.groups.keys {
             None => None,
-            Some(key) => Some(Others {
-                keys: KeyReader::new(&key.shape, allocator)?,
-                map: KeyMap::new(&key.shape, tier, allocator)?,
-                numbers: AcVec::new_in(allocator.clone()),
-                places: AcVec::new_in(allocator.clone()),
-                counted_from: 0,
-                kept: KEPT_KEYS,
-            }),
+            Some(key) => Some(Box::try_new_in(
+                Others {
+                    keys: KeyReader::new(&key.shape, allocator)?,
+                    map: KeyMap::new(&key.shape, tier, allocator)?,
+                    numbers: AcVec::new_in(allocator.clone()),
+                    places: AcVec::new_in(allocator.clone()),
+                    counted_from: 0,
+                    kept: KEPT_KEYS,
+                },
+                allocator.clone(),
+            )?),
         };
         Ok(Self {
             tier,
             computed: None,
-            keys: KeyReader::new(&spec.bucket.shape, allocator)?,
+            keys: None,
             others,
             inputs: Inputs::new(&spec.groups, tier, allocator)?,
             stage: Stage::Idle,
@@ -705,7 +726,7 @@ impl StreamDriver {
             None => {
                 let (key, allocator) = (&self.spec.bucket, self.starts.allocator());
                 let computed = unsafe { ComputedKey::new(source, key, self.tier, allocator) }?;
-                self.computed = Some(computed);
+                self.computed = Some(Box::try_new_in(computed, allocator.clone())?);
             }
         }
         Ok(())
@@ -784,6 +805,22 @@ impl StreamDriver {
         input: &GroupInput,
         batch: &mut RowBatch,
     ) -> KernelResult<Progress> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.push_mode(grouping, input, batch, false) }
+    }
+
+    /// As [`StreamDriver::push`]; when `full_batch` is set, fills outputs up to `batch_rows`
+    /// without ramping from 1, avoiding micro-batches in unbounded parallel executions.
+    ///
+    /// # Safety
+    /// As for [`StreamDriver::push`].
+    pub unsafe fn push_mode(
+        &mut self,
+        grouping: &StreamGrouping,
+        input: &GroupInput,
+        batch: &mut RowBatch,
+        full_batch: bool,
+    ) -> KernelResult<Progress> {
         if self.stage != Stage::Fails {
             self.expect(Stage::Reads)?;
         }
@@ -792,6 +829,9 @@ impl StreamDriver {
             return Ok(Progress::NeedsInput);
         }
         self.spec_of(grouping)?;
+        if full_batch {
+            self.output_rows = self.batch_rows;
+        }
         self.is_broken = true;
         self.drop_gone()?;
         while self.stage == Stage::Reads && self.place.row < input.rows && !self.is_full() {
@@ -922,6 +962,16 @@ impl StreamDriver {
         first + 1 + next.partition_point(|run| run.first < limit)
     }
 
+    /// Allocates the bucket [`KeyReader`] on first use for paths that read keys through it.
+    fn ensure_keys(&mut self, spec: &StreamSpec) -> KernelResult<()> {
+        if self.keys.is_none() {
+            let allocator = self.starts.allocator();
+            let reader = KeyReader::new(&spec.bucket.shape, allocator)?;
+            self.keys = Some(Box::try_new_in(reader, allocator.clone())?);
+        }
+        Ok(())
+    }
+
     /// Adds the next runs of rows, each to the only group of its bucket.
     ///
     /// # Safety
@@ -929,37 +979,111 @@ impl StreamDriver {
     unsafe fn push_runs(&mut self, spec: &StreamSpec, input: &GroupInput) -> KernelResult<()> {
         let Place { row: from, run: first, runs } = self.place;
         let end = self.end_run(spec, first, runs, from);
-        // SAFETY: forwarded to the caller, in the whole function.
-        let to = unsafe { self.read_runs(spec, first..end, from) }?;
+        let stride = self.window.buckets.stride();
+        if stride != size_of::<u32>() && stride != size_of::<u64>() {
+            return Err(KernelError::invalid("unexpected computed bucket key width"));
+        }
+        let to = {
+            let Some(computed) = &self.computed else {
+                return Err(KernelError::invalid("missing computed bucket key"));
+            };
+            let found = computed.runs(first..end);
+            let run_count = found.runs.len();
+            if self.window.len() + run_count > u32::MAX as usize {
+                return Err(KernelError::query("too many groups in memory"));
+            }
+            self.starts.clear();
+            self.starts.reserve(run_count)?;
+            let known = self.window.buckets.len();
+            let mut prev = if known == 0 {
+                None
+            } else {
+                let open = self.window.buckets.row(known - 1);
+                // SAFETY: `window.buckets` holds fixed-width 4- or 8-byte keys (`ComputedKey`).
+                Some(unsafe {
+                    if stride == size_of::<u32>() {
+                        (open as *const u32).read_unaligned() as u64
+                    } else {
+                        (open as *const u64).read_unaligned()
+                    }
+                })
+            };
+            self.window.buckets.extend(run_count)?;
+            let mut added = 0;
+            for run in found.runs {
+                let key = if stride == size_of::<u32>() {
+                    (run.key as u32) as u64
+                } else {
+                    run.key
+                };
+                if prev != Some(key) {
+                    self.starts.push(run.first - from as u32)?;
+                    let dst = self.window.buckets.row(known + added);
+                    // SAFETY: `extend(run_count)` reserved `run_count` rows in `window.buckets`,
+                    // and `added < run_count`.
+                    unsafe {
+                        if stride == size_of::<u32>() {
+                            (dst as *mut u32).write_unaligned(key as u32);
+                        } else {
+                            (dst as *mut u64).write_unaligned(key);
+                        }
+                    }
+                    added += 1;
+                    prev = Some(key);
+                }
+            }
+            self.window.buckets.truncate(known + added);
+            let next = computed.runs(end..end + 1);
+            next.runs.first().map(|run| run.first as usize)
+        };
         let rows = to.unwrap_or(input.rows) - from;
-        unsafe { self.find_buckets(spec) }?;
         self.add_groups(spec)?;
         if spec.groups.reads_columns() {
             let allocator = self.starts.allocator().clone();
-            let none = AcVec::new_in(allocator.clone());
-            let mut columns = std::mem::replace(&mut self.part, none);
-            let result = (|| -> KernelResult<()> {
-                let part = input.part(from, rows, &mut columns)?;
-                if self.inputs.takes_long(&spec.groups, &part) {
+            if from == 0 && rows == input.rows {
+                if self.inputs.takes_long(&spec.groups, input) {
                     unsafe {
-                        self.inputs.read(&spec.groups, &part)?;
-                        self.add_runs(spec, &part, 0..rows, 0)?;
+                        self.inputs.read(&spec.groups, input)?;
+                        self.add_runs(spec, input, 0..rows, 0)?;
                     }
-                    return Ok(());
+                } else {
+                    let (mut row, mut start) = (0, 0);
+                    input.cut(self.batch_rows, &allocator, |batch| {
+                        let rows = row..row + batch.rows;
+                        row = rows.end;
+                        unsafe {
+                            self.inputs.read(&spec.groups, batch)?;
+                            start = self.add_runs(spec, batch, rows, start)?;
+                        }
+                        Ok(self.stage == Stage::Reads)
+                    })?;
                 }
-                let (mut row, mut start) = (0, 0);
-                part.cut(self.batch_rows, &allocator, |batch| {
-                    let rows = row..row + batch.rows;
-                    row = rows.end;
-                    unsafe {
-                        self.inputs.read(&spec.groups, batch)?;
-                        start = self.add_runs(spec, batch, rows, start)?;
+            } else {
+                let none = AcVec::new_in(allocator.clone());
+                let mut columns = std::mem::replace(&mut self.part, none);
+                let result = (|| -> KernelResult<()> {
+                    let part = input.part(from, rows, &mut columns)?;
+                    if self.inputs.takes_long(&spec.groups, &part) {
+                        unsafe {
+                            self.inputs.read(&spec.groups, &part)?;
+                            self.add_runs(spec, &part, 0..rows, 0)?;
+                        }
+                        return Ok(());
                     }
-                    Ok(self.stage == Stage::Reads)
-                })
-            })();
-            self.part = columns;
-            result?;
+                    let (mut row, mut start) = (0, 0);
+                    part.cut(self.batch_rows, &allocator, |batch| {
+                        let rows = row..row + batch.rows;
+                        row = rows.end;
+                        unsafe {
+                            self.inputs.read(&spec.groups, batch)?;
+                            start = self.add_runs(spec, batch, rows, start)?;
+                        }
+                        Ok(self.stage == Stage::Reads)
+                    })
+                })();
+                self.part = columns;
+                result?;
+            }
         } else {
             // a count takes any number of rows at once
             unsafe { self.add_runs(spec, input, 0..rows, 0) }?;
@@ -979,6 +1103,7 @@ impl StreamDriver {
         runs: Range<usize>,
         from: usize,
     ) -> KernelResult<Option<usize>> {
+        self.ensure_keys(spec)?;
         self.key_runs.clear();
         self.key_count = runs.len();
         let Some(computed) = &self.computed else {
@@ -988,11 +1113,13 @@ impl StreamDriver {
         let rows = found.runs.iter().map(|run| run.first - from as u32);
         self.key_runs.extend(rows)?;
         let (shape, keys) = (&spec.bucket.shape, &[found.keys]);
+        let reader = self
+            .keys
+            .as_deref_mut()
+            .ok_or_else(|| KernelError::invalid("missing bucket key reader"))?;
         // SAFETY: forwarded to the caller.
-        let failed = unsafe {
-            self.keys
-                .read(shape, keys, &[0], runs.len(), SymbolKeys::Own, self.tier)
-        }?;
+        let failed =
+            unsafe { reader.read(shape, keys, &[0], runs.len(), SymbolKeys::Own, self.tier) }?;
         debug_assert!(failed.is_none(), "the expression does not fail");
         let next = computed.runs(runs.end..runs.end + 1);
         Ok(next.runs.first().map(|run| run.first as usize))
@@ -1022,11 +1149,9 @@ impl StreamDriver {
     fn close_first(&mut self, spec: &StreamSpec, grouping: &StreamGrouping) -> KernelResult<()> {
         if self.is_open && self.window.complete > 0 {
             self.renew_heaps(spec)?;
-            let window = &mut self.window;
-            let groups = window.firsts.get(1).map_or(1, |&next| next as usize);
-            window.gone = groups;
-            let states = window.copy_states(0..groups)?;
-            let piece = self.piece(spec, 0..groups, 0, states)?;
+            let groups = self.window.firsts.get(1).map_or(1, |&next| next as usize);
+            self.window.gone = groups;
+            let piece = self.make_piece(spec, 0..groups, 0, false)?;
             self.meet(spec, grouping, Some(piece), None)?;
         } else if self.is_open && self.stage == Stage::Fails && !self.window.buckets.is_empty() {
             let piece = self.failed_piece(spec, 0)?;
@@ -1143,16 +1268,40 @@ impl StreamDriver {
         let spec = self.spec_of(grouping)?;
         self.is_broken = true;
         let is_due = takes_few || self.stage != Stage::Reads || self.is_full();
-        if is_due && self.left() > 0 {
-            self.take_groups()?;
-            self.output_rows = (2 * self.output_rows).min(self.batch_rows);
-        }
-        if self.stage == Stage::Drains && self.left() == 0 && self.output.rows() == 0 {
-            self.close_last(spec, grouping)?;
-            if self.stage == Stage::Drains {
-                self.stage = Stage::Leaves;
+        let mut ready_split = None;
+        let pre_ready_groups = self.ready_groups;
+        let pre_left = self.left();
+        if self.stage == Stage::Drains && pre_left < self.batch_rows {
+            let split = self.ready.len();
+            match self.close_last(spec, grouping) {
+                Ok(()) => {
+                    if self.stage == Stage::Drains {
+                        self.stage = Stage::Leaves;
+                    }
+                    if self.ready.len() > split {
+                        ready_split = Some(split);
+                    }
+                }
+                Err(error) if error.is_query() && pre_left > 0 => {
+                    self.stage = Stage::Fails;
+                    self.query_error = Some(error);
+                }
+                Err(error) => return Err(error),
             }
-            self.take_groups()?;
+        }
+        if is_due && self.left() > 0 {
+            if let Some(split) = ready_split {
+                self.take_ready(0..split, 0)?;
+                debug_assert_eq!(self.ready_gone, pre_ready_groups);
+                self.take_window()?;
+                debug_assert_eq!(self.window.gone, self.window.complete);
+                self.take_ready(split..self.ready.len(), pre_ready_groups)?;
+            } else {
+                self.take_groups()?;
+            }
+            if pre_left > 0 {
+                self.output_rows = (2 * self.output_rows).min(self.batch_rows);
+            }
         }
         let mut rows = self.output.rows();
         if rows > 0 {
@@ -1195,15 +1344,29 @@ impl StreamDriver {
 
     /// Adds as many of the complete groups to the output as it has room for.
     fn take_groups(&mut self) -> KernelResult<()> {
-        let Self { window, output, others, .. } = self;
-        let mut before = 0;
-        for Ready { piece, turns } in self.ready.iter() {
+        self.take_ready(0..self.ready.len(), 0)?;
+        if self.ready_gone < self.ready_groups {
+            return Ok(());
+        }
+        self.take_window()
+    }
+
+    /// Adds complete groups from `self.ready[range]` (starting at cumulative group offset `before`)
+    /// to `self.output`.
+    fn take_ready(&mut self, range: Range<usize>, mut before: usize) -> KernelResult<()> {
+        for Ready { piece, turns } in self.ready.get(range).unwrap_or_default() {
+            if self.output.rows() == self.batch_rows {
+                break;
+            }
             let groups = piece.groups();
             let first = self.ready_gone.saturating_sub(before).min(groups.rows);
             before += groups.rows;
-            let [buckets, keys, states] = output.add(groups.rows - first)?;
+            if first == groups.rows {
+                continue;
+            }
+            let [buckets, keys, states] = self.output.add(groups.rows - first)?;
             self.ready_gone += buckets.len();
-            buckets.fill(piece.bucket.row(0));
+            buckets.fill(piece.bucket.row());
             if let Some(turns) = turns {
                 let order = turns.order.iter().skip(first);
                 for ((key, state), &group) in keys.iter_mut().zip(states).zip(order) {
@@ -1214,9 +1377,12 @@ impl StreamDriver {
             address_run(groups.key(first), groups.key_stride, keys);
             address_run(groups.state(first), groups.state_stride, states);
         }
-        if self.ready_gone < self.ready_groups {
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    /// Adds complete groups from `self.window` to `self.output`.
+    fn take_window(&mut self) -> KernelResult<()> {
+        let Self { window, output, others, .. } = self;
         let first = window.gone;
         let [buckets, keys, states] = output.add(window.complete - first)?;
         window.find_turns(first + buckets.len())?;
@@ -1248,20 +1414,12 @@ impl StreamDriver {
             return Ok(());
         }
         self.renew_heaps(spec)?;
-        let window = &mut self.window;
-        let groups = window.complete..window.len();
+        let groups = self.window.complete..self.window.len();
         let piece = if groups.is_empty() {
             None
         } else {
-            let states = if groups.start == 0 && groups.end >= window.states.capacity() / 2 {
-                // a large bucket takes its memory along
-                let none = RowArray::new(window.states.stride(), self.starts.allocator())?;
-                std::mem::replace(&mut window.states, none)
-            } else {
-                window.copy_states(groups.clone())?
-            };
-            let bucket = window.buckets.len() - 1;
-            Some(self.piece(spec, groups, bucket, states)?)
+            let bucket = self.window.buckets.len() - 1;
+            Some(self.make_piece(spec, groups, bucket, true)?)
         };
         self.meet(spec, grouping, piece, self.next_morsel)
     }
@@ -1278,7 +1436,7 @@ impl StreamDriver {
         let is_open = std::mem::take(&mut self.is_open);
         let left = is_open.then_some(self.morsel);
         let run = Run { left, right, piece };
-        let is_strict = self.computed.as_ref().is_some_and(ComputedKey::is_strict);
+        let is_strict = self.computed.as_deref().is_some_and(ComputedKey::is_strict);
         let (complete, error) = grouping.meet(spec, run, &mut self.exchange, is_strict)?;
         for piece in complete {
             self.add_ready(piece)?;
@@ -1304,21 +1462,26 @@ impl StreamDriver {
     fn add_ready(&mut self, piece: Option<Piece>) -> KernelResult<()> {
         if let Some(piece) = piece {
             let groups = piece.groups();
-            let mut turns = None;
-            if self.window.turns.is_some() {
-                let turns = turns.insert(Turns::new(self.starts.allocator()));
-                turns.add(0..groups.rows, |group| groups.state(group))?;
-            }
+            let turns = if self.window.turns.is_some() {
+                let allocator = self.starts.allocator();
+                let mut own = Box::try_new_in(Turns::new(allocator), allocator.clone())?;
+                own.add(0..groups.rows, |group| groups.state(group))?;
+                Some(own)
+            } else {
+                None
+            };
             self.ready_groups += groups.rows;
             self.ready.push(Ready { piece, turns })?;
         }
         Ok(())
     }
 
-    /// Drops the ready buckets once they are out.
+    /// Drops the ready buckets once they are out, recycling reusable buffers into `self.exchange`.
     fn drop_written(&mut self) {
         if self.ready_gone == self.ready_groups {
-            self.ready.clear();
+            while let Some(ready) = crate::kernel::lists::pop(&mut self.ready) {
+                self.exchange.recycle_piece(ready.piece);
+            }
             (self.ready_gone, self.ready_groups) = (0, 0);
         }
     }
@@ -1334,6 +1497,7 @@ impl StreamDriver {
         input: &GroupInput,
         check_order: bool,
     ) -> KernelResult<(Option<CellError>, bool)> {
+        self.ensure_keys(spec)?;
         let (rows, columns, tier) = (input.rows, input.columns, self.tier);
         let shape = &spec.bucket.shape;
         self.key_runs.clear();
@@ -1356,13 +1520,19 @@ impl StreamDriver {
                     } else {
                         computed.compute_with_order(input, false)?
                     };
-                    self.keys
-                        .read(shape, &[key], &[0], rows, SymbolKeys::Own, tier)?
+                    let reader = self
+                        .keys
+                        .as_deref_mut()
+                        .ok_or_else(|| KernelError::invalid("missing bucket key reader"))?;
+                    reader.read(shape, &[key], &[0], rows, SymbolKeys::Own, tier)?
                 }
             } else {
                 let own = &spec.bucket.columns;
-                self.keys
-                    .read(shape, columns, own, rows, SymbolKeys::Own, tier)?
+                let reader = self
+                    .keys
+                    .as_deref_mut()
+                    .ok_or_else(|| KernelError::invalid("missing bucket key reader"))?;
+                reader.read(shape, columns, own, rows, SymbolKeys::Own, tier)?
             };
             let bucket_key_ok = failed.is_none_or(|error| error.row > 0);
             failure = failure.or(failed);
@@ -1392,7 +1562,7 @@ impl StreamDriver {
         let mut has_failed = AcVec::new_in(allocator.clone());
         has_failed.resize(input.rows, false)?;
         let others = self.others.as_mut().map(|others| &mut others.keys);
-        let keys = [&mut self.keys].into_iter().chain(others);
+        let keys = self.keys.as_deref_mut().into_iter().chain(others);
         let keys = keys.flat_map(|keys| keys.columns_mut().iter());
         let errors = keys.flat_map(|reader| reader.errors());
         for error in self.inputs.errors().chain(errors) {
@@ -1426,23 +1596,25 @@ impl StreamDriver {
         let old_buckets = self.window.buckets.len();
         let old_len = self.window.len();
         let old_complete = self.window.complete;
-        let saved_sample = self.computed.as_ref().map(ComputedKey::last_sample);
+        let saved_sample = self.computed.as_deref().map(ComputedKey::last_sample);
         // SAFETY: forwarded to the caller, in the whole function.
         let (failure, bucket_key_ok) = unsafe { self.read(spec, input, true) }?;
         if failure.is_some() {
             if self.is_open && self.window.buckets.is_empty() && bucket_key_ok && self.key_count > 0
             {
-                self.window.buckets.extend(1)?;
-                let target = [self.window.buckets.row(0)];
-                // SAFETY: row 0's bucket key read without error, and `target` holds one bucket row.
-                unsafe {
-                    self.keys.store(
-                        &spec.bucket.layout,
-                        &[0],
-                        &target,
-                        Some(&mut self.bucket_texts),
-                    )
-                }?;
+                if let Some(reader) = self.keys.as_deref() {
+                    self.window.buckets.extend(1)?;
+                    let target = [self.window.buckets.row(0)];
+                    // SAFETY: row 0's bucket key read without error, and `target` holds one bucket row.
+                    unsafe {
+                        reader.store(
+                            &spec.bucket.layout,
+                            &[0],
+                            &target,
+                            Some(&mut self.bucket_texts),
+                        )
+                    }?;
+                }
             }
             return Ok(failure);
         }
@@ -1684,6 +1856,9 @@ impl StreamDriver {
         is_start: bool,
     ) -> KernelResult<Option<usize>> {
         let Self { keys, window, starts, buckets, addresses, .. } = self;
+        let keys = keys
+            .as_deref()
+            .ok_or_else(|| KernelError::invalid("missing bucket key reader"))?;
         let layout = &spec.bucket.layout;
         let known = window.buckets.len();
         let words = keys.words().get(rows.clone()).unwrap_or_default();
@@ -1800,51 +1975,93 @@ impl StreamDriver {
         Ok(())
     }
 
-    /// A piece of the bucket `bucket` of the window, which has the groups `groups` with the
-    /// states `states`.
-    fn piece(
+    /// Builds a [`BucketKey`] copying `bucket` of `self.window` and any key texts into `texts`.
+    fn copy_bucket_key(
+        &self,
+        spec: &StreamSpec,
+        bucket: usize,
+        texts: &mut Arena,
+    ) -> KernelResult<BucketKey> {
+        let stride = self.window.buckets.stride();
+        let mut own = if stride <= INLINE_KEY_BYTES {
+            BucketKey::Inline(InlineBytes::zeroed())
+        } else {
+            let allocator = self.starts.allocator();
+            let mut array = RowArray::new(stride, allocator)?;
+            array.extend(1)?;
+            BucketKey::Heap(Box::try_new_in(array, allocator.clone())?)
+        };
+        // SAFETY: `own` holds `stride` writable bytes, and the driver owns the bucket key texts.
+        unsafe {
+            copy_row(self.window.buckets.row(bucket), own.row_mut(), stride);
+            spec.bucket.layout.copy_texts(own.row_mut(), texts)?;
+        }
+        Ok(own)
+    }
+
+    /// A piece of `bucket` of the window holding `groups`. Stores keyless small buckets inline
+    /// without heap allocation, and recycles key/state arrays through `self.exchange` otherwise.
+    fn make_piece(
         &mut self,
         spec: &StreamSpec,
         groups: Range<usize>,
         bucket: usize,
-        states: RowArray,
+        may_take_states: bool,
     ) -> KernelResult<Piece> {
-        let (window, allocator) = (&self.window, self.starts.allocator());
-        let first = window.dropped + groups.start;
-        let mut own = RowArray::new(window.buckets.stride(), allocator)?;
-        let mut keys = RowArray::new(spec.groups.key_size(), allocator)?;
-        let mut texts = Arena::new(allocator.clone());
-        own.extend(1)?;
-        keys.extend(groups.len())?;
-        // SAFETY: the new arrays have a row for each that they copy, of the same size, and
-        // the driver has the texts of its keys.
-        unsafe {
-            copy_row(window.buckets.row(bucket), own.row(0), own.stride());
-            spec.bucket.layout.copy_texts(own.row(0), &mut texts)?;
-            if let (Some(others), Some(key)) = (&self.others, &spec.groups.keys) {
-                let numbers = window.key_of.get(groups).unwrap_or_default();
-                for (at, &number) in numbers.iter().enumerate() {
-                    let from = others.map.keys().row(number as usize);
-                    copy_row(from, keys.row(at), keys.stride());
-                    key.layout.copy_texts(keys.row(at), &mut texts)?;
+        let first = self.window.dropped + groups.start;
+        let allocator = self.starts.allocator().clone();
+        let mut texts = Arena::new(allocator);
+        let own = self.copy_bucket_key(spec, bucket, &mut texts)?;
+        let stride = self.window.states.stride();
+        let held = if self.window.is_single && stride <= INLINE_STATE_BYTES {
+            debug_assert_eq!(groups.len(), 1);
+            let mut state = InlineBytes::<INLINE_STATE_BYTES>::zeroed();
+            // SAFETY: `state` holds `INLINE_STATE_BYTES >= stride` writable bytes.
+            unsafe {
+                copy_row(
+                    self.window.states.row(groups.start),
+                    state.as_mut_ptr() as u64,
+                    stride,
+                );
+            }
+            Held::Single { state, size: stride }
+        } else {
+            let states = if may_take_states
+                && groups.start == 0
+                && groups.end >= self.window.states.capacity() / 2
+            {
+                // a large bucket takes its memory along
+                let replacement = self.exchange.take_states(stride)?;
+                std::mem::replace(&mut self.window.states, replacement)
+            } else {
+                let mut states = self.exchange.take_states(stride)?;
+                self.window.copy_states_into(groups.clone(), &mut states)?;
+                states
+            };
+            let mut keys = self.exchange.take_keys(spec.groups.key_size())?;
+            keys.extend(groups.len())?;
+            // SAFETY: `keys` has room for `groups.len()` rows of `keys.stride()` bytes, and the
+            // driver owns the key texts.
+            unsafe {
+                if let (Some(others), Some(key)) = (&self.others, &spec.groups.keys) {
+                    let numbers = self.window.key_of.get(groups).unwrap_or_default();
+                    for (at, &number) in numbers.iter().enumerate() {
+                        let from = others.map.keys().row(number as usize);
+                        copy_row(from, keys.row(at), keys.stride());
+                        key.layout.copy_texts(keys.row(at), &mut texts)?;
+                    }
                 }
             }
-        }
-        self.exchange
-            .piece(own, first, StoredGroups { keys, states }, texts)
+            let allocator = self.starts.allocator().clone();
+            Held::Rows(Box::try_new_in(StoredGroups { keys, states }, allocator)?)
+        };
+        self.exchange.piece(own, first, held, texts)
     }
 
     /// A failed marker for `bucket` of the window so earlier morsels with a different bucket close.
     fn failed_piece(&self, spec: &StreamSpec, bucket: usize) -> KernelResult<Piece> {
-        let (window, allocator) = (&self.window, self.starts.allocator());
-        let mut own = RowArray::new(window.buckets.stride(), allocator)?;
-        let mut texts = Arena::new(allocator.clone());
-        own.extend(1)?;
-        // SAFETY: `own` has room for one bucket row, and the driver owns the bucket key texts.
-        unsafe {
-            copy_row(window.buckets.row(bucket), own.row(0), own.stride());
-            spec.bucket.layout.copy_texts(own.row(0), &mut texts)?;
-        }
+        let mut texts = Arena::new(self.starts.allocator().clone());
+        let own = self.copy_bucket_key(spec, bucket, &mut texts)?;
         self.exchange.failed_piece(own, texts)
     }
 }
@@ -1939,6 +2156,8 @@ struct StreamOutput {
     no_errors: FailedCells,
     /// The addresses of the bucket, the other keys and the states of each.
     parts: [AcVec<u64>; 3],
+    /// Whether the query has non-ordered keys and populates `parts[1]`.
+    has_keys: bool,
     /// The most groups that go out at once.
     batch_rows: usize,
 }
@@ -1957,6 +2176,7 @@ impl StreamOutput {
             columns: GroupColumns::new(&spec.groups, None, allocator)?,
             no_errors: FailedCells::new(allocator),
             parts: std::array::from_fn(|_| AcVec::new_in(allocator.clone())),
+            has_keys: spec.groups.keys.is_some(),
         })
     }
 
@@ -1976,11 +2196,20 @@ impl StreamOutput {
     fn add(&mut self, groups: usize) -> KernelResult<[&mut [u64]; 3]> {
         let before = self.rows();
         let rows = groups.min(self.batch_rows - before);
-        for part in self.parts.iter_mut() {
-            part.resize(before + rows, 0)?;
+        self.parts[0].resize(before + rows, 0)?;
+        if self.has_keys {
+            self.parts[1].resize(before + rows, 0)?;
         }
-        let parts = self.parts.each_mut();
-        Ok(parts.map(|part| part.get_mut(before..).unwrap_or_default()))
+        self.parts[2].resize(before + rows, 0)?;
+        let [buckets, keys, states] = self.parts.each_mut();
+        let buckets = buckets.get_mut(before..).unwrap_or_default();
+        let keys = if self.has_keys {
+            keys.get_mut(before..).unwrap_or_default()
+        } else {
+            &mut []
+        };
+        let states = states.get_mut(before..).unwrap_or_default();
+        Ok([buckets, keys, states])
     }
 
     /// Writes the columns of the groups that [`StreamOutput::add`] made room for to `batch`.

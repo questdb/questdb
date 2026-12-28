@@ -77,6 +77,7 @@ import io.questdb.std.ObjectPool;
  */
 final class ColumnPruning implements OptimiserPass {
     private final AggregateInputOrder aggregateInputOrder;
+    private final IntHashSet aggregateReadIds = new IntHashSet();
     private final ObjList<LogicalPlan> alignedPath;
     private final IntHashSet childInputIds = new IntHashSet();
     private final ColumnReads columnReads;
@@ -172,6 +173,7 @@ final class ColumnPruning implements OptimiserPass {
         prunedRoot = null;
         walkedOutput = null;
         columnReads.clear();
+        aggregateReadIds.clear();
         childInputIds.clear();
         retainedColumns.clear();
         retainedProjectOutputIds.clear();
@@ -522,9 +524,33 @@ final class ColumnPruning implements OptimiserPass {
                 return;
             }
             case AggregatePlan aggregate -> {
+                final boolean isTrackingReadOutputs = context.isBatch() && aggregate.getReaderCount() == 0;
+                if (isTrackingReadOutputs) {
+                    aggregateReadIds.clear();
+                    final OutputSchema out = aggregate.getOutput();
+                    for (int i = 0, n = out.getColumnCount(); i < n; i++) {
+                        final int colId = out.getColumnId(i);
+                        if (requiredColumnIds.contains(colId)) {
+                            aggregateReadIds.add(colId);
+                        }
+                    }
+                }
                 columnReads.retainOutputs(aggregate);
                 final int previousCount = aggregate.getAggregates().size();
                 pruneOutput(aggregate);
+                if (isTrackingReadOutputs) {
+                    final OutputSchema out = aggregate.getOutput();
+                    final int colCount = out.getColumnCount();
+                    aggregate.clearReadOutputColumns();
+                    if (aggregateReadIds.size() < colCount) {
+                        aggregate.setHasReadOutputColumns(true);
+                        for (int i = 0; i < colCount; i++) {
+                            if (aggregateReadIds.contains(out.getColumnId(i))) {
+                                aggregate.addReadOutputColumn(i);
+                            }
+                        }
+                    }
+                }
                 if (aggregate.getAggregates().size() < previousCount) {
                     aggregateInputOrder.removeInputOrder(aggregate);
                 }
@@ -634,7 +660,9 @@ final class ColumnPruning implements OptimiserPass {
             case ProjectPlan project -> {
                 final int inputTimestampId = project.getChild().getOutput().getTimestampColumnId();
                 columnReads.retainOutputs(project);
-                retainGroupingKeys(project);
+                if (!context.isBatch()) {
+                    retainGroupingKeys(project);
+                }
                 selectProjectOutputs(project);
                 pruneOutput(project, retainedProjectOutputIds);
                 final LogicalPlan projectInput = project.getChild();

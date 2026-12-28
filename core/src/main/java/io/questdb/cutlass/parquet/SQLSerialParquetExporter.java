@@ -630,7 +630,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
             exporter.setUp(streamBuffers.getAdjustedMetadata(), pfc, streamBuffers.getBaseColumnMap());
         } else if (mode == ParquetExportMode.BATCH_COLUMNS) {
             streamBuffers.setUpBatch((BatchRecordCursorFactory) factory, cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
-            task.setDescending(factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
+            task.setDescending(BatchRecordCursorFactory.getScanDirection(factory, cursor) == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
             exporter.setUpBatch(streamBuffers);
         } else {
             if (factory instanceof VirtualRecordCursorFactory vf) {
@@ -640,7 +640,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
             }
             // The writer marks the designated timestamp in the order of the plan it streams, which a recompile can
             // change since COPY queued the export.
-            task.setDescending(factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
+            task.setDescending(BatchRecordCursorFactory.getScanDirection(factory, cursor) == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
             exporter.setUp(streamBuffers.getAdjustedMetadata());
         }
 

@@ -36,7 +36,7 @@
 
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
-use std::simd::{Mask, Select, Simd, StdFloat, ToBytes};
+use std::simd::{Mask, Select, Simd, StdFloat};
 
 use crate::kernel::expr::ops::cast::d2i;
 use crate::kernel::expr::ops::kernels::{per_lane1, per_lane2, splat, LANES, V};
@@ -86,6 +86,14 @@ pub fn div_power_of_two(a: V<i64>, bits: u32) -> V<i64> {
     // a shift rounds down: a negative number adds the divisor less 1 first
     let below = splat((1i64 << bits) - 1);
     (a + ((a >> splat(63)) & below)) >> splat(bits as i64)
+}
+
+/// `a / 2^bits`, truncated, for up to 30 bits.
+#[inline(always)]
+pub fn div_power_of_two_int<const N: usize>(a: Simd<i32, N>, bits: u32) -> Simd<i32, N> {
+    // a shift rounds down: a negative number adds the divisor less 1 first
+    let below = Simd::splat((1i32 << bits) - 1);
+    (a + ((a >> Simd::splat(31)) & below)) >> Simd::splat(bits as i32)
 }
 
 /// The remainder of [`div_long`], which has the sign of `a`.
@@ -301,42 +309,72 @@ pub struct IntDivisor {
 }
 
 impl IntDivisor {
-    /// The divisor `value`, from 1 to 2^31.
-    pub const fn of(value: u32) -> Self {
-        assert!(value > 0 && value <= 1 << 31);
+    /// The divisor `value`, from 1 to 2^31, or `None` outside that range.
+    pub const fn new(value: u32) -> Option<Self> {
+        if value == 0 || value > 1 << 31 {
+            return None;
+        }
         if value == 1 {
             // `quotient` is the dividend
-            return Self { value, multiplier: 0, shift: 0 };
+            return Some(Self { value, multiplier: 0, shift: 0 });
         }
         let bits = 32 - (value - 1).leading_zeros();
-        Self {
+        Some(Self {
             value,
             multiplier: ((1u64 << (31 + bits)) / value as u64 + 1) as u32,
             shift: bits - 1,
+        })
+    }
+
+    /// The divisor `value`, from 1 to 2^31.
+    pub const fn of(value: u32) -> Self {
+        match Self::new(value) {
+            Some(divisor) => divisor,
+            None => panic!("an int divisor is in 1..=2^31"),
         }
+    }
+
+    /// The unsigned divisor magnitude.
+    pub const fn value(self) -> u32 {
+        self.value
     }
 
     /// The quotient of each lane, from 0 to 2^31.
     #[inline(always)]
-    pub fn quotient(self, dividend: V<u32>) -> V<u32> {
+    pub fn quotient<const N: usize>(self, dividend: Simd<u32, N>) -> Simd<u32, N> {
         if self.value == 1 {
             return dividend;
         }
-        multiply_high_int(dividend, self.multiplier) >> splat(self.shift)
+        multiply_high_int(dividend, self.multiplier) >> Simd::splat(self.shift)
     }
 
     /// The remainder of [`Self::quotient`].
     #[inline(always)]
-    pub fn remainder(self, dividend: V<u32>) -> V<u32> {
-        dividend - self.quotient(dividend) * splat(self.value)
+    pub fn remainder<const N: usize>(self, dividend: Simd<u32, N>) -> Simd<u32, N> {
+        dividend - self.quotient(dividend) * Simd::splat(self.value)
     }
 
     /// The quotient of any INT, rounded towards 0, as Java's `/`.
     #[inline(always)]
-    pub fn div(self, dividend: V<i32>) -> V<i32> {
-        let sign = dividend >> splat(31);
-        let magnitude = ((dividend ^ sign) - sign).cast::<u32>();
+    pub fn div<const N: usize>(self, dividend: Simd<i32, N>) -> Simd<i32, N> {
+        let sign = dividend >> Simd::splat(31);
+        let magnitude = dividend.abs().cast::<u32>();
         (self.quotient(magnitude).cast::<i32>() ^ sign) - sign
+    }
+
+    /// The negated quotient `-(dividend / self)`, rounded towards 0, folding the sign flip
+    /// into the two's-complement negation of the unsigned quotient.
+    #[inline(always)]
+    pub fn div_neg<const N: usize>(self, dividend: Simd<i32, N>) -> Simd<i32, N> {
+        let sign = !(dividend >> Simd::splat(31));
+        let magnitude = dividend.abs().cast::<u32>();
+        (self.quotient(magnitude).cast::<i32>() ^ sign) - sign
+    }
+
+    /// The remainder of [`Self::div`] in each lane, as Java's `%`.
+    #[inline(always)]
+    pub fn rem<const N: usize>(self, dividend: Simd<i32, N>) -> Simd<i32, N> {
+        dividend - self.div(dividend) * Simd::splat(self.value as i32)
     }
 }
 
@@ -356,18 +394,39 @@ pub fn div_small(dividend: V<i32>, divisor: i32) -> V<i32> {
 
 /// The high 32 bits of each product.
 #[inline(always)]
-fn multiply_high_int(a: V<u32>, b: u32) -> V<u32> {
+fn multiply_high_int<const N: usize>(a: Simd<u32, N>, b: u32) -> Simd<u32, N> {
     if cfg!(target_arch = "aarch64") {
-        return ((a.cast::<u64>() * splat(b as u64)) >> splat(32)).cast();
+        return ((a.cast::<u64>() * Simd::splat(b as u64)) >> Simd::splat(32)).cast();
     }
-    // x86 multiplies the even 32-bit lanes to 64 bits, so that widening the
-    // lanes would only move them back and forth
-    let (half, low) = (Simd::splat(32), Simd::splat(0xFFFF_FFFF));
-    let b = Simd::splat(b as u64);
-    let pairs = Simd::<u64, { LANES / 2 }>::from_ne_bytes(a.to_ne_bytes());
+    // x86 multiplies the even 32-bit lanes to 64 bits (`vpmuludq`), so widening
+    // lanes would only move them back and forth.
+    if const { N == 16 } {
+        multiply_high_pairs::<8, N>(a, b)
+    } else if const { N == 8 } {
+        multiply_high_pairs::<4, N>(a, b)
+    } else {
+        ((a.cast::<u64>() * Simd::splat(b as u64)) >> Simd::splat(32)).cast()
+    }
+}
+
+/// Reinterprets `N` 32-bit lanes as `PAIRS` (`N / 2`) 64-bit lanes and computes
+/// the high 32 bits of each `u32 * b` product on even and odd halves.
+#[inline(always)]
+fn multiply_high_pairs<const PAIRS: usize, const N: usize>(
+    a: Simd<u32, N>,
+    b: u32,
+) -> Simd<u32, N> {
+    assert!(const { PAIRS * 2 == N });
+    let (half, low) = (Simd::<u64, PAIRS>::splat(32), Simd::splat(0xFFFF_FFFF));
+    let b = Simd::<u64, PAIRS>::splat(b as u64);
+    // SAFETY: `PAIRS * 2 == N` guarantees `Simd<u64, PAIRS>` and `Simd<u32, N>` have
+    // identical size and layout.
+    let pairs: Simd<u64, PAIRS> = unsafe { std::mem::transmute_copy(&a) };
     let even = ((pairs & low) * b) >> half;
     let odd = ((pairs >> half) * b) & !low;
-    V::from_ne_bytes((even | odd).to_ne_bytes())
+    let out = even | odd;
+    // SAFETY: inverse of the layout-identical cast above.
+    unsafe { std::mem::transmute_copy(&out) }
 }
 
 #[cfg(test)]
@@ -591,5 +650,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn int_divisor_and_power_of_two_match_scalars_across_widths() {
+        assert!(IntDivisor::new(0).is_none());
+        assert!(IntDivisor::new((1u32 << 31) + 1).is_none());
+        assert!(IntDivisor::new(u32::MAX).is_none());
+        assert_eq!(IntDivisor::new(1).unwrap().value(), 1);
+        assert_eq!(IntDivisor::new(1u32 << 31).unwrap().value(), 1u32 << 31);
+
+        let dividends: [i32; 16] = [
+            i32::MIN + 1,
+            i32::MIN + 2,
+            -(1 << 30) - 1,
+            -(1 << 30),
+            -(1 << 30) + 1,
+            -100,
+            -7,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            7,
+            (1 << 30),
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let divisors: [u32; 16] = [
+            1,
+            2,
+            3,
+            4,
+            5,
+            7,
+            8,
+            10,
+            16,
+            100,
+            1_000,
+            65_536,
+            (1 << 30) - 1,
+            1 << 30,
+            i32::MAX as u32 - 1,
+            i32::MAX as u32,
+        ];
+
+        fn check_width<const N: usize>(dividends: &[i32], divisors: &[u32]) {
+            for &d in divisors {
+                let div = IntDivisor::new(d).unwrap();
+                let d_i32 = d as i32;
+                for chunk in dividends.chunks(N) {
+                    let mut arr = [0i32; N];
+                    arr[..chunk.len()].copy_from_slice(chunk);
+                    let v = Simd::<i32, N>::from_array(arr);
+                    let q_pos = div.div(v).to_array();
+                    let q_neg = div.div_neg(v).to_array();
+                    let r = div.rem(v).to_array();
+                    for i in 0..chunk.len() {
+                        let a = arr[i];
+                        assert_eq!(q_pos[i], a / d_i32, "N={N} {a} / {d_i32}");
+                        assert_eq!(q_neg[i], a / -d_i32, "N={N} {a} / {}", -d_i32);
+                        assert_eq!(r[i], a % d_i32, "N={N} {a} % {d_i32}");
+                        assert_eq!(r[i], a % -d_i32, "N={N} {a} % {}", -d_i32);
+                    }
+                    if d.is_power_of_two() && d > 1 {
+                        let bits = d.trailing_zeros();
+                        let qp = div_power_of_two_int(v, bits).to_array();
+                        for i in 0..chunk.len() {
+                            assert_eq!(
+                                qp[i],
+                                arr[i] / d_i32,
+                                "N={N} pow2 {a} / {d_i32}",
+                                a = arr[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        check_width::<8>(&dividends, &divisors);
+        check_width::<16>(&dividends, &divisors);
     }
 }

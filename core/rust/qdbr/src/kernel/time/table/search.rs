@@ -370,7 +370,15 @@ impl Targets {
     ) -> KernelResult<()> {
         self.rows.clear();
         self.keys.clear();
-        if check.is_none() && dispatch(tier, Loop(|| all_count(keys, &self.through, first_time))) {
+        if check.is_none()
+            && dispatch(
+                tier,
+                Loop(
+                    #[inline(always)]
+                    || all_count(keys, &self.through, first_time),
+                ),
+            )
+        {
             return self.take_all(tier, keys, lanes, base);
         }
         self.rows.resize(self.through.len(), 0)?;
@@ -412,8 +420,17 @@ impl Targets {
                 self.keys.extend_with(lanes, key)?;
             }
         }
-        let first_lanes = self.through.iter().step_by(lanes);
-        let latest = || first_lanes.fold(i64::MIN, |latest, &time| latest.max(time));
+        let through = &self.through[..];
+        let latest = #[inline(always)]
+        || {
+            let mut latest = i64::MIN;
+            let mut at = 0;
+            while at < through.len() {
+                latest = latest.max(through[at]);
+                at += lanes;
+            }
+            latest
+        };
         self.next_first = dispatch(tier, Loop(latest));
         Ok(())
     }
@@ -565,7 +582,8 @@ impl Targets {
             // Safe fallback for unsorted left timestamps: fill row-major bounds and sort generically.
             let total_bounds = times.len() * lanes;
             self.through.resize(total_bounds, 0)?;
-            let fill = || {
+            let fill = #[inline(always)]
+            || {
                 for (values, &time) in self.through.chunks_mut(lanes).zip(times) {
                     if time == NULL_TIME {
                         values.fill(NULL_TIME);
@@ -737,10 +755,14 @@ impl Targets {
 /// Whether each row has a key, and no bound lies before `first_time`.
 #[inline(always)]
 fn all_count(keys: &[u32], through: &[i64], first_time: i64) -> bool {
-    let have_keys = keys.iter().fold(true, |all, &key| all & (key != NO_NUMBER));
-    let are_late = through
-        .iter()
-        .fold(true, |all, &time| all & (time >= first_time));
+    let mut have_keys = true;
+    for &key in keys {
+        have_keys &= key != NO_NUMBER;
+    }
+    let mut are_late = true;
+    for &time in through {
+        are_late &= time >= first_time;
+    }
     have_keys & are_late
 }
 
@@ -2248,33 +2270,42 @@ unsafe fn gather_fixed_from_frame(
             } else if is_direct_frame {
                 dispatch(
                     tier,
-                    Loop(|| {
-                        for (out, &entry) in dst.iter_mut().zip(found) {
-                            let is_null = entry == NO_ROW;
-                            let row = std::hint::select_unpredictable(is_null, 0, entry as usize);
-                            // SAFETY: `frame_rows > 0` so row 0 is valid, and every non-`NO_ROW`
-                            // entry is `< frame_rows`.
-                            let val = unsafe {
-                                (src.add(row * step_bytes) as *const $T).read_unaligned()
-                            };
-                            *out = std::hint::select_unpredictable(is_null, null, val);
-                        }
-                    }),
+                    Loop(
+                        #[inline(always)]
+                        || {
+                            for (out, &entry) in dst.iter_mut().zip(found) {
+                                let is_null = entry == NO_ROW;
+                                let row =
+                                    std::hint::select_unpredictable(is_null, 0, entry as usize);
+                                // SAFETY: `frame_rows > 0` so row 0 is valid, and every non-`NO_ROW`
+                                // entry is `< frame_rows`.
+                                let val = unsafe {
+                                    (src.add(row * step_bytes) as *const $T).read_unaligned()
+                                };
+                                *out = std::hint::select_unpredictable(is_null, null, val);
+                            }
+                        },
+                    ),
                 );
             } else {
                 dispatch(
                     tier,
-                    Loop(|| {
-                        for (out, &entry) in dst.iter_mut().zip(found) {
-                            *out = if entry == NO_ROW {
-                                null
-                            } else {
-                                let row = held.frame_row_of(entry) as usize;
-                                // SAFETY: every non-`NO_ROW` held place maps into `0..frame_rows`.
-                                unsafe { (src.add(row * step_bytes) as *const $T).read_unaligned() }
-                            };
-                        }
-                    }),
+                    Loop(
+                        #[inline(always)]
+                        || {
+                            for (out, &entry) in dst.iter_mut().zip(found) {
+                                *out = if entry == NO_ROW {
+                                    null
+                                } else {
+                                    let row = held.frame_row_of(entry) as usize;
+                                    // SAFETY: every non-`NO_ROW` held place maps into `0..frame_rows`.
+                                    unsafe {
+                                        (src.add(row * step_bytes) as *const $T).read_unaligned()
+                                    }
+                                };
+                            }
+                        },
+                    ),
                 );
             }
         }};

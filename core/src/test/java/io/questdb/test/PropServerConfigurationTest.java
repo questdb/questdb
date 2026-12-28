@@ -26,6 +26,7 @@ package io.questdb.test;
 
 import io.questdb.BuildInformation;
 import io.questdb.BuildInformationHolder;
+import io.questdb.DefaultServerConfiguration;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
@@ -3975,6 +3976,63 @@ public class PropServerConfigurationTest {
         assertWorkerPoolModeProperty(
                 PropertyKey.PG_WORKER_FIBER_ENABLED,
                 PropServerConfiguration::getPGWireConfiguration
+        );
+    }
+
+    @Test
+    public void testSharedQueryFiberHostUsesShortDefaultNapThreshold() throws Exception {
+        // Default: fiber-host shared query pool uses short nap threshold while network and write stay at 7,000.
+        final PropServerConfiguration defaults = newPropServerConfiguration(new Properties());
+        Assert.assertEquals(
+                WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD,
+                defaults.getSharedWorkerPoolQueryConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaults.getSharedWorkerPoolNetworkConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaults.getSharedWorkerPoolWriteConfiguration().getNapThreshold()
+        );
+
+        // LEGACY shared query pool keeps the 7,000 default untouched.
+        final Properties legacyProps = new Properties();
+        legacyProps.setProperty(PropertyKey.SHARED_QUERY_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        final PropServerConfiguration legacyCfg = newPropServerConfiguration(legacyProps);
+        Assert.assertEquals(WorkerPoolMode.LEGACY, legacyCfg.getSharedWorkerPoolQueryConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                legacyCfg.getSharedWorkerPoolQueryConfiguration().getNapThreshold()
+        );
+
+        // Explicit shared.worker.nap.threshold overrides all three shared pools, including fiber-host query.
+        final Properties explicitProps = new Properties();
+        explicitProps.setProperty(PropertyKey.SHARED_WORKER_NAP_THRESHOLD.getPropertyPath(), "1234");
+        final PropServerConfiguration explicitCfg = newPropServerConfiguration(explicitProps);
+        Assert.assertEquals(1_234L, explicitCfg.getSharedWorkerPoolQueryConfiguration().getNapThreshold());
+        Assert.assertEquals(1_234L, explicitCfg.getSharedWorkerPoolNetworkConfiguration().getNapThreshold());
+        Assert.assertEquals(1_234L, explicitCfg.getSharedWorkerPoolWriteConfiguration().getNapThreshold());
+
+        // Explicit shared.worker.nap.threshold set to 7000 is honored instead of applying the 50 default.
+        final Properties explicitDefaultProps = new Properties();
+        explicitDefaultProps.setProperty(PropertyKey.SHARED_WORKER_NAP_THRESHOLD.getPropertyPath(), "7000");
+        final PropServerConfiguration explicitDefaultCfg = newPropServerConfiguration(explicitDefaultProps);
+        Assert.assertEquals(7_000L, explicitDefaultCfg.getSharedWorkerPoolQueryConfiguration().getNapThreshold());
+
+        // DefaultServerConfiguration mirrors the same scoping.
+        final DefaultServerConfiguration defaultServerConfig = new DefaultServerConfiguration(root);
+        Assert.assertEquals(
+                WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD,
+                defaultServerConfig.getSharedWorkerPoolQueryConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaultServerConfig.getSharedWorkerPoolNetworkConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaultServerConfig.getSharedWorkerPoolWriteConfiguration().getNapThreshold()
         );
     }
 

@@ -223,6 +223,19 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
         }
     }
 
+    /**
+     * Resolves the scan direction of an open {@code cursor} for a factory whose plan-time direction is
+     * {@link #SCAN_DIRECTION_OTHER} (for example, {@code generate_series} with a bind-variable step), without reading
+     * shared mutable state on the factory across connections.
+     */
+    public static int getScanDirection(RecordCursorFactory factory, @Nullable RecordCursor cursor) {
+        final int direction = factory.getScanDirection();
+        if (direction == SCAN_DIRECTION_OTHER && cursor instanceof ResultBatch.Source source) {
+            return source.getScanDirection();
+        }
+        return direction;
+    }
+
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final BatchExecution execution = acquire(executionContext);
@@ -263,12 +276,6 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
 
     @Override
     public int getScanDirection() {
-        if (scanDirection == SCAN_DIRECTION_OTHER) {
-            final BatchExecution execution = openedExecution;
-            if (execution != null && !execution.isIdle()) {
-                return execution.getPipeline().getScanDirection();
-            }
-        }
         return scanDirection;
     }
 

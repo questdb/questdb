@@ -55,6 +55,7 @@ public final class NativeSampleBy {
     private static final MethodHandle FIRST_INSTANT = NativeCalls.bind("qdb_sample_by_first_instant", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle LAY_GRID = NativeCalls.bind("qdb_sample_by_lay_grid", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_sample_by_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW = NativeCalls.bind("qdb_sample_by_renew", JAVA_LONG, JAVA_LONG, JAVA_LONG);
 
     private NativeSampleBy() {
     }
@@ -113,6 +114,17 @@ public final class NativeSampleBy {
     public static long push(long sampler, long column, long rowCount, long buckets) {
         try {
             return NativeCalls.check((long) PUSH.invokeExact(sampler, column, rowCount, buckets));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Resets {@code sampler} for the next execution while freeing up to {@code excess} idle bytes.
+     */
+    public static void renew(long sampler, long excess) {
+        try {
+            NativeCalls.check((long) RENEW.invokeExact(sampler, excess));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

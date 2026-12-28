@@ -508,18 +508,30 @@ where
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) {
         let Self { weights, ends, values } = self;
+        let (chunks, rest) = values.as_chunks_mut::<LANES>();
         let mut first = 0;
-        for (values, weights) in values.chunks_mut(LANES).zip(weights) {
+        let mut weights = weights.iter();
+        for (chunk, weights) in chunks.iter_mut().zip(&mut weights) {
             let (mut from, mut to) = ([T::default(); LANES], [T::default(); LANES]);
-            for (at, (from, to)) in from.iter_mut().zip(&mut to).enumerate().take(values.len()) {
-                (*from, *to) = ends(first + at);
+            for at in 0..LANES {
+                (from[at], to[at]) = ends(first + at);
             }
-            let line =
+            *chunk =
                 number_between(simd, V::from_array(from), V::from_array(to), weights).to_array();
-            if let Some(line) = line.get(..values.len()) {
-                values.copy_from_slice(line);
-            }
             first += LANES;
+        }
+        if !rest.is_empty() {
+            if let Some(weights) = weights.next() {
+                let (mut from, mut to) = ([T::default(); LANES], [T::default(); LANES]);
+                for (at, (from, to)) in from.iter_mut().zip(&mut to).enumerate().take(rest.len()) {
+                    (*from, *to) = ends(first + at);
+                }
+                let line = number_between(simd, V::from_array(from), V::from_array(to), weights)
+                    .to_array();
+                for (dst, &src) in rest.iter_mut().zip(line.iter()) {
+                    *dst = src;
+                }
+            }
         }
     }
 }
@@ -893,6 +905,93 @@ mod tests {
                 target, expected,
                 "write_point from={from} to={to} xs={xs:?}"
             );
+        }
+    }
+
+    #[test]
+    fn interpolates_f64_across_chunk_boundaries_and_specials() {
+        let tas = TestAllocatorState::new();
+        let pairs: &[(f64, f64, (f64, f64, f64))] = &[
+            (10.0, 20.0, (1.0, 1.0, 2.0)),
+            (20.0, 10.0, (1.0, 3.0, 4.0)),
+            (-100.5, -250.5, (3.0, 1.0, 4.0)),
+            (-0.0, -0.0, (1.0, 1.0, 2.0)),
+            (-0.0, 0.0, (1.0, 1.0, 2.0)),
+            (0.0, -0.0, (0.0, 0.0, 0.0)),
+            (f64::NAN, 5.0, (1.0, 1.0, 2.0)),
+            (5.0, f64::NAN, (1.0, 1.0, 2.0)),
+            (f64::INFINITY, 10.0, (1.0, 1.0, 2.0)),
+            (10.0, f64::NEG_INFINITY, (1.0, 1.0, 2.0)),
+            (f64::INFINITY, f64::NEG_INFINITY, (1.0, 1.0, 2.0)),
+            (1.0, f64::INFINITY, (0.0, 0.0, 0.0)),
+            (1.0, f64::NEG_INFINITY, (0.0, 0.0, 0.0)),
+            (1.0, f64::NAN, (0.0, 0.0, 0.0)),
+            (-1.25e12, -3.75e12, (2.0, 6.0, 8.0)),
+            (42.25, -17.75, (7.0, 3.0, 10.0)),
+            (1e-300, -1e-300, (1.0, 1.0, 2.0)),
+            (1e300, -1e300, (1.0, 3.0, 4.0)),
+            (3.5, 3.5, (5.0, 9.0, 14.0)),
+        ];
+        assert!(pairs.len() >= 2 * LANES + 3);
+
+        let lengths = [
+            0,
+            1,
+            LANES - 1,
+            LANES,
+            LANES + 1,
+            2 * LANES - 1,
+            2 * LANES,
+            2 * LANES + 3,
+        ];
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for len in lengths {
+                let chunks = len.div_ceil(LANES);
+                let mut weights = AcVec::new_in(tas.allocator());
+                weights
+                    .resize(
+                        chunks,
+                        Weights { from: splat(0.0), to: splat(0.0), sum: splat(1.0) },
+                    )
+                    .unwrap();
+                for (i, &(_, _, (wf, wt, ws))) in pairs[..len].iter().enumerate() {
+                    let w = &mut weights[i / LANES];
+                    let lane = i % LANES;
+                    w.from[lane] = wf;
+                    w.to[lane] = wt;
+                    w.sum[lane] = ws;
+                }
+                let mut out = vec![0.0f64; len];
+                dispatch(
+                    tier,
+                    Interpolate {
+                        weights: &weights[..],
+                        ends: |row: usize| (pairs[row].0, pairs[row].1),
+                        values: &mut out,
+                    },
+                );
+                for (row, &(from, to, (wf, wt, ws))) in pairs[..len].iter().enumerate() {
+                    // Compare against single-lane `WritePoint` (exact SIMD semantics including FMA).
+                    let point_w = Weights { from: splat(wf), to: splat(wt), sum: splat(ws) };
+                    let expected = dispatch(tier, WritePoint { from, to, weights: point_w });
+                    if expected.is_nan() {
+                        assert!(
+                            out[row].is_nan(),
+                            "{}: len={len} row={row} from={from} to={to} got={}",
+                            tier.isa().name(),
+                            out[row]
+                        );
+                    } else {
+                        assert_eq!(
+                            out[row].to_bits(),
+                            expected.to_bits(),
+                            "{}: len={len} row={row} from={from} to={to} got={} expected={expected}",
+                            tier.isa().name(),
+                            out[row]
+                        );
+                    }
+                }
+            }
         }
     }
 }

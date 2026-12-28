@@ -131,7 +131,8 @@ impl Cell for [u64; 4] {
     #[inline(always)]
     fn load(values: &[Self; LANES]) -> Words<4> {
         let (front, back) = values.as_flattened().split_at(2 * LANES);
-        let half = |rows: &[u64]| {
+        let half = #[inline(always)]
+        |rows: &[u64]| {
             let (a, b) = rows.split_at(LANES);
             let (a, b): (V<u64>, V<u64>) = (V::from_slice(a), V::from_slice(b));
             (
@@ -152,7 +153,8 @@ impl Cell for [u64; 4] {
     fn store([w0, w1, w2, w3]: Words<4>) -> [Self; LANES] {
         let mut out = [[0; 4]; LANES];
         let (front, back) = out.as_flattened_mut().split_at_mut(2 * LANES);
-        let half = |rows: &mut [u64], w01: V<u64>, w23: V<u64>| {
+        let half = #[inline(always)]
+        |rows: &mut [u64], w01: V<u64>, w23: V<u64>| {
             let (a, b) = rows.split_at_mut(LANES);
             simd_swizzle!(w01, w23, [0, 4, 8, 12, 1, 5, 9, 13]).copy_to_slice(a);
             simd_swizzle!(w01, w23, [2, 6, 10, 14, 3, 7, 11, 15]).copy_to_slice(b);
@@ -511,8 +513,13 @@ where
                     *out = R::store(value);
                     let left = !ok & ALL_LANES;
                     if left != 0 {
-                        let first = block * LANES;
-                        one_by_one(failures, left, |lane| (first + lane, lane), &by_row, out)?;
+                        one_by_one(
+                            failures,
+                            left,
+                            Slots::Contiguous(block * LANES),
+                            &by_row,
+                            out,
+                        )?;
                     }
                 }
                 if !tail.is_empty() {
@@ -526,8 +533,13 @@ where
                     }
                     let left = !ok & ALL_LANES >> (LANES - tail.len());
                     if left != 0 {
-                        let first = count * LANES;
-                        one_by_one(failures, left, |lane| (first + lane, lane), &by_row, tail)?;
+                        one_by_one(
+                            failures,
+                            left,
+                            Slots::Contiguous(count * LANES),
+                            &by_row,
+                            tail,
+                        )?;
                     }
                 }
             }
@@ -545,11 +557,7 @@ where
                     }
                     let left = !ok & ALL_LANES >> (LANES - rows.len());
                     if left != 0 {
-                        let slot_of = |lane: usize| {
-                            let row = rows.get(lane).map_or(usize::MAX, |&row| row as usize);
-                            (row, row)
-                        };
-                        one_by_one(failures, left, slot_of, &by_row, values)?;
+                        one_by_one(failures, left, Slots::Selected(rows), &by_row, values)?;
                     }
                 }
             }
@@ -558,19 +566,33 @@ where
     }
 }
 
+/// Maps each lane of a fallback block to its logical row and output slot without capturing
+/// the active `Simd` tier in a closure type.
+enum Slots<'a> {
+    Contiguous(usize),
+    Selected(&'a [u32]),
+}
+
 /// Computes the row of each lane of `left` with `by_row`, or records why it
-/// fails. `slot_of` returns the row of a lane and its place in `out`.
+/// fails. `slots` maps each lane to its row and its place in `out`.
 #[inline(never)]
 fn one_by_one<R: Value>(
     failures: &mut Failures,
     mut left: u64,
-    slot_of: impl Fn(usize) -> (usize, usize),
+    slots: Slots<'_>,
     by_row: &impl Fn(usize) -> Result<R, RowError>,
     out: &mut [R],
 ) -> KernelResult<()> {
     while left != 0 {
-        let (row, slot) = slot_of(left.trailing_zeros() as usize);
+        let lane = left.trailing_zeros() as usize;
         left &= left - 1;
+        let (row, slot) = match slots {
+            Slots::Contiguous(first) => (first + lane, lane),
+            Slots::Selected(rows) => {
+                let row = rows.get(lane).map_or(usize::MAX, |&row| row as usize);
+                (row, row)
+            }
+        };
         match (by_row(row), out.get_mut(slot)) {
             (Ok(value), Some(slot)) => *slot = value,
             (Err(error), _) => failures.fail(row, error)?,

@@ -102,6 +102,18 @@ impl Renew for Collected {
 }
 
 impl Collected {
+    /// Total bulk memory currently held by this driver's collected rows, arena, and linked values.
+    pub fn allocated_bytes(&self) -> usize {
+        let linked = self.values.as_ref().map_or(0, |v| v.rows.allocated_bytes());
+        self.rows.allocated_bytes() + self.arena.allocated() + self.apart.allocated_bytes() + linked
+    }
+
+    /// Releases all bulk row, arena, and linked-payload buffers held by this driver's collection.
+    pub fn free(&mut self) {
+        let mut excess = Excess::new(usize::MAX);
+        self.renew(&mut excess);
+    }
+
     pub fn boxed(spec: &JoinSpec, allocator: &QdbAllocator) -> KernelResult<Source> {
         let mut seen = AcVec::with_capacity_in(spec.keys.columns().len(), allocator.clone())?;
         seen.resize_with(spec.keys.columns().len(), || {
@@ -150,7 +162,8 @@ pub fn split(
 ) -> KernelResult<FailedCells> {
     let mut own = FailedCells::new(failed.allocator());
     let has_failed = !failed.is_empty();
-    let moved = |from, to| {
+    let moved = #[inline(always)]
+    |from, to| {
         if has_failed {
             move_failed(failed, from, to, &mut own)
         } else {
@@ -163,7 +176,13 @@ pub fn split(
         Split::ByPlace(parts) => with_word!(form, W => {
             // SAFETY: the rows are written and start with their word.
             let part_of = |start, len, own: &mut _| unsafe {
-                dispatch(tier, Loop(|| parts.of_rows::<W>(start, stride, len, own)))
+                dispatch(
+                    tier,
+                    Loop(
+                        #[inline(always)]
+                        || parts.of_rows::<W>(start, stride, len, own),
+                    ),
+                )
             };
             rows.split_by(parts.count(), stride, tier, part_of, moved)?
         }),

@@ -34,7 +34,7 @@ use crate::kernel::key_columns::{KeyForm, KeyReader, Keys, SymbolKeys};
 use crate::kernel::key_runs::{RunKeys, Starts, Told};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
-use crate::kernel::row_store::copy_rows;
+use crate::kernel::row_store::fill_rows;
 use crate::kernel::simd::{Tier, CHUNK};
 use std::ops::Range;
 
@@ -189,8 +189,8 @@ impl Making<'_> {
         // the states. The rest is forwarded to the caller.
         unsafe {
             keys.store(layout, at, groups, Some(texts))?;
-            let states = groups.iter().map(|&group| (empty, group + offset));
-            copy_rows(states, spec.state_size);
+            let states = groups.iter().map(|&group| group + offset);
+            fill_rows(empty, states, spec.state_size);
         }
         Ok(())
     }

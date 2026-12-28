@@ -483,9 +483,12 @@ impl<T: Element, const IS_SYMBOL: bool> SimdTask for AddRuns<'_, T, IS_SYMBOL> {
                 return Ok(());
             }
         }
-        each_run(&values, sel, |rows| {
-            T::add_run_slice::<IS_SYMBOL>(state, rows, sel.len(), heap)
-        })
+        each_run(
+            &values,
+            sel,
+            #[inline(always)]
+            |rows| T::add_run_slice::<IS_SYMBOL>(state, rows, sel.len(), heap),
+        )
     }
 }
 

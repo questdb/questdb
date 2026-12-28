@@ -7,7 +7,7 @@
 mod converters;
 /// Delta-binary-packed primitive decoder (`DELTA_BINARY_PACKED`).
 mod delta_binary_packed;
-/// Delta-length-byte-array VarcharSlice decoder (`DELTA_LENGTH_BYTE_ARRAY`).
+/// Delta-length-byte-array values and VarcharSlice decoder (`DELTA_LENGTH_BYTE_ARRAY`).
 mod delta_length_array;
 /// Dictionary page readers and dictionary lookup abstractions.
 mod dictionary;
@@ -39,6 +39,7 @@ pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
 pub(crate) use delta_binary_packed::MiniblockIterator;
 pub use delta_length_array::DeltaLAVarcharSliceDecoder;
+pub(crate) use delta_length_array::DeltaLengthValues;
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
 pub use rle::{RepeatN, RleBooleanDecoder, RleIterator};
 pub(crate) use rle_dict_codes::{

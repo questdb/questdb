@@ -95,13 +95,33 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
     }
 
     @Override
-    public boolean hasExternalRows() {
-        return false;
+    public void destroy() {
+        while (drivers.size() > 0) {
+            destroyLastDriver();
+        }
+        if (grouping != 0) {
+            NativeStreamGroups.destroy(grouping);
+            grouping = 0;
+            if (memory != null) {
+                memory.remove(this);
+            }
+        }
+        isComplete = false;
     }
 
     @Override
     public int getMemoryTag() {
         return MemoryTag.NATIVE_GROUP_BY_FUNCTION;
+    }
+
+    @Override
+    public boolean hasExternalRows() {
+        return false;
+    }
+
+    @Override
+    public boolean isSolo() {
+        return true;
     }
 
     @Override
@@ -139,12 +159,7 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
         if (first != null) {
             first.release();
         }
-        if (memory != null && isComplete && isSpecFixed && failure == null) {
-            // the first driver runs a query of few rows alone
-            while (drivers.size() > 1) {
-                destroyLastDriver();
-            }
-        } else {
+        if (!(memory != null && isComplete && isSpecFixed && failure == null)) {
             // the objects may have stopped half way
             destroy();
         }
@@ -152,6 +167,32 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
             destroySpec();
         }
         return failure;
+    }
+
+    @Override
+    public void renew() {
+        NativeStreamGroups.renew(grouping, memory.getExcessBytes());
+        for (int i = drivers.size() - 1; i >= 0; i--) {
+            NativeStreamGroups.renewDriver(drivers.getQuick(i), memory.getExcessBytes());
+        }
+        while (drivers.size() > 1 && memory.getExcessBytes() > 0) {
+            destroyLastDriver();
+        }
+        isComplete = false;
+    }
+
+    /**
+     * Seeds the shared {@link FirstObservation} from {@code scan} on the owner thread before drivers start when
+     * plan-time lineage proved the scan's first timestamp is the exact first observation.
+     */
+    @Override
+    public void seedFirstObservation(MorselScan scan) {
+        if (first != null && spec.canPeekScanOrigin() && !first.isAlone() && first.isOpen()) {
+            final long origin = scan.peekFirstTimestamp();
+            if (origin != Numbers.LONG_NULL) {
+                first.seed(origin);
+            }
+        }
     }
 
     @Override
@@ -167,20 +208,6 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
         isAlone = isLeading;
         if (!isLeading) {
             stages.getQuick(0).endLead();
-        }
-    }
-
-    /**
-     * Seeds the shared {@link FirstObservation} from {@code scan} on the owner thread before drivers start when
-     * plan-time lineage proved the scan's first timestamp is the exact first observation.
-     */
-    @Override
-    public void seedFirstObservation(MorselScan scan) {
-        if (first != null && spec.canPeekScanOrigin() && !first.isAlone() && first.isOpen()) {
-            final long origin = scan.peekFirstTimestamp();
-            if (origin != Numbers.LONG_NULL) {
-                first.seed(origin);
-            }
         }
     }
 
@@ -243,21 +270,6 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
         return ExecutionMemory.allocator(memory, getMemoryTag(), tracker);
     }
 
-    @Override
-    public void destroy() {
-        while (drivers.size() > 0) {
-            destroyLastDriver();
-        }
-        if (grouping != 0) {
-            NativeStreamGroups.destroy(grouping);
-            grouping = 0;
-            if (memory != null) {
-                memory.remove(this);
-            }
-        }
-        isComplete = false;
-    }
-
     private void destroyLastDriver() {
         final int last = drivers.size() - 1;
         NativeStreamGroups.destroyDriver(drivers.getQuick(last));
@@ -272,15 +284,6 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
         for (int i = 0, n = calls.size(); i < n; i++) {
             calls.getQuick(i).release();
         }
-    }
-
-    @Override
-    public void renew() {
-        NativeStreamGroups.renew(grouping, memory.getExcessBytes());
-        for (int i = drivers.size() - 1; i >= 0; i--) {
-            NativeStreamGroups.renewDriver(drivers.getQuick(i), memory.getExcessBytes());
-        }
-        isComplete = false;
     }
 
     /**

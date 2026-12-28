@@ -38,6 +38,7 @@ import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.PhysicalBatchGate;
 import io.questdb.griffin.batch.PhysicalGate;
 import io.questdb.griffin.batch.PhysicalGuardedSource;
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.batch.agg.FillSpec;
 import io.questdb.griffin.batch.agg.GroupSpec;
 import io.questdb.griffin.batch.agg.LatestOnSpec;
@@ -117,6 +118,7 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -557,7 +559,7 @@ public final class BatchPlanGenerator {
         final Parallelism parallelism = Parallelism.of(executionContext, workerLimit);
         state.plan(parallelism, set, updated);
         state.runtimeFilters = runtimeFilterCatalog != null && !runtimeFilterCatalog.isEmpty()
-                ? new RuntimeFilterRegistry(runtimeFilterCatalog) : null;
+                ? new RuntimeFilterRegistry(runtimeFilterCatalog, planTables) : null;
         printer.of(root, enclosing);
         BatchFallibility.deriveValueFacts(root);
         deliveries.plan(root, state.observedDrivingPlans);
@@ -1010,6 +1012,9 @@ public final class BatchPlanGenerator {
      * {@link #driven}, and one driver reads the group of an aggregate without keys. Takes {@code rows}, unless it fails.
      */
     private PlanRows grouped(DriverRows rows, AggregatePlan aggregate, int base, int top) throws SqlException {
+        if (top >= base && state.chain.getQuick(top) instanceof AggregatePlan outer && isCountOverGroups(aggregate, outer)) {
+            return countedGroups(rows, aggregate, outer, base, top - 1);
+        }
         final int drivers = state.parallelism().getDrivers();
         final PhysicalHashGroups groups = new PhysicalHashGroups(GroupSpec.of(aggregate, rows.metadata(), state.rowNumbers.get(aggregate)));
         final PhysicalSegment segment;
@@ -1059,6 +1064,66 @@ public final class BatchPlanGenerator {
             throw th;
         }
         return pipeline(segment, groups.getSpec().getMetadata(), base, top, null, operators);
+    }
+
+    /**
+     * Lowers a single-group {@code count()} {@code outer} directly over a keyed aggregate {@code inner} with no
+     * aggregates into a 2-segment plan: parallel drivers run {@code inner} in count-only mode and a single worker
+     * emits the merged distinct group count in O(1) without retaining partitions or reading keys back out.
+     */
+    private PlanRows countedGroups(DriverRows rows, AggregatePlan inner, AggregatePlan outer, int base, int top) throws SqlException {
+        final int drivers = state.parallelism().getDrivers();
+        final PhysicalHashGroups groups = new PhysicalHashGroups(GroupSpec.ofCountOnly(inner, rows.metadata()));
+        final PhysicalSegment segment;
+        try {
+            segment = rows.collect(groups);
+        } catch (Throwable th) {
+            Misc.free(groups, th);
+            throw th;
+        }
+        final RecordMetadata outerMetadata = rowCountMetadata(outer);
+        final ExplainNode label = explainer.explain(outer).detail("keys", printer.groupingKeysText(inner)).workers(1);
+        if (drivers > 1) {
+            label.note("counts merged groups");
+        }
+        PhysicalHashGroupBy result = null;
+        final ObjList<PhysicalOperator<?>> operators = new ObjList<>();
+        try {
+            result = PhysicalHashGroupBy.ofGroupCount(groups, outerMetadata.getColumnCount(), segment.getHandle());
+            result.show(label);
+            operators.add(result);
+            result = null;
+            attachLevel4RuntimeFilters(operators, outerMetadata, outer);
+        } catch (Throwable th) {
+            if (result != null) {
+                Misc.free(result, th);
+            } else if (operators.size() == 0) {
+                Misc.free(groups, th);
+            }
+            Misc.freeObjList(operators, th);
+            Misc.free(segment, th);
+            throw th;
+        }
+        return pipeline(segment, outerMetadata, base, top, null, operators);
+    }
+
+    private boolean isCountOverGroups(AggregatePlan inner, AggregatePlan outer) {
+        return BatchAggregateCompiler.isRowCountOnly(outer)
+                && !inner.isSingleGroup()
+                && !inner.hasGroupingSets()
+                && inner.getAggregates().size() == 0
+                && !sharedResults.isProducer(inner)
+                && !state.hasLevel4RuntimeFilters(inner)
+                && !aggregates.needsSort(inner, false);
+    }
+
+    private static RecordMetadata rowCountMetadata(AggregatePlan outer) {
+        final OutputSchema output = outer.getOutput();
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            metadata.add(new TableColumnMetadata(PlanRules.uniqueName(metadata, LogicalPlans.outputColumnName(outer, i)), output.getColumnType(i)));
+        }
+        return metadata;
     }
 
     boolean feedsSharedProducer(int base, int top) {
@@ -1318,7 +1383,20 @@ public final class BatchPlanGenerator {
                 }
                 final boolean deferResult = (groupTop < i || stage instanceof ProjectPlan)
                         && hasUnstableStage(stage) && feedsResult(state.chain.getQuick(groupTop));
-                if (groupTop < i || hasUnionProjection || deferResult) {
+                if (i > base && stage instanceof AggregatePlan inner && state.chain.getQuick(i - 1) instanceof AggregatePlan outer
+                        && isCountOverGroups(inner, outer) && !BatchAggregatePlanner.canStream(inner)
+                        && lowering.groupLimit(inner) == null && !hasUnionProjection && groupTop == i && !deferResult) {
+                    final GroupSpec spec = GroupSpec.ofCountOnly(inner, metadata);
+                    final RecordMetadata outerMetadata = rowCountMetadata(outer);
+                    final int start = operators.size();
+                    spec.addProjection(operators, state.scope());
+                    operators.add(PhysicalHashGroupBy.ofGroupCount(new PhysicalHashGroups(spec), outerMetadata.getColumnCount(), null));
+                    PhysicalOperator.joinLast(operators, start);
+                    operators.getLast().show(explainer.explain(outer).detail("keys", printer.groupingKeysText(inner)).choice(aggregates.serialChoice(inner)));
+                    metadata = outerMetadata;
+                    i--;
+                    attachLevel4RuntimeFilters(operators, metadata, outer);
+                } else if (groupTop < i || hasUnionProjection || deferResult) {
                     metadata = lowering.lowerOrderSensitive(i, groupTop, scan, segment, metadata, operators, hasUnionProjection || deferResult);
                     i = groupTop;
                     attachLevel4RuntimeFilters(operators, metadata, state.chain.getQuick(i));

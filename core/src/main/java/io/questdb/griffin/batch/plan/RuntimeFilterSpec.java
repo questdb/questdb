@@ -31,6 +31,7 @@ import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.std.IntList;
 import io.questdb.std.str.CharSink;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Immutable plan-level specification of one dynamic runtime filter produced by a hash join build.
@@ -43,11 +44,23 @@ public final class RuntimeFilterSpec {
     private final String buildKeyText;
     private final RuntimeFilterCatalog.Condition condition;
     private final Handle<RuntimeFilter> handle;
+    private final boolean hasPruningConsumer;
     private final boolean isComposite;
     private final IntList joinKeyIndices;
     private final IntList keysNullEqual;
     private final String label;
     private final String probeKeyText;
+
+    @TestOnly
+    public static RuntimeFilterSpec forTesting(String label, int keyType) {
+        final IntList keyIndices = new IntList(1);
+        keyIndices.add(0);
+        final IntList keyTypes = new IntList(1);
+        keyTypes.add(keyType);
+        final IntList nullEqual = new IntList(1);
+        nullEqual.add(1);
+        return new RuntimeFilterSpec(label, RuntimeFilterCatalog.Condition.ALWAYS, keyIndices, keyTypes, nullEqual, "b.k", "p.k", false);
+    }
 
     RuntimeFilterSpec(
             String label,
@@ -56,7 +69,8 @@ public final class RuntimeFilterSpec {
             IntList buildKeyTypes,
             IntList keysNullEqual,
             String buildKeyText,
-            String probeKeyText
+            String probeKeyText,
+            boolean hasPruningConsumer
     ) {
         assert joinKeyIndices.size() > 0;
         assert joinKeyIndices.size() == buildKeyTypes.size();
@@ -68,6 +82,7 @@ public final class RuntimeFilterSpec {
         this.keysNullEqual = new IntList(keysNullEqual);
         this.buildKeyText = buildKeyText;
         this.probeKeyText = probeKeyText;
+        this.hasPruningConsumer = hasPruningConsumer;
         this.isComposite = joinKeyIndices.size() > 1;
         this.handle = new Handle<>("runtime filter " + label);
     }
@@ -115,6 +130,10 @@ public final class RuntimeFilterSpec {
 
     String getProbeKeyText() {
         return probeKeyText;
+    }
+
+    public boolean hasPruningConsumer() {
+        return hasPruningConsumer;
     }
 
     public boolean isActiveFor(boolean isMasterBuilt) {

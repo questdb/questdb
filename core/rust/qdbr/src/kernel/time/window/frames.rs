@@ -35,8 +35,7 @@ use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::lists::{renew_all, room_for, Excess, Renew};
-use crate::kernel::simd::{dispatch, Tier};
-use crate::kernel::sort::run::Loop;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::lookup::{first_error, RowTimes};
 use crate::kernel::time::reach::{Reach, RowReach};
@@ -256,12 +255,28 @@ impl Frames {
             &mut *self.starts,
         );
         if let (Some(before), Some(after)) = (self.before.constant(), self.after.constant()) {
-            let bound = || bound_each(spec.clocks, times, |_| (before, after), bounds);
-            dispatch(self.tier, Loop(bound));
+            dispatch(
+                self.tier,
+                BoundFrames {
+                    clocks: spec.clocks,
+                    times,
+                    lengths: #[inline(always)]
+                    |_| (before, after),
+                    bounds,
+                },
+            );
         } else {
             let (before, after) = (self.before.lengths()?, self.after.lengths()?);
-            let bound = || bound_each(spec.clocks, times, |row| (before(row), after(row)), bounds);
-            dispatch(self.tier, Loop(bound));
+            dispatch(
+                self.tier,
+                BoundFrames {
+                    clocks: spec.clocks,
+                    times,
+                    lengths: #[inline(always)]
+                    |row| (before(row), after(row)),
+                    bounds,
+                },
+            );
         }
         Ok(())
     }
@@ -323,19 +338,20 @@ impl Frames {
             self.places.resize_with(places, Place::default)?;
         }
         let Self { from, to, places, .. } = self;
-        let bounds = from.through.iter().zip(to.through.iter());
-        let counts = room_for(rows, &mut from.counts)?.iter_mut();
-        let counts = counts.zip(room_for(rows, &mut to.counts)?);
-        let count = || {
-            for ((key, (&before, &last)), (from, to)) in keys.zip(bounds).zip(counts) {
-                let place = place_of(places, key.start);
-                let own = times.get(key).unwrap_or_default();
-                place.from = count_through(own, before, place.from);
-                place.to = count_through(own, last, place.to.max(place.from));
-                (*from, *to) = (place.from as u64, place.to as u64);
-            }
-        };
-        dispatch(self.tier, Loop(count));
+        let from_counts = room_for(rows, &mut from.counts)?;
+        let to_counts = room_for(rows, &mut to.counts)?;
+        dispatch(
+            self.tier,
+            CountFrames {
+                places,
+                times,
+                keys,
+                from_through: &from.through,
+                to_through: &to.through,
+                from_counts,
+                to_counts,
+            },
+        );
         Ok(())
     }
 
@@ -364,39 +380,156 @@ impl Frames {
         &mut self,
         spec: &FrameSpec,
         times: &[i64],
-        keys: impl Iterator<Item = Range<usize>>,
+        keys: impl ExactSizeIterator<Item = Range<usize>>,
     ) -> KernelResult<()> {
         let Self { from, to, starts, windows, candidates, opens, .. } = self;
         windows.clear();
         candidates.clear();
         opens.clear();
-        let counts = from.counts.iter().zip(to.counts.iter());
-        let counts = counts.map(|(&from, &to)| (from as usize, to.max(from) as usize));
-        let bounds = from.through.iter().zip(starts.iter());
-        let rows = keys.zip(counts).zip(bounds);
+        let count = keys
+            .len()
+            .min(from.counts.len())
+            .min(to.counts.len())
+            .min(from.through.len())
+            .min(starts.len());
+        windows.resize_with(count, || 0..0)?;
+        if spec.has_candidates {
+            candidates.resize_with(count, || Candidates { first: 0, ties_end: 0 })?;
+        }
+        if spec.parts.prevailing == Prevailing::InLeft {
+            opens.resize(count, false)?;
+        }
+        dispatch(
+            self.tier,
+            PlaceFrames {
+                prevailing: spec.parts.prevailing,
+                has_candidates: spec.has_candidates,
+                times,
+                keys,
+                from_counts: &from.counts[..count],
+                to_counts: &to.counts[..count],
+                from_through: &from.through[..count],
+                starts: &starts[..count],
+                windows: &mut windows[..count],
+                candidates: &mut candidates[..],
+                opens: &mut opens[..],
+            },
+        );
+        Ok(())
+    }
+}
+
+struct BoundFrames<'a, F> {
+    clocks: Clocks,
+    times: &'a [i64],
+    lengths: F,
+    bounds: (&'a mut [i64], &'a mut [i64], &'a mut [i64]),
+}
+
+impl<F: Fn(usize) -> (i64, i64)> SimdTask for BoundFrames<'_, F> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        bound_each(self.clocks, self.times, self.lengths, self.bounds);
+    }
+}
+
+struct CountFrames<'a, K> {
+    places: &'a mut [Place],
+    times: &'a [i64],
+    keys: K,
+    from_through: &'a [i64],
+    to_through: &'a [i64],
+    from_counts: &'a mut [u64],
+    to_counts: &'a mut [u64],
+}
+
+impl<K: Iterator<Item = Range<usize>>> SimdTask for CountFrames<'_, K> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let bounds = self.from_through.iter().zip(self.to_through.iter());
+        let counts = self.from_counts.iter_mut().zip(self.to_counts.iter_mut());
+        for ((key, (&before, &last)), (from, to)) in self.keys.zip(bounds).zip(counts) {
+            let place = place_of(self.places, key.start);
+            let own = self.times.get(key).unwrap_or_default();
+            place.from = count_through(own, before, place.from);
+            place.to = count_through(own, last, place.to.max(place.from));
+            (*from, *to) = (place.from as u64, place.to as u64);
+        }
+    }
+}
+
+struct PlaceFrames<'a, K> {
+    prevailing: Prevailing,
+    has_candidates: bool,
+    times: &'a [i64],
+    keys: K,
+    from_counts: &'a [u64],
+    to_counts: &'a [u64],
+    from_through: &'a [i64],
+    starts: &'a [i64],
+    windows: &'a mut [Range<usize>],
+    candidates: &'a mut [Candidates],
+    opens: &'a mut [bool],
+}
+
+impl<K: Iterator<Item = Range<usize>>> SimdTask for PlaceFrames<'_, K> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self {
+            prevailing,
+            has_candidates,
+            times,
+            keys,
+            from_counts,
+            to_counts,
+            from_through,
+            starts,
+            windows,
+            candidates,
+            opens,
+        } = self;
         // whether no row of the window has its first time
-        let is_open = |key: &Range<usize>, from: usize, start: i64| {
+        let is_open = #[inline(always)]
+        |key: &Range<usize>, from: usize, start: i64| {
             let first = key.start + from;
             first == key.end || times.get(first).is_some_and(|&time| time > start)
         };
-        let find = || match spec.parts.prevailing {
+        match prevailing {
             Prevailing::Nowhere => {
-                windows.extend(rows.map(|((key, (from, to)), _)| key.start + from..key.start + to))
+                for (at, key) in keys.take(windows.len()).enumerate() {
+                    let from = from_counts[at] as usize;
+                    let to = to_counts[at].max(from_counts[at]) as usize;
+                    windows[at] = key.start + from..key.start + to;
+                }
             }
-            Prevailing::InSide if !spec.has_candidates => {
-                windows.extend(rows.map(|((key, (from, to)), (&before, &start))| {
+            Prevailing::InSide if !has_candidates => {
+                for (at, key) in keys.take(windows.len()).enumerate() {
+                    let from = from_counts[at] as usize;
+                    let to = to_counts[at].max(from_counts[at]) as usize;
+                    let before = from_through[at];
+                    let start = starts[at];
                     let has_first = before != NULL_TIME
                         && from > 0
                         && times.get(key.start + from - 1) != Some(&NULL_TIME)
                         && is_open(&key, from, start);
-                    key.start + from - has_first as usize..key.start + to
-                }))
+                    windows[at] = key.start + from - has_first as usize..key.start + to;
+                }
             }
             prevailing => {
-                for ((key, (from, to)), (&before, &start)) in rows {
+                for (at, key) in keys.take(windows.len()).enumerate() {
+                    let from = from_counts[at] as usize;
+                    let to = to_counts[at].max(from_counts[at]) as usize;
+                    let before = from_through[at];
+                    let start = starts[at];
                     let first = key.start;
-                    windows.push(first + from..first + to)?;
-                    let opens_it = if spec.has_candidates {
+                    windows[at] = first + from..first + to;
+                    let opens_it = if has_candidates {
                         let own = times.get(key).unwrap_or_default();
                         let ties = if before == NULL_TIME {
                             from
@@ -408,20 +541,17 @@ impl Frames {
                         } else {
                             first + count_through(own, NULL_TIME, 0).min(from)
                         };
-                        candidates
-                            .push(Candidates { first: cand_first, ties_end: first + ties })?;
+                        candidates[at] = Candidates { first: cand_first, ties_end: first + ties };
                         true
                     } else {
                         is_open(&key, from, start)
                     };
                     if prevailing == Prevailing::InLeft {
-                        opens.push(opens_it && before != NULL_TIME)?;
+                        opens[at] = opens_it && before != NULL_TIME;
                     }
                 }
-                Ok(())
             }
-        };
-        Ok(dispatch(self.tier, Loop(find))?)
+        }
     }
 }
 

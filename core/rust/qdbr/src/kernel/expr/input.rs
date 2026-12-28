@@ -498,6 +498,45 @@ impl PatternHead {
     }
 }
 
+/// A per-text predicate evaluated inside a tier-dispatched pattern loop.
+pub trait TextPred<U>: Copy {
+    fn test<S: Simd>(self, simd: S, text: &[U], is_ascii: bool) -> bool;
+}
+
+impl<U, F: Fn(&[U], bool) -> bool + Copy> TextPred<U> for F {
+    #[inline(always)]
+    fn test<S: Simd>(self, _: S, text: &[U], is_ascii: bool) -> bool {
+        self(text, is_ascii)
+    }
+}
+
+struct PatternCheck<E, F, V, const CHECKED: bool> {
+    is_decided: bool,
+    f: F,
+    is_valid: V,
+    encoding: std::marker::PhantomData<E>,
+}
+
+impl<E, F: Copy, V: Copy, const CHECKED: bool> Copy for PatternCheck<E, F, V, CHECKED> {}
+
+impl<E, F: Copy, V: Copy, const CHECKED: bool> Clone for PatternCheck<E, F, V, CHECKED> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: Encoding, F: TextPred<E::Unit>, V: Fn(&[E::Unit]) -> bool + Copy, const CHECKED: bool>
+    TextPred<u8> for PatternCheck<E, F, V, CHECKED>
+{
+    #[inline(always)]
+    fn test<S: Simd>(self, simd: S, bytes: &[u8], is_ascii: bool) -> bool {
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        (self.is_decided || self.f.test(simd, units, is_ascii))
+            && (!CHECKED || is_ascii || (self.is_valid)(units))
+    }
+}
+
 /// Evaluates a text pattern directly over a column of encoding `E` without materializing a `View`
 /// vector. `VarcharEntries` checks up to 6 inline prefix bytes in SIMD before touching data memory;
 /// `StringEntries` checks length and up to 2 UTF-16 units in one 8-byte load.
@@ -515,7 +554,7 @@ pub unsafe fn load_pattern_matches<E: Encoding, const CHECKED: bool>(
     column: u32,
     cx: &mut Cx,
     head: PatternHead,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
 ) -> KernelResult<()> {
@@ -536,7 +575,7 @@ pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
     column: u32,
     cx: &mut Cx,
     head: PatternHead,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     cache: Option<&mut DictBitCache>,
     out: &mut Vector,
@@ -553,11 +592,11 @@ pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
     unsafe {
         match (E::TYPE.tag(), desc.layout) {
             (tag::VARCHAR, layout::VARCHAR) => {
-                // SAFETY: `E::TYPE` is `VARCHAR`, so `E::Unit` is `u8` (checked via `units_of`).
-                let check = |bytes: &[u8], is_ascii: bool| {
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    (head.is_decided || f(units, is_ascii))
-                        && (!CHECKED || is_ascii || is_valid(units))
+                let check = PatternCheck::<E, _, _, CHECKED> {
+                    is_decided: head.is_decided,
+                    f,
+                    is_valid,
+                    encoding: std::marker::PhantomData,
                 };
                 match head.prefix_bytes {
                     0 => match_varchar_pattern::<0, CHECKED>(desc, column, cx, head, check, out),
@@ -569,17 +608,21 @@ pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
             }
             (tag::VARCHAR, layout::VARCHAR_SLICE) => {
                 let is_decided = head.is_decided && head.prefix_bytes == 0;
-                let check = |bytes: &[u8], is_ascii: bool| {
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    (is_decided || f(units, is_ascii)) && (!CHECKED || is_ascii || is_valid(units))
+                let check = PatternCheck::<E, _, _, CHECKED> {
+                    is_decided,
+                    f,
+                    is_valid,
+                    encoding: std::marker::PhantomData,
                 };
                 match_slice_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
             }
             (tag::VARCHAR, layout::DICT) => {
                 let is_decided = head.is_decided && head.prefix_bytes == 0;
-                let check = |bytes: &[u8], is_ascii: bool| {
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    (is_decided || f(units, is_ascii)) && (!CHECKED || is_ascii || is_valid(units))
+                let check = PatternCheck::<E, _, _, CHECKED> {
+                    is_decided,
+                    f,
+                    is_valid,
+                    encoding: std::marker::PhantomData,
                 };
                 match_dict_slice_pattern::<CHECKED>(
                     desc, column, cx, head, is_decided, check, cache, out,
@@ -587,9 +630,11 @@ pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
             }
             (tag::STRING, layout::STRING) => {
                 let is_decided = head.is_decided && head.prefix_bytes <= 4;
-                let check = |bytes: &[u8]| {
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    (is_decided || f(units, false)) && (!CHECKED || is_valid(units))
+                let check = PatternCheck::<E, _, _, CHECKED> {
+                    is_decided,
+                    f,
+                    is_valid,
+                    encoding: std::marker::PhantomData,
                 };
                 match_string_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
             }
@@ -624,7 +669,7 @@ pub unsafe fn load_substring_matches<
     cx: &mut Cx,
     head: PatternHead,
     needle: &SearchNeedle<E>,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
 ) -> KernelResult<()> {
@@ -652,7 +697,7 @@ pub unsafe fn load_substring_matches_cached<
     cx: &mut Cx,
     head: PatternHead,
     needle: &SearchNeedle<E>,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     cache: Option<&mut DictBitCache>,
     out: &mut Vector,
@@ -2060,35 +2105,85 @@ impl<E: Encoding> Matching<'_, E> {
     }
 }
 
+/// Per-chunk step run by [`ChunkedMap`] inside the active SIMD tier.
+trait ChunkStep<T> {
+    fn step<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<[T; LANES]>;
+}
+
+impl<T, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> ChunkStep<T> for F {
+    #[inline(always)]
+    fn step<S: Simd>(&self, _: S, rows: &[usize; LANES]) -> Option<[T; LANES]> {
+        self(rows)
+    }
+}
+
+enum ChunkOut<'a, T> {
+    Shared { row: usize, slot: &'a mut T },
+    Dense(&'a mut [T]),
+}
+
 /// Runs a [`LANES`]-wide chunked mapping loop over `mapping` and `sel`, writing `[T; LANES]` per
 /// step and returning `false` as soon as `step` encounters a malformed entry.
 struct ChunkedMap<'a, 'b, T, F> {
     mapping: &'a Mapping<'b>,
     sel: Sel<'a>,
     step: F,
-    values: &'a mut [T],
+    out: ChunkOut<'a, T>,
 }
 
 impl<'a, 'b, T, F> ChunkedMap<'a, 'b, T, F> {
     #[inline(always)]
     fn new(mapping: &'a Mapping<'b>, sel: Sel<'a>, step: F, values: &'a mut [T]) -> Self {
-        Self { mapping, sel, step, values }
+        Self { mapping, sel, step, out: ChunkOut::Dense(values) }
+    }
+
+    #[inline(always)]
+    fn shared(
+        mapping: &'a Mapping<'b>,
+        sel: Sel<'a>,
+        step: F,
+        row: usize,
+        slot: &'a mut T,
+    ) -> Self {
+        Self {
+            mapping,
+            sel,
+            step,
+            out: ChunkOut::Shared { row, slot },
+        }
     }
 }
 
-impl<T: Copy, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> SimdTask for ChunkedMap<'_, '_, T, F> {
+impl<T: Copy, F: ChunkStep<T>> SimdTask for ChunkedMap<'_, '_, T, F> {
     type Output = bool;
 
     #[inline(always)]
-    fn run<S: Simd>(mut self, _: S) -> bool {
-        match self.sel {
+    fn run<S: Simd>(self, simd: S) -> bool {
+        let Self { mapping, sel, step, out } = self;
+        let values = match out {
+            ChunkOut::Shared { row, slot } => {
+                let Some(chunk_values) = step.step(simd, &[row; LANES]) else {
+                    return false;
+                };
+                *slot = chunk_values[0];
+                return true;
+            }
+            ChunkOut::Dense(values) => values,
+        };
+        match sel {
             Sel::All(rows) => {
-                let is_inside = match *self.mapping {
-                    Mapping::Run { start, step: 1 } => self.whole(
+                let is_inside = match *mapping {
+                    Mapping::Run { start, step: 1 } => Self::whole(
+                        simd,
+                        &step,
+                        values,
                         #[inline(always)]
                         |row| array::from_fn(|lane| start as usize + row + lane),
                     ),
-                    Mapping::Index(index) => self.whole(
+                    Mapping::Index(index) => Self::whole(
+                        simd,
+                        &step,
+                        values,
                         #[inline(always)]
                         |row| {
                             array::from_fn(|lane| {
@@ -2096,42 +2191,62 @@ impl<T: Copy, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> SimdTask for Chunked
                             })
                         },
                     ),
-                    _ => {
-                        let mapping = self.mapping;
-                        self.whole(
-                            #[inline(always)]
-                            |row| mapping.lanes(row),
-                        )
-                    }
+                    _ => Self::whole(
+                        simd,
+                        &step,
+                        values,
+                        #[inline(always)]
+                        |row| mapping.lanes(row),
+                    ),
                 };
-                is_inside && self.some(rows - rows % LANES..rows)
+                is_inside && Self::some(simd, mapping, &step, values, rows - rows % LANES..rows)
             }
-            Sel::Rows(rows) => rows
-                .chunks(LANES)
-                .all(|rows| self.some(rows.iter().map(|&row| row as usize))),
+            Sel::Rows(rows) => {
+                for chunk in rows.chunks(LANES) {
+                    if !Self::some(
+                        simd,
+                        mapping,
+                        &step,
+                        values,
+                        chunk.iter().map(|&row| row as usize),
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 }
 
-impl<T: Copy, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> ChunkedMap<'_, '_, T, F> {
+impl<T: Copy, F: ChunkStep<T>> ChunkedMap<'_, '_, T, F> {
     /// Processes every full [`LANES`]-row chunk, reading physical rows from `physical(row)`.
     #[inline(always)]
-    fn whole(&mut self, physical: impl Fn(usize) -> [usize; LANES]) -> bool {
-        let Self { step, values, .. } = self;
+    fn whole<S: Simd>(
+        simd: S,
+        step: &F,
+        values: &mut [T],
+        physical: impl Fn(usize) -> [usize; LANES],
+    ) -> bool {
         let chunks = values.as_chunks_mut::<LANES>().0;
-        chunks.iter_mut().enumerate().all(|(chunk, out)| {
-            let chunk_values = step(&physical(chunk * LANES));
-            if let Some(chunk_values) = chunk_values {
-                *out = chunk_values;
-            }
-            chunk_values.is_some()
-        })
+        for (chunk, out) in chunks.iter_mut().enumerate() {
+            let Some(chunk_values) = step.step(simd, &physical(chunk * LANES)) else {
+                return false;
+            };
+            *out = chunk_values;
+        }
+        true
     }
 
     /// Processes at most [`LANES`] rows, repeating the first physical row in unused lanes.
     #[inline(always)]
-    fn some(&mut self, rows: impl Iterator<Item = usize> + Clone) -> bool {
-        let Self { step, values, mapping, .. } = self;
+    fn some<S: Simd>(
+        simd: S,
+        mapping: &Mapping,
+        step: &F,
+        values: &mut [T],
+        rows: impl Iterator<Item = usize> + Clone,
+    ) -> bool {
         let Some(first) = rows.clone().next() else {
             return true;
         };
@@ -2140,7 +2255,7 @@ impl<T: Copy, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> ChunkedMap<'_, '_, T
         for (physical, row) in physical.iter_mut().zip(rows.clone()) {
             *physical = mapping.physical(row);
         }
-        let Some(chunk_values) = step(&physical) else {
+        let Some(chunk_values) = step.step(simd, &physical) else {
             return false;
         };
         for (row, val) in rows.zip(chunk_values) {
@@ -2462,6 +2577,21 @@ unsafe fn read_binary_lengths<T: LengthOut>(
     )
 }
 
+trait PatternStep {
+    fn matches<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<Mask<i8, LANES>>;
+}
+
+struct PatternChunkStep<P>(P);
+
+impl<P: PatternStep> ChunkStep<u8> for PatternChunkStep<P> {
+    #[inline(always)]
+    fn step<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<[u8; LANES]> {
+        self.0
+            .matches(simd, rows)
+            .map(|found| boolean(found).to_array())
+    }
+}
+
 /// Runs `matches` over `mapping`, writing BOOLEAN outputs and reporting the first malformed row.
 fn run_pattern<E: Entries>(
     desc: &ColumnDesc,
@@ -2470,22 +2600,18 @@ fn run_pattern<E: Entries>(
     cx: &Cx,
     mapping: &Mapping,
     out: &mut Vector,
-    matches: impl Fn(&[usize; LANES]) -> Option<Mask<i8, LANES>>,
+    matches: impl PatternStep,
 ) -> KernelResult<()> {
     if let &Mapping::Shared(row) = mapping {
-        let Some(found) = matches(&[row; LANES]) else {
+        let mut value = 0u8;
+        let task = ChunkedMap::shared(mapping, cx.sel, PatternChunkStep(matches), row, &mut value);
+        if !dispatch(cx.tier, task) {
             return Err(outside(desc, column, row));
-        };
-        return out.set_scalar(found.test(0) as u8);
+        }
+        return out.set_scalar(value);
     }
     let values = out.dense::<u8>(cx.rows)?;
-    let task = ChunkedMap::new(
-        mapping,
-        cx.sel,
-        #[inline(always)]
-        |rows: &[usize; LANES]| matches(rows).map(|found| boolean(found).to_array()),
-        values,
-    );
+    let task = ChunkedMap::new(mapping, cx.sel, PatternChunkStep(matches), values);
     if !dispatch(cx.tier, task) {
         cx.sel.try_for_each(|row| {
             let physical = mapping.physical(row);
@@ -2502,12 +2628,13 @@ fn run_pattern<E: Entries>(
 /// `check`. Lanes already resolved by header/prefix checks skip `data` touches; see
 /// [`load_pattern_matches`].
 #[inline(always)]
-fn settle_varchar_pattern<'a, const CHECKED: bool>(
+fn settle_varchar_pattern<'a, const CHECKED: bool, S: Simd>(
+    simd: S,
     first: V<u32>,
     found: Mask<i32, LANES>,
     is_decided: bool,
     load_text: impl Fn(usize) -> Option<(&'a [u8], bool)>,
-    check: impl Fn(&[u8], bool) -> bool,
+    check: impl TextPred<u8>,
 ) -> Option<Mask<i8, LANES>> {
     if is_decided && !CHECKED {
         return Some(found.cast::<i8>());
@@ -2529,10 +2656,104 @@ fn settle_varchar_pattern<'a, const CHECKED: bool>(
         |lane| {
             let text = load_text(lane);
             is_inside.set(is_inside.get() & text.is_some());
-            text.is_some_and(|(bytes, is_ascii)| check(bytes, is_ascii))
+            match text {
+                Some((bytes, is_ascii)) => check.test(simd, bytes, is_ascii),
+                None => false,
+            }
         },
     );
     is_inside.get().then(|| Mask::from_bitmask(bits))
+}
+
+struct VarcharPatternStep<C, const PREFIX_MODE: u8, const CHECKED: bool> {
+    entries: VarcharEntries,
+    head: PatternHead,
+    min_len: V<u32>,
+    max_len: V<u32>,
+    prefix6: V<u64>,
+    fold6: V<u64>,
+    mask6: V<u64>,
+    prefix4: V<u32>,
+    fold4: V<u32>,
+    mask4: V<u32>,
+    check: C,
+}
+
+impl<C: TextPred<u8>, const PREFIX_MODE: u8, const CHECKED: bool> PatternStep
+    for VarcharPatternStep<C, PREFIX_MODE, CHECKED>
+{
+    #[inline(always)]
+    fn matches<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<Mask<i8, LANES>> {
+        let entries = self.entries;
+        let (first, prefix_ok): (V<u32>, Mask<i32, LANES>) = match PREFIX_MODE {
+            0 => {
+                let mut firsts = [0u32; LANES];
+                for (word, &row) in firsts.iter_mut().zip(rows) {
+                    // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                    *word = unsafe { read_at::<u32>(entries.aux, row * VarcharEntries::SIZE) };
+                }
+                (V::from_array(firsts), Mask::splat(true))
+            }
+            1 => {
+                let mut lows = [0u64; LANES];
+                for (word, &row) in lows.iter_mut().zip(rows) {
+                    // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                    *word = unsafe { read_at::<u64>(entries.aux, row * VarcharEntries::SIZE) };
+                }
+                let low = V::from_array(lows);
+                let first = low.cast::<u32>();
+                let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+                let inlined = (low >> splat(8)).cast::<u32>();
+                let split = (low >> splat(32)).cast::<u32>();
+                let head4 = is_inlined.select(inlined, split);
+                (
+                    first,
+                    ((head4 | self.fold4) & self.mask4).simd_eq(self.prefix4),
+                )
+            }
+            _ => {
+                let mut raw = [[0u64; 2]; LANES];
+                for (entry, &row) in raw.iter_mut().zip(rows) {
+                    // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                    *entry =
+                        unsafe { read_at::<[u64; 2]>(entries.aux, row * VarcharEntries::SIZE) };
+                }
+                let (a, b) = raw.as_flattened().split_at(LANES);
+                let (low, high) = V::from_slice(a).deinterleave(V::from_slice(b));
+                let first = low.cast::<u32>();
+                let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+                // For out-of-line rows, bytes 4..=9 sit in `low >> 32` and `high & 0xFFFF`;
+                // `mask6` clears bits 48..64 so `high << 32` needs no extra mask.
+                let inlined = low >> splat(8);
+                let split = (low >> splat(32)) | (high << splat(32));
+                let head6 = is_inlined.cast::<i64>().select(inlined, split);
+                (
+                    first,
+                    ((head6 | self.fold6) & self.mask6)
+                        .simd_eq(self.prefix6)
+                        .cast::<i32>(),
+                )
+            }
+        };
+        let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+        let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+        let raw_len = first >> splat(4);
+        let len = is_inlined.select(raw_len & splat(0xF), raw_len);
+        let found = !is_null & len.simd_ge(self.min_len) & len.simd_le(self.max_len) & prefix_ok;
+        settle_varchar_pattern::<CHECKED, _>(
+            simd,
+            first,
+            found,
+            self.head.is_decided,
+            #[inline(always)]
+            |lane| {
+                // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`, and the slice
+                // only lives for the duration of `check`.
+                unsafe { entries.text(rows[lane]) }
+            },
+            self.check,
+        )
+    }
 }
 
 /// Evaluates a pattern directly over `VarcharEntries`.
@@ -2550,92 +2771,62 @@ unsafe fn match_varchar_pattern<const PREFIX_MODE: u8, const CHECKED: bool>(
     column: u32,
     cx: &Cx,
     head: PatternHead,
-    check: impl Fn(&[u8], bool) -> bool + Copy,
+    check: impl TextPred<u8>,
     out: &mut Vector,
 ) -> KernelResult<()> {
     // SAFETY: forwarded to the caller.
     let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
-    let min_len = splat(head.min_len);
-    let max_len = splat(head.max_len);
-    let prefix6 = splat(head.prefix);
-    let fold6 = splat(head.fold);
-    let mask6 = splat(head.mask);
-    let prefix4 = splat(head.prefix as u32);
-    let fold4 = splat(head.fold as u32);
-    let mask4 = splat(head.mask as u32);
-    run_pattern(
-        desc,
-        column,
+    let step = VarcharPatternStep::<_, PREFIX_MODE, CHECKED> {
         entries,
-        cx,
-        &mapping,
-        out,
-        #[inline(always)]
-        |rows| {
-            let (first, prefix_ok): (V<u32>, Mask<i32, LANES>) = match PREFIX_MODE {
-                0 => {
-                    let mut firsts = [0u32; LANES];
-                    for (word, &row) in firsts.iter_mut().zip(rows) {
-                        // SAFETY: `mapping` guarantees `row` lies in `entries`.
-                        *word = unsafe { read_at::<u32>(entries.aux, row * VarcharEntries::SIZE) };
-                    }
-                    (V::from_array(firsts), Mask::splat(true))
-                }
-                1 => {
-                    let mut lows = [0u64; LANES];
-                    for (word, &row) in lows.iter_mut().zip(rows) {
-                        // SAFETY: `mapping` guarantees `row` lies in `entries`.
-                        *word = unsafe { read_at::<u64>(entries.aux, row * VarcharEntries::SIZE) };
-                    }
-                    let low = V::from_array(lows);
-                    let first = low.cast::<u32>();
-                    let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
-                    let inlined = (low >> splat(8)).cast::<u32>();
-                    let split = (low >> splat(32)).cast::<u32>();
-                    let head4 = is_inlined.select(inlined, split);
-                    (first, ((head4 | fold4) & mask4).simd_eq(prefix4))
-                }
-                _ => {
-                    let mut raw = [[0u64; 2]; LANES];
-                    for (entry, &row) in raw.iter_mut().zip(rows) {
-                        // SAFETY: `mapping` guarantees `row` lies in `entries`.
-                        *entry =
-                            unsafe { read_at::<[u64; 2]>(entries.aux, row * VarcharEntries::SIZE) };
-                    }
-                    let (a, b) = raw.as_flattened().split_at(LANES);
-                    let (low, high) = V::from_slice(a).deinterleave(V::from_slice(b));
-                    let first = low.cast::<u32>();
-                    let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
-                    // For out-of-line rows, bytes 4..=9 sit in `low >> 32` and `high & 0xFFFF`;
-                    // `mask6` clears bits 48..64 so `high << 32` needs no extra mask.
-                    let inlined = low >> splat(8);
-                    let split = (low >> splat(32)) | (high << splat(32));
-                    let head6 = is_inlined.cast::<i64>().select(inlined, split);
-                    (
-                        first,
-                        ((head6 | fold6) & mask6).simd_eq(prefix6).cast::<i32>(),
-                    )
-                }
-            };
-            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
-            let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
-            let raw_len = first >> splat(4);
-            let len = is_inlined.select(raw_len & splat(0xF), raw_len);
-            let found = !is_null & len.simd_ge(min_len) & len.simd_le(max_len) & prefix_ok;
-            settle_varchar_pattern::<CHECKED>(
-                first,
-                found,
-                head.is_decided,
-                #[inline(always)]
-                |lane| {
-                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`, and the slice
-                    // only lives for the duration of `check`.
-                    unsafe { entries.text(rows[lane]) }
-                },
-                check,
-            )
-        },
-    )
+        head,
+        min_len: splat(head.min_len),
+        max_len: splat(head.max_len),
+        prefix6: splat(head.prefix),
+        fold6: splat(head.fold),
+        mask6: splat(head.mask),
+        prefix4: splat(head.prefix as u32),
+        fold4: splat(head.fold as u32),
+        mask4: splat(head.mask as u32),
+        check,
+    };
+    run_pattern(desc, column, entries, cx, &mapping, out, step)
+}
+
+struct SlicePatternStep<C, const CHECKED: bool> {
+    entries: SliceEntries,
+    min_len: V<u32>,
+    max_len: V<u32>,
+    is_decided: bool,
+    check: C,
+}
+
+impl<C: TextPred<u8>, const CHECKED: bool> PatternStep for SlicePatternStep<C, CHECKED> {
+    #[inline(always)]
+    fn matches<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<Mask<i8, LANES>> {
+        let entries = self.entries;
+        let mut firsts = [0u32; LANES];
+        for (word, &row) in firsts.iter_mut().zip(rows) {
+            // SAFETY: `mapping` guarantees `row` lies in `entries`.
+            *word = unsafe { read_at::<u32>(entries.aux, row * SliceEntries::SIZE) };
+        }
+        let first = V::from_array(firsts);
+        let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+        let len = first >> splat(4);
+        let found = !is_null & len.simd_ge(self.min_len) & len.simd_le(self.max_len);
+        settle_varchar_pattern::<CHECKED, _>(
+            simd,
+            first,
+            found,
+            self.is_decided,
+            #[inline(always)]
+            |lane| {
+                // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`, and the slice
+                // only lives for the duration of `check`.
+                unsafe { entries.text(rows[lane]) }
+            },
+            self.check,
+        )
+    }
 }
 
 /// Evaluates a pattern directly over `SliceEntries`, filtering NULLs and length bounds in SIMD.
@@ -2649,45 +2840,99 @@ unsafe fn match_slice_pattern<const CHECKED: bool>(
     cx: &Cx,
     head: PatternHead,
     is_decided: bool,
-    check: impl Fn(&[u8], bool) -> bool + Copy,
+    check: impl TextPred<u8>,
     out: &mut Vector,
 ) -> KernelResult<()> {
     // SAFETY: forwarded to the caller.
     let (entries, mapping) = unsafe { entries_of::<SliceEntries>(desc, column, cx) }?;
-    let min_len = splat(head.min_len);
-    let max_len = splat(head.max_len);
-    run_pattern(
-        desc,
-        column,
+    let step = SlicePatternStep::<_, CHECKED> {
         entries,
-        cx,
-        &mapping,
-        out,
-        #[inline(always)]
-        |rows| {
-            let mut firsts = [0u32; LANES];
-            for (word, &row) in firsts.iter_mut().zip(rows) {
-                // SAFETY: `mapping` guarantees `row` lies in `entries`.
-                *word = unsafe { read_at::<u32>(entries.aux, row * SliceEntries::SIZE) };
+        min_len: splat(head.min_len),
+        max_len: splat(head.max_len),
+        is_decided,
+        check,
+    };
+    run_pattern(desc, column, entries, cx, &mapping, out, step)
+}
+
+struct StringPatternStep<C, const CHECKED: bool> {
+    entries: StringEntries,
+    head: PatternHead,
+    min_len: V<u32>,
+    max_len: V<u32>,
+    prefix4: V<u32>,
+    fold4: V<u32>,
+    mask4: V<u32>,
+    is_decided: bool,
+    check: C,
+}
+
+impl<C: TextPred<u8>, const CHECKED: bool> PatternStep for StringPatternStep<C, CHECKED> {
+    #[inline(always)]
+    fn matches<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<Mask<i8, LANES>> {
+        let entries = self.entries;
+        let mut lens = [0i32; LANES];
+        let mut heads4 = [0u32; LANES];
+        let mut offsets = [0u64; LANES];
+        for lane in 0..LANES {
+            // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
+            let offset = unsafe { offset_at(entries.aux, rows[lane]) };
+            offsets[lane] = offset;
+            let word = match entries.data.at(offset, 8) {
+                // SAFETY: `at` guarantees 8 readable bytes.
+                Some(at) => unsafe { read_at::<u64>(at, 0) },
+                None => {
+                    let at = entries.data.at(offset, 4)?;
+                    let rest = (entries.data.size - offset) as usize;
+                    // SAFETY: `rest` bytes from `at` lie in `entries.data`.
+                    first_word(unsafe { slice::from_raw_parts(at as *const u8, rest) })
+                }
+            };
+            let len = word as i32;
+            if len < 0 {
+                if len != -1 {
+                    return None;
+                }
+            } else {
+                entries.data.at(offset + 4, len as u64 * 2)?;
             }
-            let first = V::from_array(firsts);
-            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
-            let len = first >> splat(4);
-            let found = !is_null & len.simd_ge(min_len) & len.simd_le(max_len);
-            settle_varchar_pattern::<CHECKED>(
-                first,
-                found,
-                is_decided,
-                #[inline(always)]
-                |lane| {
-                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`, and the slice
-                    // only lives for the duration of `check`.
-                    unsafe { entries.text(rows[lane]) }
-                },
-                check,
-            )
-        },
-    )
+            lens[lane] = len;
+            heads4[lane] = (word >> 32) as u32;
+        }
+        let v_lens = V::from_array(lens);
+        let is_null = v_lens.simd_lt(splat(0));
+        let u_lens = v_lens.cast::<u32>();
+        let prefix_ok = if self.head.prefix_bytes > 0 {
+            ((V::from_array(heads4) | self.fold4) & self.mask4).simd_eq(self.prefix4)
+        } else {
+            Mask::splat(true)
+        };
+        let found =
+            !is_null & u_lens.simd_ge(self.min_len) & u_lens.simd_le(self.max_len) & prefix_ok;
+        if self.is_decided && !CHECKED {
+            return Some(found.cast::<i8>());
+        }
+        if !found.any() {
+            return Some(Mask::splat(false));
+        }
+        let bits = settle(
+            found.to_bitmask(),
+            found.to_bitmask(),
+            #[inline(always)]
+            |lane| {
+                let len = lens[lane] as usize;
+                let bytes = if len == 0 {
+                    &[]
+                } else {
+                    let addr = entries.data.address + offsets[lane] + 4;
+                    // SAFETY: checked `entries.data.at(offset + 4, len * 2)` above.
+                    unsafe { slice::from_raw_parts(addr as *const u8, len * 2) }
+                };
+                self.check.test(simd, bytes, false)
+            },
+        );
+        Some(Mask::from_bitmask(bits))
+    }
 }
 
 /// Evaluates a pattern directly over `StringEntries`, checking length and up to 2 UTF-16 units in
@@ -2701,87 +2946,23 @@ unsafe fn match_string_pattern<const CHECKED: bool>(
     cx: &Cx,
     head: PatternHead,
     is_decided: bool,
-    check: impl Fn(&[u8]) -> bool + Copy,
+    check: impl TextPred<u8>,
     out: &mut Vector,
 ) -> KernelResult<()> {
     // SAFETY: forwarded to the caller.
     let (entries, mapping) = unsafe { entries_of::<StringEntries>(desc, column, cx) }?;
-    let min_len = splat(head.min_len);
-    let max_len = splat(head.max_len);
-    let prefix4 = splat(head.prefix as u32);
-    let fold4 = splat(head.fold as u32);
-    let mask4 = splat(head.mask as u32);
-    run_pattern(
-        desc,
-        column,
+    let step = StringPatternStep::<_, CHECKED> {
         entries,
-        cx,
-        &mapping,
-        out,
-        #[inline(always)]
-        |rows| {
-            let mut lens = [0i32; LANES];
-            let mut heads4 = [0u32; LANES];
-            let mut offsets = [0u64; LANES];
-            for lane in 0..LANES {
-                // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
-                let offset = unsafe { offset_at(entries.aux, rows[lane]) };
-                offsets[lane] = offset;
-                let word = match entries.data.at(offset, 8) {
-                    // SAFETY: `at` guarantees 8 readable bytes.
-                    Some(at) => unsafe { read_at::<u64>(at, 0) },
-                    None => {
-                        let at = entries.data.at(offset, 4)?;
-                        let rest = (entries.data.size - offset) as usize;
-                        // SAFETY: `rest` bytes from `at` lie in `entries.data`.
-                        first_word(unsafe { slice::from_raw_parts(at as *const u8, rest) })
-                    }
-                };
-                let len = word as i32;
-                if len < 0 {
-                    if len != -1 {
-                        return None;
-                    }
-                } else {
-                    entries.data.at(offset + 4, len as u64 * 2)?;
-                }
-                lens[lane] = len;
-                heads4[lane] = (word >> 32) as u32;
-            }
-            let v_lens = V::from_array(lens);
-            let is_null = v_lens.simd_lt(splat(0));
-            let u_lens = v_lens.cast::<u32>();
-            let prefix_ok = if head.prefix_bytes > 0 {
-                ((V::from_array(heads4) | fold4) & mask4).simd_eq(prefix4)
-            } else {
-                Mask::splat(true)
-            };
-            let found = !is_null & u_lens.simd_ge(min_len) & u_lens.simd_le(max_len) & prefix_ok;
-            if is_decided && !CHECKED {
-                return Some(found.cast::<i8>());
-            }
-            if !found.any() {
-                return Some(Mask::splat(false));
-            }
-            let bits = settle(
-                found.to_bitmask(),
-                found.to_bitmask(),
-                #[inline(always)]
-                |lane| {
-                    let len = lens[lane] as usize;
-                    let bytes = if len == 0 {
-                        &[]
-                    } else {
-                        let addr = entries.data.address + offsets[lane] + 4;
-                        // SAFETY: checked `entries.data.at(offset + 4, len * 2)` above.
-                        unsafe { slice::from_raw_parts(addr as *const u8, len * 2) }
-                    };
-                    check(bytes)
-                },
-            );
-            Some(Mask::from_bitmask(bits))
-        },
-    )
+        head,
+        min_len: splat(head.min_len),
+        max_len: splat(head.max_len),
+        prefix4: splat(head.prefix as u32),
+        fold4: splat(head.fold as u32),
+        mask4: splat(head.mask as u32),
+        is_decided,
+        check,
+    };
+    run_pattern(desc, column, entries, cx, &mapping, out, step)
 }
 
 /// Chunk size (in rows) for contiguous batch-buffer substring scanning so stack arrays stay in L1.
@@ -2834,7 +3015,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
     type Output = BufferChunkStatus;
 
     #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> BufferChunkStatus {
+    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
         let Self {
             entries,
             start,
@@ -2872,7 +3053,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
                 if size < min_len || size > max_len {
                     continue;
                 }
-                if needle.find_inlined_varchar(low, high, size) {
+                if needle.find_inlined_varchar(simd, low, high, size) {
                     if DIRECT_WRITE {
                         direct_out[i] = 1;
                     } else {
@@ -2926,7 +3107,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
         let ool_ends_slice = &ool_ends[..ool_count];
         let mut search_pos = 0usize;
         let mut row_idx = 0usize;
-        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD>(buf, search_pos) {
+        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD, _>(simd, buf, search_pos) {
             row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
             if row_idx >= ool_count {
                 break;
@@ -2980,7 +3161,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
     type Output = BufferChunkStatus;
 
     #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> BufferChunkStatus {
+    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
         let Self {
             entries,
             start,
@@ -3076,7 +3257,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
         let ool_ends_slice = &ool_ends[..ool_count];
         let mut search_pos = 0usize;
         let mut row_idx = 0usize;
-        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD>(buf, search_pos) {
+        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD, _>(simd, buf, search_pos) {
             row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
             if row_idx >= ool_count {
                 break;
@@ -3131,7 +3312,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
     type Output = BufferChunkStatus;
 
     #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> BufferChunkStatus {
+    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
         let Self {
             entries,
             data,
@@ -3214,7 +3395,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
         let ool_ends_slice = &ool_ends[..ool_count];
         let mut search_pos = 0usize;
         let mut row_idx = 0usize;
-        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD>(buf, search_pos) {
+        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD, _>(simd, buf, search_pos) {
             row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
             if row_idx >= ool_count {
                 break;
@@ -3283,7 +3464,7 @@ unsafe fn match_varchar_buffer<
     cx: &Cx,
     head: PatternHead,
     needle: &SearchNeedle<Utf8>,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
 ) -> KernelResult<bool> {
@@ -3361,51 +3542,123 @@ unsafe fn match_varchar_buffer<
             BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
             BufferChunkStatus::Fallback => {
                 direct_out.fill(0);
-                for (i, slot) in direct_out.iter_mut().enumerate() {
-                    let physical = start + chunk_start + i;
-                    // SAFETY: `mapping` guarantees `physical` lies in `entries`.
-                    let first =
-                        unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
-                    if first & (VARCHAR_NULL as u32) != 0 {
-                        continue;
-                    }
-                    let is_inlined = first & (VARCHAR_INLINED as u32) != 0;
-                    let len = if is_inlined {
-                        (first >> 4) & 0xF
-                    } else {
-                        first >> 4
-                    } as usize;
-                    if len < min_len || len > max_len {
-                        continue;
-                    }
-                    // SAFETY: `physical` lies in `entries`.
-                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    let matched = f(units, is_ascii) && (!CHECKED || is_ascii || is_valid(units));
-                    *slot = matched as u8;
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    VarcharBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                        entries,
+                        start: start + chunk_start,
+                        min_len,
+                        max_len,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: true,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
                 }
             }
             BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
-                for_each_candidate(&candidates, |i| {
-                    let physical = start + chunk_start + i;
-                    // SAFETY: `physical` lies in `entries` and passed bounds check in Sub-pass 1.
-                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    let matched = (EXACT_CONTAINS || f(units, is_ascii))
-                        && (!CHECKED || is_ascii || is_valid(units));
-                    direct_out[i] = matched as u8;
-                    Ok(())
-                })?;
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    VarcharBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                        entries,
+                        start: start + chunk_start,
+                        min_len,
+                        max_len,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: false,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
+                }
             }
             BufferChunkStatus::Done => {}
         }
         chunk_start += n;
     }
     Ok(true)
+}
+
+struct VarcharBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
+    entries: VarcharEntries,
+    start: usize,
+    min_len: usize,
+    max_len: usize,
+    direct_out: &'a mut [u8],
+    candidates: &'a [u64; CANDIDATE_WORDS],
+    is_fallback: bool,
+    f: F,
+    is_valid: V,
+    encoding: std::marker::PhantomData<E>,
+}
+
+impl<
+        E: SearchEncoding,
+        F: TextPred<E::Unit>,
+        V: Fn(&[E::Unit]) -> bool + Copy,
+        const CHECKED: bool,
+        const EXACT_CONTAINS: bool,
+    > SimdTask for VarcharBufferVerify<'_, E, F, V, CHECKED, EXACT_CONTAINS>
+{
+    type Output = Result<(), usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
+        if self.is_fallback {
+            for (i, slot) in self.direct_out.iter_mut().enumerate() {
+                let physical = self.start + i;
+                // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+                let first =
+                    unsafe { read_at::<u32>(self.entries.aux, physical * VarcharEntries::SIZE) };
+                if first & (VARCHAR_NULL as u32) != 0 {
+                    continue;
+                }
+                let is_inlined = first & (VARCHAR_INLINED as u32) != 0;
+                let len = if is_inlined {
+                    (first >> 4) & 0xF
+                } else {
+                    first >> 4
+                } as usize;
+                if len < self.min_len || len > self.max_len {
+                    continue;
+                }
+                // SAFETY: `physical` lies in `entries`.
+                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
+                    return Err(physical);
+                };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = self.f.test(simd, units, is_ascii)
+                    && (!CHECKED || is_ascii || (self.is_valid)(units));
+                *slot = matched as u8;
+            }
+            return Ok(());
+        }
+        for (word_idx, &word) in self.candidates.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx << 6;
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let physical = self.start + i;
+                // SAFETY: `physical` lies in `entries` and passed bounds check in Sub-pass 1.
+                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
+                    return Err(physical);
+                };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = (EXACT_CONTAINS || self.f.test(simd, units, is_ascii))
+                    && (!CHECKED || is_ascii || (self.is_valid)(units));
+                self.direct_out[i] = matched as u8;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Evaluates `load_substring_matches` over native `StringEntries`.
@@ -3423,7 +3676,7 @@ unsafe fn match_string_buffer<
     cx: &Cx,
     head: PatternHead,
     needle: &SearchNeedle<Utf16>,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
 ) -> KernelResult<bool> {
@@ -3501,61 +3754,135 @@ unsafe fn match_string_buffer<
             BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
             BufferChunkStatus::Fallback => {
                 direct_out.fill(0);
-                for (i, slot) in direct_out.iter_mut().enumerate() {
-                    let physical = start + chunk_start + i;
-                    // SAFETY: `physical` lies in `entries`.
-                    let offset = unsafe { offset_at(entries.aux, physical) };
-                    let Some(at) = entries.data.at(offset, 4) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    // SAFETY: 4 readable bytes at `at`.
-                    let len = unsafe { read_at::<i32>(at, 0) };
-                    if len < 0 {
-                        if len != -1 {
-                            return Err(outside(desc, column, physical));
-                        }
-                        continue;
-                    }
-                    let Some(units_addr) = entries.data.at(offset + 4, (len as u64) * 2) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let len_usize = len as usize;
-                    if len_usize < min_len || len_usize > max_len {
-                        continue;
-                    }
-                    // SAFETY: `entries.data.at` confirmed `len * 2` bytes.
-                    let bytes =
-                        unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    let matched = f(units, false) && (!CHECKED || is_valid(units));
-                    *slot = matched as u8;
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    StringBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                        entries,
+                        start: start + chunk_start,
+                        min_len,
+                        max_len,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: true,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
                 }
             }
             BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
-                for_each_candidate(&candidates, |i| {
-                    let physical = start + chunk_start + i;
-                    // SAFETY: validated in Sub-pass 1.
-                    let offset = unsafe { offset_at(entries.aux, physical) };
-                    let Some(at) = entries.data.at(offset, 4) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let len = unsafe { read_at::<i32>(at, 0) } as usize;
-                    let Some(units_addr) = entries.data.at(offset + 4, (len as u64) * 2) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len * 2) };
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    let matched =
-                        (EXACT_CONTAINS || f(units, false)) && (!CHECKED || is_valid(units));
-                    direct_out[i] = matched as u8;
-                    Ok(())
-                })?;
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    StringBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                        entries,
+                        start: start + chunk_start,
+                        min_len,
+                        max_len,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: false,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
+                }
             }
             BufferChunkStatus::Done => {}
         }
         chunk_start += n;
     }
     Ok(true)
+}
+
+struct StringBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
+    entries: StringEntries,
+    start: usize,
+    min_len: usize,
+    max_len: usize,
+    direct_out: &'a mut [u8],
+    candidates: &'a [u64; CANDIDATE_WORDS],
+    is_fallback: bool,
+    f: F,
+    is_valid: V,
+    encoding: std::marker::PhantomData<E>,
+}
+
+impl<
+        E: SearchEncoding,
+        F: TextPred<E::Unit>,
+        V: Fn(&[E::Unit]) -> bool + Copy,
+        const CHECKED: bool,
+        const EXACT_CONTAINS: bool,
+    > SimdTask for StringBufferVerify<'_, E, F, V, CHECKED, EXACT_CONTAINS>
+{
+    type Output = Result<(), usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
+        if self.is_fallback {
+            for (i, slot) in self.direct_out.iter_mut().enumerate() {
+                let physical = self.start + i;
+                // SAFETY: `physical` lies in `entries`.
+                let offset = unsafe { offset_at(self.entries.aux, physical) };
+                let Some(at) = self.entries.data.at(offset, 4) else {
+                    return Err(physical);
+                };
+                // SAFETY: 4 readable bytes at `at`.
+                let len = unsafe { read_at::<i32>(at, 0) };
+                if len < 0 {
+                    if len != -1 {
+                        return Err(physical);
+                    }
+                    continue;
+                }
+                let Some(units_addr) = self.entries.data.at(offset + 4, (len as u64) * 2) else {
+                    return Err(physical);
+                };
+                let len_usize = len as usize;
+                if len_usize < self.min_len || len_usize > self.max_len {
+                    continue;
+                }
+                // SAFETY: `entries.data.at` confirmed `len * 2` bytes.
+                let bytes =
+                    unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched =
+                    self.f.test(simd, units, false) && (!CHECKED || (self.is_valid)(units));
+                *slot = matched as u8;
+            }
+            return Ok(());
+        }
+        for (word_idx, &word) in self.candidates.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx << 6;
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let physical = self.start + i;
+                // SAFETY: validated in Sub-pass 1.
+                let offset = unsafe { offset_at(self.entries.aux, physical) };
+                let Some(at) = self.entries.data.at(offset, 4) else {
+                    return Err(physical);
+                };
+                // SAFETY: 4 readable bytes at `at`.
+                let len = unsafe { read_at::<i32>(at, 0) } as usize;
+                let Some(units_addr) = self.entries.data.at(offset + 4, (len as u64) * 2) else {
+                    return Err(physical);
+                };
+                // SAFETY: `entries.data.at` confirmed `len * 2` bytes.
+                let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len * 2) };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = (EXACT_CONTAINS || self.f.test(simd, units, false))
+                    && (!CHECKED || (self.is_valid)(units));
+                self.direct_out[i] = matched as u8;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Evaluates `load_substring_matches` over contiguous `SliceEntries` pointing into `desc.data`.
@@ -3569,7 +3896,7 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
     cx: &Cx,
     head: PatternHead,
     needle: &SearchNeedle<Utf8>,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
 ) -> KernelResult<bool> {
@@ -3652,44 +3979,118 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
             BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
             BufferChunkStatus::Fallback => {
                 direct_out.fill(0);
-                for (i, slot) in direct_out.iter_mut().enumerate() {
-                    let physical = start + chunk_start + i;
-                    // SAFETY: `physical` lies in `entries`.
-                    let first =
-                        unsafe { read_at::<u32>(entries.aux, physical * SliceEntries::SIZE) };
-                    if first & (VARCHAR_NULL as u32) != 0 {
-                        continue;
-                    }
-                    let len = (first >> 4) as usize;
-                    if len < min_len || len > max_len {
-                        continue;
-                    }
-                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    let matched = f(units, is_ascii) && (!CHECKED || is_ascii || is_valid(units));
-                    *slot = matched as u8;
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    SliceBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                        entries,
+                        start: start + chunk_start,
+                        min_len,
+                        max_len,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: true,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
                 }
             }
             BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
-                for_each_candidate(&candidates, |i| {
-                    let physical = start + chunk_start + i;
-                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-                        return Err(outside(desc, column, physical));
-                    };
-                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                    let matched = (EXACT_CONTAINS || f(units, is_ascii))
-                        && (!CHECKED || is_ascii || is_valid(units));
-                    direct_out[i] = matched as u8;
-                    Ok(())
-                })?;
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    SliceBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                        entries,
+                        start: start + chunk_start,
+                        min_len,
+                        max_len,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: false,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
+                }
             }
             BufferChunkStatus::Done => {}
         }
         chunk_start += n;
     }
     Ok(true)
+}
+
+struct SliceBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
+    entries: SliceEntries,
+    start: usize,
+    min_len: usize,
+    max_len: usize,
+    direct_out: &'a mut [u8],
+    candidates: &'a [u64; CANDIDATE_WORDS],
+    is_fallback: bool,
+    f: F,
+    is_valid: V,
+    encoding: std::marker::PhantomData<E>,
+}
+
+impl<
+        E: SearchEncoding,
+        F: TextPred<E::Unit>,
+        V: Fn(&[E::Unit]) -> bool + Copy,
+        const CHECKED: bool,
+        const EXACT_CONTAINS: bool,
+    > SimdTask for SliceBufferVerify<'_, E, F, V, CHECKED, EXACT_CONTAINS>
+{
+    type Output = Result<(), usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
+        if self.is_fallback {
+            for (i, slot) in self.direct_out.iter_mut().enumerate() {
+                let physical = self.start + i;
+                // SAFETY: `physical` lies in `entries`.
+                let first =
+                    unsafe { read_at::<u32>(self.entries.aux, physical * SliceEntries::SIZE) };
+                if first & (VARCHAR_NULL as u32) != 0 {
+                    continue;
+                }
+                let len = (first >> 4) as usize;
+                if len < self.min_len || len > self.max_len {
+                    continue;
+                }
+                // SAFETY: `physical` lies in `entries`.
+                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
+                    return Err(physical);
+                };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = self.f.test(simd, units, is_ascii)
+                    && (!CHECKED || is_ascii || (self.is_valid)(units));
+                *slot = matched as u8;
+            }
+            return Ok(());
+        }
+        for (word_idx, &word) in self.candidates.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx << 6;
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let physical = self.start + i;
+                // SAFETY: `physical` lies in `entries`.
+                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
+                    return Err(physical);
+                };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = (EXACT_CONTAINS || self.f.test(simd, units, is_ascii))
+                    && (!CHECKED || is_ascii || (self.is_valid)(units));
+                self.direct_out[i] = matched as u8;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5012,6 +5413,50 @@ pub unsafe fn load_apart(
     }
 }
 
+/// Reads a fixed-width column of type `ty` whose rows lie on pre-validated pages: row `i` reads
+/// element `places[i]` from page base `bases[frames[i]]` without per-row bounds or null-page
+/// checks. Callers validate each referenced frame once before calling this loop and fall back to
+/// [`load_apart`] whenever a referenced frame is absent or out of bounds.
+///
+/// # Safety
+/// Every `frame` in `frames` is `< bases.len()`, every `bases[frame]` is a valid non-null address
+/// holding at least `(places[i] + 1) * width` readable bytes without overflow or address wrap, and
+/// as for [`load`].
+pub unsafe fn load_apart_fixed(
+    ty: SqlType,
+    frames: &[u16],
+    places: &[u32],
+    bases: &[u64],
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if ty.is_variable() {
+        return Err(KernelError::invalid(format!(
+            "load_apart_fixed does not accept variable type {ty}"
+        )));
+    }
+    null_of(ty)?;
+    if frames.len() != places.len() {
+        return Err(KernelError::invalid(format!(
+            "mismatched frame ({}) and place ({}) counts",
+            frames.len(),
+            places.len()
+        )));
+    }
+    let rows = frames.len();
+    let width = out.width();
+    // SAFETY: forwarded to the caller, in every arm.
+    unsafe {
+        of_width!(width, T => {
+            let values = out.dense::<T>(rows)?;
+            for ((value, &frame), &place) in values.iter_mut().zip(frames).zip(places) {
+                let base = *bases.get_unchecked(frame as usize);
+                *value = (base as *const T).add(place as usize).read_unaligned();
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Which rows of a batch read which rows of a column of `rows` rows: each of `moves` is a row of the
 /// batch, and the one of the column that it reads. Those that read the same one follow each other.
 /// The batch has all its values after the one that `is_last`.
@@ -5815,6 +6260,33 @@ impl DictBitCache {
             && self.aux == dict.aux
     }
 
+    /// Checks readiness and cache thresholds for `dict`; returns `Some(true)` if already cached,
+    /// `Some(false)` if caching is skipped, or `None` after resetting `self.words` for building.
+    fn prepare_build(&mut self, dict: &DictInput, sel_rows: usize) -> KernelResult<Option<bool>> {
+        if self.is_ready(dict) {
+            return Ok(Some(true));
+        }
+        if dict.dict_len > MAX_DICT_CACHE_LEN || self.given_up_id == dict.dict_id {
+            return Ok(Some(false));
+        }
+        if self.dict_id != dict.dict_id || self.dict_len != dict.dict_len || self.aux != dict.aux {
+            self.dict_id = dict.dict_id;
+            self.dict_len = dict.dict_len;
+            self.aux = dict.aux;
+            self.seen_rows = 0;
+            self.mode = DictBitMode::Empty;
+        }
+        self.seen_rows = self.seen_rows.saturating_add(sel_rows);
+        if dict.dict_len > EAGER_DICT_CACHE_LEN && self.seen_rows < dict.dict_len as usize {
+            return Ok(Some(false));
+        }
+        let word_count = (dict.dict_len as usize + 1).div_ceil(64);
+        self.mode = DictBitMode::Empty;
+        self.words.clear();
+        self.words.resize(word_count, 0)?;
+        Ok(None)
+    }
+
     /// Evaluates `0..dict.dict_len` once per `dict_id` when worth caching and stores the compact
     /// bitmask / single-slot / constant summary. Returns `Ok(true)` when ready to serve `lookup`.
     /// If `eval_entry` returns `None` (malformed unreferenced entry), marks `given_up_id` and
@@ -5826,28 +6298,10 @@ impl DictBitCache {
         null_bit: bool,
         mut eval_entry: impl FnMut(u32) -> Option<bool>,
     ) -> KernelResult<bool> {
-        if self.is_ready(dict) {
-            return Ok(true);
-        }
-        if dict.dict_len > MAX_DICT_CACHE_LEN || self.given_up_id == dict.dict_id {
-            return Ok(false);
-        }
-        if self.dict_id != dict.dict_id || self.dict_len != dict.dict_len || self.aux != dict.aux {
-            self.dict_id = dict.dict_id;
-            self.dict_len = dict.dict_len;
-            self.aux = dict.aux;
-            self.seen_rows = 0;
-            self.mode = DictBitMode::Empty;
-        }
-        self.seen_rows = self.seen_rows.saturating_add(sel_rows);
-        if dict.dict_len > EAGER_DICT_CACHE_LEN && self.seen_rows < dict.dict_len as usize {
-            return Ok(false);
+        if let Some(ready) = self.prepare_build(dict, sel_rows)? {
+            return Ok(ready);
         }
         let total = dict.dict_len as usize + 1;
-        let word_count = total.div_ceil(64);
-        self.mode = DictBitMode::Empty;
-        self.words.clear();
-        self.words.resize(word_count, 0)?;
         let mut ones = 0usize;
         let mut first_one = 0u32;
         let mut first_zero = 0u32;
@@ -7076,6 +7530,56 @@ unsafe fn read_dict_slice_lengths<const CHARS: bool, T: LengthOut>(
     )
 }
 
+struct DictSlicePatternStep<'a, 'b, C, const CHECKED: bool> {
+    dict: &'a DictInput<'b>,
+    slices: SliceEntries,
+    min_len: V<u32>,
+    max_len: V<u32>,
+    is_decided: bool,
+    check: C,
+}
+
+impl<C: TextPred<u8>, const CHECKED: bool> PatternStep
+    for DictSlicePatternStep<'_, '_, C, CHECKED>
+{
+    #[inline(always)]
+    fn matches<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<Mask<i8, LANES>> {
+        let dict = self.dict;
+        let slices = self.slices;
+        let mut firsts = [0u32; LANES];
+        let mut codes = [0i32; LANES];
+        for lane in 0..LANES {
+            let code = dict.code_at_physical(rows[lane]);
+            codes[lane] = code;
+            if (code as u32) < dict.dict_len {
+                // SAFETY: `code < dict_len` lies in `dict.aux`.
+                firsts[lane] =
+                    unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
+            } else if code == -1 {
+                firsts[lane] = VARCHAR_NULL as u32;
+            } else {
+                return None;
+            }
+        }
+        let first = V::from_array(firsts);
+        let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+        let len = first >> splat(4);
+        let found = !is_null & len.simd_ge(self.min_len) & len.simd_le(self.max_len);
+        settle_varchar_pattern::<CHECKED, _>(
+            simd,
+            first,
+            found,
+            self.is_decided,
+            #[inline(always)]
+            |lane| {
+                // SAFETY: non-null lane has `codes[lane] >= 0 && (codes[lane] as u32) < dict_len`.
+                unsafe { slices.text(codes[lane] as usize) }
+            },
+            self.check,
+        )
+    }
+}
+
 /// Evaluates a text pattern directly over a `VARCHAR` [`layout::DICT`] column, caching a
 /// per-`dict_id` passing-code bitmask in `cache` when provided.
 ///
@@ -7088,7 +7592,7 @@ unsafe fn match_dict_slice_pattern<const CHECKED: bool>(
     cx: &Cx,
     head: PatternHead,
     is_decided: bool,
-    check: impl Fn(&[u8], bool) -> bool + Copy,
+    check: impl TextPred<u8>,
     cache: Option<&mut DictBitCache>,
     out: &mut Vector,
 ) -> KernelResult<()> {
@@ -7096,72 +7600,99 @@ unsafe fn match_dict_slice_pattern<const CHECKED: bool>(
     let dict = unsafe { DictInput::parse(desc, column, SqlType::VARCHAR, cx.rows, cx.sel) }?;
     let slices = SliceEntries { aux: dict.aux };
     if let Some(cache) = cache {
-        let built = cache.ensure_ready(&dict, cx.sel.len(), false, |code| {
-            // SAFETY: `code < dict_len` lies in `dict.aux`.
-            let first = unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
-            if first & VARCHAR_NULL as u32 != 0 {
-                return Some(false);
+        match cache.prepare_build(&dict, cx.sel.len())? {
+            Some(true) => return cache.lookup(&dict, column, cx, out),
+            Some(false) => {}
+            None => {
+                let task = BuildDictSlicePattern::<_, CHECKED> {
+                    words: &mut cache.words,
+                    dict_len: dict.dict_len,
+                    slices,
+                    head,
+                    is_decided,
+                    check,
+                };
+                if let Some(summary) = dispatch(cx.tier, task) {
+                    cache.finalize_mode(
+                        dict.dict_len as usize + 1,
+                        summary.ones,
+                        summary.first_one,
+                        summary.first_zero,
+                    );
+                    return cache.lookup(&dict, column, cx, out);
+                }
+                cache.mode = DictBitMode::Empty;
+                cache.given_up_id = dict.dict_id;
             }
-            let len = first >> 4;
-            if len < head.min_len || len > head.max_len {
-                return Some(false);
-            }
-            let is_ascii = first & VARCHAR_ASCII as u32 != 0;
-            if is_decided && (!CHECKED || is_ascii) {
-                return Some(true);
-            }
-            // SAFETY: as above.
-            let (bytes, is_ascii) = unsafe { slices.text(code as usize) }?;
-            Some(check(bytes, is_ascii))
-        })?;
-        if built {
-            return cache.lookup(&dict, column, cx, out);
         }
     }
     let entries = DictSliceEntries::of_dict(&dict);
-    let min_len = splat(head.min_len);
-    let max_len = splat(head.max_len);
-    run_pattern(
-        desc,
-        column,
-        entries,
-        cx,
-        &dict.mapping,
-        out,
-        #[inline(always)]
-        |rows| {
-            let mut firsts = [0u32; LANES];
-            let mut codes = [0i32; LANES];
-            for lane in 0..LANES {
-                let code = dict.code_at_physical(rows[lane]);
-                codes[lane] = code;
-                if (code as u32) < dict.dict_len {
-                    // SAFETY: `code < dict_len` lies in `dict.aux`.
-                    firsts[lane] =
-                        unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
-                } else if code == -1 {
-                    firsts[lane] = VARCHAR_NULL as u32;
+    let step = DictSlicePatternStep::<_, CHECKED> {
+        dict: &dict,
+        slices,
+        min_len: splat(head.min_len),
+        max_len: splat(head.max_len),
+        is_decided,
+        check,
+    };
+    run_pattern(desc, column, entries, cx, &dict.mapping, out, step)
+}
+
+struct BuildDictSlicePattern<'a, C, const CHECKED: bool> {
+    words: &'a mut [u64],
+    dict_len: u32,
+    slices: SliceEntries,
+    head: PatternHead,
+    is_decided: bool,
+    check: C,
+}
+
+impl<C: TextPred<u8>, const CHECKED: bool> SimdTask for BuildDictSlicePattern<'_, C, CHECKED> {
+    type Output = Option<DictBitSummary>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Option<DictBitSummary> {
+        let mut summary = DictBitSummary {
+            ones: 0,
+            first_one: 0,
+            first_zero: 0,
+            saw_zero: true,
+        };
+        for code in 0..self.dict_len {
+            // SAFETY: `code < dict_len` lies in `dict.aux`.
+            let first =
+                unsafe { read_at::<u32>(self.slices.aux, code as usize * SliceEntries::SIZE) };
+            let is_match = if first & VARCHAR_NULL as u32 != 0 {
+                false
+            } else {
+                let len = first >> 4;
+                if len < self.head.min_len || len > self.head.max_len {
+                    false
                 } else {
-                    return None;
+                    let is_ascii = first & VARCHAR_ASCII as u32 != 0;
+                    if self.is_decided && (!CHECKED || is_ascii) {
+                        true
+                    } else {
+                        // SAFETY: as above.
+                        let (bytes, is_ascii) = unsafe { self.slices.text(code as usize) }?;
+                        self.check.test(simd, bytes, is_ascii)
+                    }
                 }
+            };
+            let slot = code + 1;
+            if is_match {
+                self.words[(slot >> 6) as usize] |= 1u64 << (slot & 63);
+                if summary.ones == 0 {
+                    summary.first_one = slot;
+                }
+                summary.ones += 1;
+            } else if !summary.saw_zero {
+                summary.first_zero = slot;
+                summary.saw_zero = true;
             }
-            let first = V::from_array(firsts);
-            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
-            let len = first >> splat(4);
-            let found = !is_null & len.simd_ge(min_len) & len.simd_le(max_len);
-            settle_varchar_pattern::<CHECKED>(
-                first,
-                found,
-                is_decided,
-                #[inline(always)]
-                |lane| {
-                    // SAFETY: non-null lane has `codes[lane] >= 0 && (codes[lane] as u32) < dict_len`.
-                    unsafe { slices.text(codes[lane] as usize) }
-                },
-                check,
-            )
-        },
-    )
+        }
+        Some(summary)
+    }
 }
 
 /// Evaluates a regex predicate over a `VARCHAR` [`layout::DICT`] column, caching evaluated dict

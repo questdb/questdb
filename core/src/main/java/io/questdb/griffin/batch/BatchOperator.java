@@ -301,6 +301,13 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Notifies this stage that a fused {@link NativeRun} consumed {@code rowCount} rows of an arriving batch on its
+     * behalf.
+     */
+    default void noteFusedRows(int rowCount) {
+    }
+
+    /**
      * Whether {@link #execute} takes a batch of more than {@link BatchRuntime#BATCH_ROW_COUNT} rows: the operator spends
      * less on the rows of a morsel when a scan hands it many of them at once. For another operator the pipeline of a driver
      * takes such a batch apart, unless a {@link NativeRun} starts with it, which takes one too.
@@ -425,6 +432,12 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
      * Notes the segment input's known row count for a join probe's build before preparation combines it.
      */
     default void noteBuildProbeSize(long inputSize) {
+    }
+
+    /**
+     * Notes an upper bound on the segment input's probe rows for a join probe's build before preparation combines it.
+     */
+    default void noteBuildProbeBound(long inputBound) {
     }
 
     /**

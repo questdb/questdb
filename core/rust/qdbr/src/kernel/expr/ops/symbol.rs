@@ -48,6 +48,7 @@ use crate::kernel::expr::keyed::{key_of, Progress};
 use crate::kernel::expr::ops::kernels::{
     self, boolean, gather, map1_by_width, map2_by_width, splat, LANES, V,
 };
+use crate::kernel::expr::ops::ranges::{self, Integers, Test};
 use crate::kernel::expr::ops::text::convert::to_utf8;
 use crate::kernel::expr::ops::text::kernels::{compute, heads, is_null, keys, map2, Views};
 use crate::kernel::expr::ops::text::{self, is_null_constant, reads_as_text, text_arg};
@@ -142,11 +143,25 @@ fn resolve(
             kernel([equal_char::<false>, equal_char::<true>])
         }
         "EQ_SYMBOL_LONG" => {
-            if !text_arg(raw, cx, 0, SqlType::STRING, conversions)?
-                || cx.arg_type(raw, 1)?.is_text()
-            {
+            if !reads_as_text(cx.arg_type(raw, 0)?) || cx.arg_type(raw, 1)?.is_text() {
                 return Ok(None);
             }
+            if is_null_constant(raw, cx, 0)? {
+                let run: KernelFn = match cx.arg_type(raw, 1)?.tag() {
+                    tag::BYTE => is_null_number_fn::<{ tag::BYTE }>(is_negated),
+                    tag::SHORT => is_null_number_fn::<{ tag::SHORT }>(is_negated),
+                    tag::INT => is_null_number_fn::<{ tag::INT }>(is_negated),
+                    tag::LONG | tag::DATE | tag::TIMESTAMP => {
+                        is_null_number_fn::<{ tag::LONG }>(is_negated)
+                    }
+                    _ => {
+                        convert_arg(raw, cx, 1, SqlType::LONG, Mode::Implicit, conversions)?;
+                        is_null_number_fn::<{ tag::LONG }>(is_negated)
+                    }
+                };
+                return Ok(Some(Op::Kernel(Kernel::new(run, false).light())));
+            }
+            text_arg(raw, cx, 0, SqlType::STRING, conversions)?;
             convert_arg(raw, cx, 1, SqlType::LONG, Mode::Implicit, conversions)?;
             kernel([equal_long::<false>, equal_long::<true>])
         }
@@ -496,6 +511,30 @@ fn equal_char<const NEGATED: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -
             boolean((is_unit | are_null) ^ Mask::splat(NEGATED))
         },
     )
+}
+
+const fn is_null_number_fn<const TAG: u8>(is_negated: bool) -> KernelFn {
+    if is_negated {
+        is_null_number::<TAG, true>
+    } else {
+        is_null_number::<TAG, false>
+    }
+}
+
+/// Vectorized NULL check for `EQ_SYMBOL_LONG` when the text operand is a constant NULL.
+fn is_null_number<const TAG: u8, const NEGATED: bool>(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    let integers = match TAG {
+        tag::BYTE => Integers::Byte { has_null: false },
+        tag::SHORT => Integers::Short { has_null: false },
+        tag::INT => Integers::Int,
+        _ => Integers::Long,
+    };
+    let test = if NEGATED { Test::NotEqual } else { Test::Equal };
+    ranges::compare(cx, args.get(1)?, integers, test, None, out)
 }
 
 /// A symbol whose text is the number as `Long.toString` writes it.

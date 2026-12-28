@@ -29,9 +29,25 @@ import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.str.Utf8Sink;
 
 public interface HttpChunkedResponse extends Utf8Sink {
+    default void advanceWritePtr(int size) {
+        throw new UnsupportedOperationException();
+    }
+
     void bookmark();
 
     void done() throws PeerDisconnectedException, PeerIsSlowToReadException;
+
+    default long getWriteAddress() {
+        return 0;
+    }
+
+    default long getWriteAvailable() {
+        return -1;
+    }
+
+    default boolean hasBufferedBytes() {
+        return false;
+    }
 
     HttpResponseHeader headers();
 

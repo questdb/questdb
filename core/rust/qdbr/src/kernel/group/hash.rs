@@ -63,6 +63,7 @@ use crate::kernel::rounds::{Next, Round, Rounds};
 use crate::kernel::row_store::{RowArray, RowBuffer, RowRun};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
+use std::cell::UnsafeCell;
 use std::sync::Arc;
 
 /// When the drivers of a GROUP BY change how they treat their rows.
@@ -810,7 +811,10 @@ impl GroupDriver {
         let Some(mut source) = self.source.take_if(|source| source.groups() > 0) else {
             return Ok(None);
         };
-        let Source { collected, morsels, .. } = &mut *source;
+        let Source { groups, collected, morsels } = &mut *source;
+        if let Some(groups) = groups.as_mut().filter(|groups| groups.len() == 0) {
+            groups.free_table();
+        }
         morsels.fold(&self.spec, &mut collected.heaps)?;
         Ok(Some(source))
     }
@@ -822,14 +826,39 @@ struct Merged {
     /// The memory of the states that grow.
     heaps: AcVec<Heap>,
     /// The texts of the keys that a driver merged. Those of others stay with the sources.
-    _texts: Option<Arena>,
+    texts: Option<Arena>,
+}
+
+impl Merged {
+    /// Drops the groups, and leaves the partition without any.
+    fn free(&mut self) {
+        let all = &mut Excess::new(usize::MAX);
+        self.groups.keys.renew(all);
+        self.groups.states.renew(all);
+        self.heaps = AcVec::new_in(self.heaps.allocator().clone());
+        self.texts = None;
+    }
+
+    fn bytes(&self) -> usize {
+        let StoredGroups { keys, states } = &self.groups;
+        let rows = [keys, states].map(|rows| rows.capacity().saturating_mul(rows.stride()));
+        let heaps = self.heaps.iter().map(Heap::allocated);
+        let texts = self.texts.iter().map(Arena::allocated);
+        rows.into_iter()
+            .chain(heaps)
+            .chain(texts)
+            .fold(0usize, usize::saturating_add)
+    }
 }
 
 /// The result.
 struct Grouped {
     /// All groups, which lie in a source, unless they are partitioned.
     whole: GroupRun,
-    partitions: AcVec<Merged>,
+    /// Only [`Grouping::free_part`] changes one of the result.
+    partitions: AcVec<UnsafeCell<Merged>>,
+    /// Total distinct groups across `whole` or all partitions, populated in both normal and count-only modes.
+    group_count: usize,
     partitioning: Partitioning,
     /// What the groups point at.
     sources: AcVec<Found>,
@@ -865,6 +894,8 @@ enum Done {
         rows: Spread,
     },
     Merged(Merged),
+    /// The number of merged groups in one partition in count-only mode.
+    Counted(usize),
     MergedStates,
 }
 
@@ -886,6 +917,7 @@ struct Merge {
     /// Where the groups in the tables of the drivers go: to the partitions of the result, or with
     /// more bits to those that the drivers have.
     spread: Partitioning,
+    is_count_only: bool,
     result: Grouped,
 }
 
@@ -895,6 +927,7 @@ pub struct Grouping {
     pub(super) spec: Arc<GroupSpec, QdbAllocator>,
     partitioning: Partitioning,
     drivers: usize,
+    is_count_only: bool,
     pub(super) limits: Limits,
     rounds: Rounds<Found, Merge, Grouped>,
     /// What the drivers of the last execution found, emptied for those of the next.
@@ -926,12 +959,45 @@ impl Grouping {
         prior_bits: u32,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
+        Self::create(spec, drivers, expected_groups, prior_bits, false, allocator)
+    }
+
+    /// A keyed GROUP BY with no aggregates that only counts distinct groups: merges each partition
+    /// into a reusable L2-hot map without keeping texts or partitions, then reports the count via
+    /// [`Grouping::count`].
+    pub fn new_count_only(
+        spec: Arc<GroupSpec, QdbAllocator>,
+        drivers: usize,
+        expected_groups: u64,
+        prior_bits: u32,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        if !spec.aggregations.is_empty() {
+            return Err(KernelError::invalid(
+                "count-only GROUP BY cannot have aggregates",
+            ));
+        }
+        if spec.keys.is_none() {
+            return Err(KernelError::invalid("count-only GROUP BY requires keys"));
+        }
+        Self::create(spec, drivers, expected_groups, prior_bits, true, allocator)
+    }
+
+    fn create(
+        spec: Arc<GroupSpec, QdbAllocator>,
+        drivers: usize,
+        expected_groups: u64,
+        prior_bits: u32,
+        is_count_only: bool,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
         let partitioning = Partitioning::new(expected_groups, spec.row_size(), prior_bits)?;
         let limits = Limits::for_row_size(drivers, spec.row_size());
         Ok(Self {
             spec,
             partitioning,
             drivers,
+            is_count_only,
             limits,
             rounds: Rounds::new(allocator),
             spare: AcVec::new_in(allocator.clone()),
@@ -979,7 +1045,7 @@ impl Grouping {
     /// ended, and returns its number of tasks, or 0 when the result is ready.
     pub fn next_round(&self) -> KernelResult<usize> {
         self.rounds.next(
-            |sources| Merge::new(&self.spec, self.partitioning, sources),
+            |sources| Merge::new(&self.spec, self.partitioning, self.is_count_only, sources),
             |merge| merge.next_round(&self.spec),
         )
     }
@@ -990,17 +1056,26 @@ impl Grouping {
         self.rounds.run(|merge| merge.run(&self.spec, task, driver))
     }
 
+    /// The total number of distinct groups in the result, once every round ended.
+    pub fn count(&self) -> KernelResult<usize> {
+        Ok(self.rounds.result()?.group_count)
+    }
+
     /// The number of parts of the result, once every round ended.
     pub fn parts(&self) -> KernelResult<usize> {
         let grouped = self.rounds.result()?;
+        if self.is_count_only {
+            return Ok(0);
+        }
         Ok(match grouped.partitioning.bits {
             0 => grouped.whole.rows.div_ceil(PART_GROUPS),
             _ => grouped.partitions.len(),
         })
     }
 
-    /// The bytes that the texts of call `call`, a `string_agg`, take in all groups of the result,
-    /// once every round ended: grouping sets, each a result of its own, have the limit together.
+    /// The bytes that the texts of call `call`, a `string_agg`, take in all remaining unfreed
+    /// partitions of the result, once every round ended: grouping sets, each a result of its own,
+    /// have the limit together. Must not run concurrently with [`Grouping::free_part`].
     pub fn text_bytes(&self, call: usize) -> KernelResult<i64> {
         let results = self.spec.results.get(call);
         let results = results.ok_or_else(|| KernelError::invalid("a GROUP BY has no such call"))?;
@@ -1016,7 +1091,7 @@ impl Grouping {
                 "a GROUP BY has no part {index}"
             )));
         }
-        if let Some(merged) = grouped.partitions.get(index) {
+        if let Some(merged) = grouped.partition(index) {
             let run = merged.groups.run();
             return Ok(Part { run, first: 0, groups: run.rows });
         }
@@ -1027,12 +1102,47 @@ impl Grouping {
             groups: PART_GROUPS.min(run.rows - first),
         })
     }
+
+    /// The bytes that [`Grouping::free_part`] frees across all remaining unfreed partitions, once
+    /// every round ended: 0 for the parts of a single table. Reads every partition, so it must not
+    /// run concurrently with [`Grouping::free_part`].
+    pub fn part_bytes(&self) -> KernelResult<usize> {
+        let partitions = self.rounds.result()?.partitions();
+        Ok(partitions
+            .map(Merged::bytes)
+            .fold(0usize, usize::saturating_add))
+    }
+
+    /// Frees the part `index`, which has no groups from then on, before the grouping ends. To free
+    /// a large result takes as long as to read it, and so threads share that work as well. The
+    /// parts of a single table stay.
+    ///
+    /// # Safety
+    /// No concurrent call to [`Grouping::part_bytes`], [`Grouping::text_bytes`],
+    /// [`Grouping::part`] (via [`GroupReader::next`](super::GroupReader::next) or
+    /// [`GroupReader::fetch`](super::GroupReader::fetch) on `index`), or [`Grouping::free_part`]
+    /// on the same `index` may overlap with this call, and nothing that a reader returned of its
+    /// groups is in use any longer.
+    pub unsafe fn free_part(&self, index: usize) -> KernelResult<()> {
+        let grouped = self.rounds.result()?;
+        if index >= self.parts()? {
+            return Err(KernelError::invalid(format!(
+                "a GROUP BY has no part {index}"
+            )));
+        }
+        if let Some(partition) = grouped.partitions.get(index) {
+            // SAFETY: forwarded to the caller.
+            unsafe { &mut *partition.get() }.free();
+        }
+        Ok(())
+    }
 }
 
 impl Merge {
     fn new(
         spec: &GroupSpec,
         partitioning: Partitioning,
+        is_count_only: bool,
         sources: AcVec<Found>,
     ) -> KernelResult<Self> {
         let allocator = sources.allocator().clone();
@@ -1062,6 +1172,8 @@ impl Merge {
         let mut merge = Self {
             step: if bits > 0 {
                 Step::Spread
+            } else if is_count_only {
+                Step::End
             } else {
                 Step::MergeStates
             },
@@ -1071,9 +1183,11 @@ impl Merge {
             } else {
                 Partitioning { bits, ..partitioning }
             },
+            is_count_only,
             result: Grouped {
                 whole: GroupRun::EMPTY,
                 partitions: AcVec::new_in(allocator),
+                group_count: 0,
                 partitioning: Partitioning { bits, ..partitioning },
                 sources,
             },
@@ -1083,13 +1197,17 @@ impl Merge {
                 Some(_) => merge.result.merge_tables(spec)?,
                 None => merge.result.merge_morsels(spec)?,
             };
+            merge.result.group_count = merge.result.whole.rows;
+            if is_count_only {
+                merge.result.whole = GroupRun::EMPTY;
+            }
         }
         Ok(merge)
     }
 
     /// Takes what the last round made, and plans the next one that has tasks.
     fn next_round(mut self, spec: &GroupSpec) -> KernelResult<Next<Self, Grouped>> {
-        let Self { step, round, result, .. } = &mut self;
+        let Self { step, round, is_count_only, result, .. } = &mut self;
         round.end(|done| {
             match done {
                 Done::Spread { source, groups, rows } => {
@@ -1098,7 +1216,13 @@ impl Merge {
                         source.collected.rows = Some(rows);
                     }
                 }
-                Done::Merged(merged) => result.partitions.push(merged)?,
+                Done::Merged(merged) => {
+                    result.group_count += merged.groups.states.len();
+                    result.partitions.push(UnsafeCell::new(merged))?;
+                }
+                Done::Counted(count) => {
+                    result.group_count += count;
+                }
                 Done::MergedStates => {}
             }
             Ok(())
@@ -1111,7 +1235,11 @@ impl Merge {
                 }
                 Step::Merge => {
                     result.plan_merge(spec, round)?;
-                    Step::MergeStates
+                    if *is_count_only {
+                        Step::End
+                    } else {
+                        Step::MergeStates
+                    }
                 }
                 Step::MergeStates => {
                     result.plan_states(round)?;
@@ -1121,7 +1249,15 @@ impl Merge {
                     }
                 }
                 Step::End => {
-                    result.check_texts(spec)?;
+                    if *is_count_only {
+                        for source in result.sources.iter_mut() {
+                            if let Some(groups) = &mut source.groups {
+                                groups.clear();
+                            }
+                        }
+                    } else {
+                        result.check_texts(spec)?;
+                    }
                     return Ok(Next::Result(self.result));
                 }
             }
@@ -1152,6 +1288,54 @@ impl Merge {
                         Box::try_new_in(Merger::new(spec, tier, allocator)?, allocator.clone())?
                     }
                 };
+                if self.is_count_only {
+                    let result = (|| -> KernelResult<Done> {
+                        if tables.is_empty() && buffers.is_empty() {
+                            return Ok(Done::Counted(0));
+                        }
+                        let Merger { groups: new, input } = &mut *merger;
+                        let mut heaps = [];
+                        // Keep the largest compacted table in place instead of re-inserting it.
+                        tables.sort_unstable_by_key(Groups::len);
+                        let mut largest = pop(&mut tables);
+                        let count = match &mut largest {
+                            Some(groups) => {
+                                // Keep `tables` alive until after `largest` drops so `keeps_texts = false` is sound.
+                                for table in tables.iter() {
+                                    // SAFETY: `table` outlives `groups` (dropped below), and
+                                    // `spec.aggregations` is empty so no aggregate states move.
+                                    unsafe {
+                                        groups.merge(
+                                            spec,
+                                            &table.run(),
+                                            false,
+                                            &mut input.work,
+                                            &mut heaps,
+                                        )
+                                    }?;
+                                }
+                                input.buffers = buffers;
+                                input.merge_into(groups, spec, false, &mut heaps)?;
+                                groups.len()
+                            }
+                            None => {
+                                new.clear();
+                                input.buffers = buffers;
+                                input.merge_into(new, spec, false, &mut heaps)?;
+                                let count = new.len();
+                                new.clear();
+                                count
+                            }
+                        };
+                        drop(largest);
+                        drop(tables);
+                        Ok(Done::Counted(count))
+                    })();
+                    if result.is_ok() {
+                        driver.merger = Some(merger);
+                    }
+                    return result;
+                }
                 let result = (|| -> KernelResult<Done> {
                     let Merger { groups: new, input } = &mut *merger;
                     input.buffers = buffers;
@@ -1177,7 +1361,7 @@ impl Merge {
                         }
                         None => (new.take()?, None),
                     };
-                    Ok(Done::Merged(Merged { groups, heaps, _texts: texts }))
+                    Ok(Done::Merged(Merged { groups, heaps, texts }))
                 })();
                 if result.is_ok() {
                     driver.merger = Some(merger);
@@ -1194,6 +1378,18 @@ impl Merge {
 }
 
 impl Grouped {
+    #[inline(always)]
+    fn partition(&self, index: usize) -> Option<&Merged> {
+        // SAFETY: no call that reads a partition overlaps with the one that frees it.
+        self.partitions
+            .get(index)
+            .map(|merged| unsafe { &*merged.get() })
+    }
+
+    fn partitions(&self) -> impl Iterator<Item = &Merged> {
+        (0..self.partitions.len()).filter_map(|index| self.partition(index))
+    }
+
     /// Merges the groups of all drivers, which are few or nearly all of one driver, into the
     /// table of the one that has the most.
     fn merge_tables(&mut self, spec: &GroupSpec) -> KernelResult<GroupRun> {
@@ -1254,12 +1450,36 @@ impl Grouped {
             }
         }
         // the number of each morsel, its states and the source that has them
-        let mut morsels: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
-        for (at, source) in self.sources.iter().enumerate() {
-            let Morsels { numbers, states, .. } = &source.morsels;
-            let numbers = numbers.iter().enumerate();
-            morsels.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
+        const STACK_MORSELS: usize = 64;
+        let total: usize = self
+            .sources
+            .iter()
+            .map(|source| source.morsels.numbers.len())
+            .sum();
+        if total == 0 {
+            return Err(KernelError::invalid("a driver without its morsels"));
         }
+        let mut stack = [(0usize, 0u64, 0usize); STACK_MORSELS];
+        let mut heap: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
+        let morsels: &mut [(usize, u64, usize)] = if total <= STACK_MORSELS {
+            let mut len = 0;
+            for (at, source) in self.sources.iter().enumerate() {
+                let Morsels { numbers, states, .. } = &source.morsels;
+                for (row, &number) in numbers.iter().enumerate() {
+                    stack[len] = (number, states.row(row), at);
+                    len += 1;
+                }
+            }
+            &mut stack[..len]
+        } else {
+            heap.reserve(total)?;
+            for (at, source) in self.sources.iter().enumerate() {
+                let Morsels { numbers, states, .. } = &source.morsels;
+                let numbers = numbers.iter().enumerate();
+                heap.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
+            }
+            &mut heap[..]
+        };
         morsels.sort_unstable();
         let Some((&(_, first, owner), others)) = morsels.split_first() else {
             return Err(KernelError::invalid("a driver without its morsels"));
@@ -1282,7 +1502,7 @@ impl Grouped {
     /// The bytes that the texts of the aggregation `at` take in all groups.
     fn text_bytes(&self, at: usize) -> i64 {
         let sources = self.sources.iter().map(|source| &source.collected.heaps);
-        let merged = self.partitions.iter().map(|merged| &merged.heaps);
+        let merged = self.partitions().map(|merged| &merged.heaps);
         let heaps = sources.chain(merged).filter_map(|heaps| heaps.get(at));
         heaps
             .map(|heap| heap.text_bytes)
@@ -1324,6 +1544,10 @@ impl Grouped {
             }
             round.push(Task::Merge { tables, buffers })?;
         }
+        for source in self.sources.iter_mut() {
+            source.collected.rows = None;
+            source.collected.merged = AcVec::new_in(self.partitions.allocator().clone());
+        }
         Ok(())
     }
 
@@ -1331,11 +1555,7 @@ impl Grouped {
     fn plan_states(&mut self, round: &mut Round<Task, Done>) -> KernelResult<()> {
         let sources = self.sources.iter();
         let heaps = sources.flat_map(|source| source.collected.heaps.iter());
-        let heaps = heaps.chain(
-            self.partitions
-                .iter()
-                .flat_map(|merged| merged.heaps.iter()),
-        );
+        let heaps = heaps.chain(self.partitions().flat_map(|merged| merged.heaps.iter()));
         for waiting in heaps.filter_map(|heap| heap.waiting.as_ref()) {
             for &merge in waiting.iter() {
                 // SAFETY: the heap has the merge, and no task of the last round runs.

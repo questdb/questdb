@@ -64,6 +64,14 @@ public interface RetainedRows extends QuietCloseable {
     }
 
     /**
+     * Frees part {@code task} of the rows, unless the consumer {@link #keep keeps} one of them, see
+     * {@link #getFreeTaskCount}.
+     */
+    default void free(int task) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * The bytes a consumer's copy of a row of the open execution takes: the values of the columns it copies, the bytes
      * the values of a column of variable size take a row on average, and the entry of a column of variable size it
      * locates; -1 where the rows do not tell.
@@ -77,6 +85,16 @@ public interface RetainedRows extends QuietCloseable {
      * of them until it publishes them, or null for every column.
      */
     @Nullable IntHashSet getEarlyColumns();
+
+    /**
+     * The number of the tasks that {@link #free} the rows that the consumer does not publish, or 0 when they stay until
+     * the execution ends. Rows that take much memory take as long to free as to read, which one thread alone does at the
+     * end. A consumer that publishes few of them calls this once it knows which, before it publishes any; then it
+     * {@link #keep keeps} each of these, and then any threads run the tasks, each once.
+     */
+    default int getFreeTaskCount() {
+        return 0;
+    }
 
     /**
      * Whether a publish by locator reads published column {@code column} at no more cost than a copy of its value
@@ -93,6 +111,14 @@ public interface RetainedRows extends QuietCloseable {
      * open. A consumer that publishes a row once for each of its matches keeps a copy of the rows otherwise.
      */
     boolean isRepublishCheap();
+
+    /**
+     * Tells the rows that the consumer publishes that with the locator {@code locator}, see {@link #getFreeTaskCount}.
+     * Returns whether any part remains unkept and can still be freed.
+     */
+    default boolean keep(long locator) {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * A fetch for one publishing thread, which the rows own and free as they close. {@code isAppending}: the consumer writes

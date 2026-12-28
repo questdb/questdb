@@ -47,6 +47,7 @@ use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::ops::time::buckets::{Buckets, FixedBuckets, GridSpec};
 use crate::kernel::expr::types::{nulls, SqlType};
+use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::ColumnReader;
 use crate::kernel::simd::Tier;
 
@@ -64,6 +65,14 @@ pub struct Sampler {
     is_filled: bool,
     /// The bucket of the last row observed by [`Sampler::push`] or [`Sampler::read_ordered`].
     last: i64,
+}
+
+impl Renew for Sampler {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.timestamps.renew(excess);
+        self.grid = None;
+        self.last = nulls::LONG;
+    }
 }
 
 impl Sampler {

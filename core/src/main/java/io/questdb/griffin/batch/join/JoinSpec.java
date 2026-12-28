@@ -467,6 +467,7 @@ public final class JoinSpec {
             } else if (place == HAS_MASTER) {
                 if (input != null) {
                     column.of(ColumnView.LAYOUT_FIXED, one, Byte.BYTES, 0, 0, null);
+                    column.markLasting();
                     column.mapConstant();
                 } else {
                     // reads false

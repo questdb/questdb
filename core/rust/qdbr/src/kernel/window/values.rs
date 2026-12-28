@@ -1210,7 +1210,10 @@ mod tests {
                         let mut out = vec![0xDEAD; count];
                         dispatch(
                             tier,
-                            Loop(|| find_last_ignore_nulls(&marks, frame, &from, &to, &mut out)),
+                            Loop(
+                                #[inline(always)]
+                                || find_last_ignore_nulls(&marks, frame, &from, &to, &mut out),
+                            ),
                         );
                         for i in 0..count {
                             assert_eq!(

@@ -89,7 +89,14 @@ public final class StoredRows extends SharedRows implements PipelineSink {
             }
             final int morsel = next.nextMorsel();
             do {
-                chunks.add(next.takeChunk());
+                final BatchView chunk = next.takeChunk();
+                for (int i = 0, n = chunk.getColumnCount(); i < n; i++) {
+                    chunk.getColumn(i).markLasting();
+                }
+                if (chunk.hasRowIds()) {
+                    chunk.getRowIds().markLasting();
+                }
+                chunks.add(chunk);
             } while (isOrdered && next.hasNext() && next.nextMorsel() == morsel);
             partEnds.add(chunks.size());
         }

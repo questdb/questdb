@@ -1071,6 +1071,13 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                 return base() instanceof ResultBatch.Source source ? source.getResultOutput() : null;
             }
 
+            @Override
+            public int getScanDirection() {
+                return base() instanceof ResultBatch.Source source
+                        ? source.getScanDirection()
+                        : RecordCursorFactory.SCAN_DIRECTION_OTHER;
+            }
+
             // Like hasNext(), calculateSize(), size(), sizeEstimate(), sizeUpperBound() and skipRows()
             // can read the rows of the result, so a failure they raise is the query's failure:
             // recording it or closing the cursor with it records the query as failed. Without that,

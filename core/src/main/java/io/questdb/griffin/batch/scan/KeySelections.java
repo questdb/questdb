@@ -65,6 +65,10 @@ final class KeySelections {
         return failure;
     }
 
+    @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        return latest.leaveMorsel(failure);
+    }
+
     /**
      * Prepares the selections for the execution of {@code executionContext}, which takes memory with the first rows that
      * need it.

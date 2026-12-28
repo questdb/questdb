@@ -46,6 +46,14 @@ public interface LateRows {
     }
 
     /**
+     * Whether one driver alone reads these late rows (e.g. a single final bucket unit), so the scheduler wakes at most
+     * one waiting driver when this phase opens.
+     */
+    default boolean isSolo() {
+        return false;
+    }
+
+    /**
      * The reader of driver {@code driver}.
      */
     Reader newReader(int driver);

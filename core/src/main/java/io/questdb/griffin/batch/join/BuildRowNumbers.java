@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.plan.PlanRows;
 import io.questdb.griffin.batch.plan.PlanRules;
 import io.questdb.griffin.batch.plan.Subplan;
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -130,7 +131,8 @@ public final class BuildRowNumbers {
             int base,
             int top,
             BoundExpressionRewriter rewriter,
-            ObjIntHashMap<LogicalPlan> observedCache
+            ObjIntHashMap<LogicalPlan> observedCache,
+            @Nullable RuntimeFilterCatalog runtimeFilterCatalog
     ) {
         int at = top;
         boolean isUnstable = false;
@@ -166,10 +168,12 @@ public final class BuildRowNumbers {
                 LogicalPlans.collectInputColumnIds(call, aggregate.getChild().getOutput(), reads);
             }
             for (int i = at + 1; i <= top; i++) {
-                if (chain.getQuick(i) instanceof FilterPlan filter) {
+                final LogicalPlan stage = chain.getQuick(i);
+                collectRuntimeFilterReads(stage, runtimeFilterCatalog, reads);
+                if (stage instanceof FilterPlan filter) {
                     LogicalPlans.collectInputColumnIds(filter.getPredicate(), filter.getChild().getOutput(), reads);
                 } else {
-                    final ProjectPlan project = (ProjectPlan) chain.getQuick(i);
+                    final ProjectPlan project = (ProjectPlan) stage;
                     stages.add(project);
                     if (!moveBelow(project, keys, rewriter)) {
                         return null;
@@ -177,10 +181,38 @@ public final class BuildRowNumbers {
                     reads = readsBelow(project, reads, scratch);
                 }
             }
+            collectRuntimeFilterReads(join, runtimeFilterCatalog, reads);
             stages.add(join);
             return ofSteps(join, stages, keys, reads, rewriter, observedCache, scratch);
         } finally {
             scratch.clear();
+        }
+    }
+
+    /**
+     * Adds column IDs read by any Level-4 ({@link RuntimeFilterCatalog.Placement#ABOVE_OPERATOR}) runtime filter
+     * attached directly above {@code plan} so the join does not drop columns a runtime filter still reads.
+     */
+    private static void collectRuntimeFilterReads(
+            LogicalPlan plan,
+            @Nullable RuntimeFilterCatalog catalog,
+            IntList reads
+    ) {
+        if (catalog == null) {
+            return;
+        }
+        final ObjList<RuntimeFilterCatalog.ConsumerTarget> targets = catalog.getTargetsFor(plan);
+        if (targets == null) {
+            return;
+        }
+        for (int i = 0, n = targets.size(); i < n; i++) {
+            final RuntimeFilterCatalog.ConsumerTarget target = targets.getQuick(i);
+            if (target.getPlacement() == RuntimeFilterCatalog.Placement.ABOVE_OPERATOR) {
+                final int colId = target.getTargetColumnId();
+                if (colId >= 0 && !reads.contains(colId)) {
+                    reads.add(colId);
+                }
+            }
         }
     }
 

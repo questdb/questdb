@@ -26,17 +26,22 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -45,6 +50,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -140,11 +146,16 @@ public class SortedGroupsTest extends AbstractCairoTest {
                     // When located is empty, OrderBy drops the 8-byte locator column (stride 40 -> 32, saving 262_144 bytes).
                     Assert.assertTrue("empty located omits locator column in OrderBy: withLocated=" + withLocatedBytes + ", withoutLocated=" + withoutLocatedBytes,
                             withLocatedBytes - withoutLocatedBytes >= groupsCount * Long.BYTES / 4);
-                    // With a fixed-size key decoded from sort entries (LONG), empty located drops StoredRows entirely.
+                    // With a fixed-size key decoded from sort entries (LONG), Naming::Locator coexists with told keys,
+                    // so BOTH longWithLocated and longWithoutLocated drop StoredRows entirely (no 8-byte locator row store).
                     final long longWithLocated = assertSortedBytes(longWithLocatedSql, MemoryTag.NATIVE_TREE_CHAIN, compiler, context);
                     final long longWithoutLocated = assertSortedBytes(longWithoutLocatedSql, MemoryTag.NATIVE_TREE_CHAIN, compiler, context);
-                    Assert.assertTrue("empty located drops StoredRows locator: withLocated=" + longWithLocated + ", withoutLocated=" + longWithoutLocated,
-                            longWithLocated - longWithoutLocated >= groupsCount * Long.BYTES / 4);
+                    Assert.assertTrue("Naming::Locator with told LONG key drops StoredRows: withLocated=" + longWithLocated
+                                    + ", withoutLocated=" + longWithoutLocated,
+                            Math.abs(longWithLocated - longWithoutLocated) < groupsCount * Long.BYTES / 4);
+                    Assert.assertTrue("both omit StoredRows relative to copied DOUBLE keys: withLocated=" + longWithLocated
+                                    + ", doubleWithLocated=" + withLocatedBytes,
+                            withLocatedBytes - longWithLocated >= groupsCount * 4 * Double.BYTES);
                     engine.execute("DROP ALL", context);
                 },
                 configuration,
@@ -197,6 +208,349 @@ public class SortedGroupsTest extends AbstractCairoTest {
                 assertCopies(0, "SELECT d.name k, count() n, d.id, d.city FROM t JOIN d ON t.j = d.id GROUP BY d.id, d.name, d.city" + order, compiler, context);
             }
             assertCopies(0, "SELECT sum(t.w) s, d.city FROM t JOIN d ON t.j = d.id GROUP BY d.id, d.name, d.city ORDER BY s DESC, d.id LIMIT 10", compiler, context);
+        });
+    }
+
+    @Test
+    public void testGroupsFreeingWithToTopAssertQueryMemoryLimitAndCancel() throws Exception {
+        final int groupCount = 300_000;
+        final String groups = "SELECT v, k, count() n, sum(v) s, min(v) a, max(v) b, first(k) f FROM big GROUP BY v, k";
+        // Verify AbstractCairoTest.assertQuery().returns(...) (which runs cursor.toTop() and cursor invariants)
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE big AS (SELECT x * 7 % " + groupCount + " v, x % 1_000 k FROM long_sequence(" + groupCount + "))");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertQuery(groups + " ORDER BY v LIMIT 5").returns("""
+                        v\tk\tn\ts\ta\tb\tf
+                        0\t0\t1\t0\t0\t0\t0
+                        1\t143\t1\t1\t1\t1\t143
+                        2\t286\t1\t2\t2\t2\t286
+                        3\t429\t1\t3\t3\t3\t429
+                        4\t572\t1\t4\t4\t4\t572
+                        """);
+                assertQuery("SELECT sum(n) n, sum(s) s, sum(a) a, sum(b) b FROM (" + groups + ")").returns("""
+                        n\ts\ta\tb
+                        300000\t44999850000\t44999850000\t44999850000
+                        """);
+                assertQuery("SELECT /*+ PARALLEL(1) */ v, k, count() n, sum(v) s FROM big GROUP BY v, k ORDER BY v LIMIT 5").returns("""
+                        v\tk\tn\ts
+                        0\t0\t1\t0
+                        1\t143\t1\t1
+                        2\t286\t1\t2
+                        3\t429\t1\t3
+                        4\t572\t1\t4
+                        """);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+                execute("DROP TABLE big");
+            }
+        });
+
+        // Memory limit (generous + tight OOM) and mid-execution cancellation on both 1 and 4 workers
+        assertOnWorkers((workers, compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE big AS (SELECT x * 7 % " + groupCount + " v, x % 1_000 k FROM long_sequence(" + groupCount + "))", context);
+            final String limitSql = groups + " ORDER BY v LIMIT 10";
+            final String batchSortSql = "SELECT v, k, n, s, a, b, f, systimestamp() >= 0 r FROM (" + groups + ") ORDER BY v LIMIT 10";
+            final String sumSql = "SELECT sum(n) n, sum(s) s FROM (" + groups + ")";
+            final String p1Groups = groups.replaceFirst("SELECT ", "SELECT /*+ PARALLEL(1) */ ");
+
+            // Generous memory limit succeeds with zero leaked tracked bytes
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256L << 20);
+            try (
+                    MemoryTracker tracker = context.getCairoEngine().getMemoryTrackerProvider().acquire(context.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+                    SqlExecutionContextImpl limited = new SqlExecutionContextImpl(context.getCairoEngine(), workers)
+            ) {
+                limited.with(context.getSecurityContext(), null, null, -1, null);
+                limited.setMemoryTracker(tracker);
+                limited.setQueryEngine(QueryEngine.BATCH);
+                assertRowsWithToTop(limitSql, compiler, limited);
+                Assert.assertEquals(0, tracker.getUsed());
+                assertRowsWithToTop(sumSql, compiler, limited);
+                Assert.assertEquals(0, tracker.getUsed());
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+
+            // Too-tight memory limit fails cleanly with OOM and zero leaked bytes, and subsequent execution succeeds
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L << 20);
+            try (
+                    MemoryTracker tracker = context.getCairoEngine().getMemoryTrackerProvider().acquire(context.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+                    SqlExecutionContextImpl tight = new SqlExecutionContextImpl(context.getCairoEngine(), workers)
+            ) {
+                tight.with(context.getSecurityContext(), null, null, -1, null);
+                tight.setMemoryTracker(tracker);
+                tight.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(limitSql, tight).getRecordCursorFactory()) {
+                    rows(factory, tight);
+                    Assert.fail("expected OOM for " + limitSql);
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.getFlyweightMessage().toString(), e.isOutOfMemory());
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+            assertRowsWithToTop(limitSql, compiler, context);
+
+            // (i) Mid-execution cancellation after reading rows of a 300k-group un-ordered query, where
+            // some partitions are already freed and most remain unfreed, on both HashGroupsInput and PARALLEL(1) HashGroupBy.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256L << 20);
+            try (
+                    MemoryTracker tracker = context.getCairoEngine().getMemoryTrackerProvider().acquire(context.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+                    SqlExecutionContextImpl cancelled = new SqlExecutionContextImpl(context.getCairoEngine(), workers)
+            ) {
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(context.getCairoEngine());
+                cancelled.with(context.getSecurityContext(), null, null, -1, breaker);
+                cancelled.setMemoryTracker(tracker);
+                cancelled.setQueryEngine(QueryEngine.BATCH);
+                for (String sql : new String[]{groups, p1Groups}) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, cancelled).getRecordCursorFactory()) {
+                        try (RecordCursor cursor = factory.getCursor(cancelled)) {
+                            int read = 0;
+                            while (read < 5_000 && cursor.hasNext()) {
+                                cursor.getRecord();
+                                read++;
+                            }
+                            Assert.assertEquals(5_000, read);
+                            breaker.cancel();
+                            while (cursor.hasNext()) {
+                                cursor.getRecord();
+                            }
+                            Assert.fail("expected mid-scan cancellation for " + sql);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.getFlyweightMessage().toString(), e.isInterruption());
+                        } finally {
+                            breaker.reset();
+                        }
+                        Assert.assertEquals(0, tracker.getUsed());
+                        // The same factory executes cleanly after cancellation.
+                        int count = 0;
+                        try (RecordCursor cursor = factory.getCursor(cancelled)) {
+                            while (cursor.hasNext()) {
+                                cursor.getRecord();
+                                count++;
+                            }
+                        }
+                        Assert.assertEquals(groupCount, count);
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+
+                // (ii) Deterministic mid-free-round cancellation on both SortedInput (LocalSinks) and BatchSort (completeAlone).
+                final BatchTestHooks hooks = context.getCairoEngine().getBatchTestHooks();
+                final CountingCircuitBreaker counting = new CountingCircuitBreaker(context.getCairoEngine());
+                final String[] freeRoundQueries = {limitSql, batchSortSql};
+                for (int i = 0; i < freeRoundQueries.length; i++) {
+                    final String sql = freeRoundQueries[i];
+                    final boolean isSortedInput = i == 0;
+                    final String expected;
+                    final QueryEngine previousEngine = context.getQueryEngine();
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    try (RecordCursorFactory refFactory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        expected = rows(refFactory, context);
+                    } finally {
+                        context.setQueryEngine(previousEngine);
+                    }
+                    cancelled.with(context.getSecurityContext(), null, null, -1, counting);
+                    try (RecordCursorFactory factory = compiler.compile(sql, cancelled).getRecordCursorFactory()) {
+                        counting.reset(isSortedInput);
+                        hooks.setRetainedCopyObserver(_ -> counting.arm(128));
+                        try (RecordCursor cursor = factory.getCursor(cancelled)) {
+                            while (cursor.hasNext()) {
+                                cursor.getRecord();
+                            }
+                            Assert.fail("expected free-round cancellation for " + sql);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.getFlyweightMessage().toString(), e.isInterruption());
+                        } finally {
+                            hooks.setRetainedCopyObserver(null);
+                        }
+                        Assert.assertTrue("expected copyObserver to arm breaker before free round for " + sql, counting.isArmed());
+                        final int checks = counting.getChecks();
+                        if (isSortedInput) {
+                            Assert.assertTrue("workers=" + workers + " checks=" + checks + " for " + sql,
+                                    checks >= 128 && checks < 256);
+                        } else {
+                            Assert.assertEquals("workers=" + workers + " for " + sql, 128, checks);
+                        }
+                        Assert.assertEquals(0, tracker.getUsed());
+
+                        // The same factory executes cleanly after mid-free-round cancellation.
+                        counting.reset(isSortedInput);
+                        TestUtils.assertEquals(sql, expected, rows(factory, cancelled));
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+            assertRowsWithToTop(limitSql, compiler, context);
+        });
+    }
+
+    /**
+     * The drivers free the groups that no one reads again: those that a LIMIT leaves out, and those that the operator above
+     * the groups has read, across multi-worker and single-worker ({@code PARALLEL(1)}) plans, and {@code cursor.toTop()}
+     * re-executes cleanly.
+     */
+    @Test
+    public void testGroupsThatNoOneReadsAgainAreFreed() throws Exception {
+        final int groupCount = 300_000;
+        // the two keys and five numbers
+        final long groupBytes = groupCount * 7L * Long.BYTES;
+        final String groups = "SELECT v, k, count() n, sum(v) s, min(v) a, max(v) b, first(k) f FROM big GROUP BY v, k";
+        final String[] allFreedQueries = {
+                // no group is left
+                groups + " ORDER BY v LIMIT 400_000, 400_010",
+                groups + " HAVING count() > 10 ORDER BY v LIMIT 10",
+                "SELECT sum(n) n, sum(s) s, sum(a) a, sum(b) b, sum(f) f FROM (" + groups + ")",
+        };
+        final String[] limitKeptQueries = {
+                groups + " ORDER BY v LIMIT 1",
+                groups + " ORDER BY v LIMIT 10",
+                groups + " ORDER BY k DESC, v LIMIT 7, 20",
+                groups + " ORDER BY s LIMIT -10",
+                groups + " HAVING v % 3 = 0 ORDER BY b DESC LIMIT 1",
+        };
+        assertOnWorkers((workers, compiler, context) -> {
+            context.getCairoEngine().execute(
+                    "CREATE TABLE big AS (" +
+                            "SELECT x * 7 % " + groupCount + " v, x % 1_000 k, " +
+                            "('text ' || x % 1_000)::VARCHAR e, " +
+                            "('s' || x % 37)::SYMBOL sym, " +
+                            "(x % 97)::DOUBLE w " +
+                            "FROM long_sequence(" + groupCount + "))",
+                    context
+            );
+            context.getCairoEngine().execute(
+                    "CREATE TABLE big_d AS (" +
+                            "SELECT x - 1 id, x * 13 val, ('name-' || x)::VARCHAR name " +
+                            "FROM long_sequence(250_000))",
+                    context
+            );
+            context.getCairoEngine().execute(
+                    "CREATE TABLE big_skew_r AS (" +
+                            "SELECT CASE WHEN x <= 290_000 THEN 0L ELSE x - 290_000 END k, x n " +
+                            "FROM long_sequence(290_100))",
+                    context
+            );
+            // the order of all groups needs each of them
+            final long all = usedAtFirstRow(groups + " ORDER BY v", compiler, context);
+            Assert.assertTrue("all " + all, all > groupBytes);
+            for (String sql : allFreedQueries) {
+                assertRowsWithToTop(sql, compiler, context);
+                final long used = usedAtFirstRow(sql, compiler, context);
+                // every partition is freed; only driver[0] scratch and the empty grouping shell remain
+                Assert.assertTrue("workers=" + workers + " " + sql + ", used=" + used + " of all=" + all, used < (4L << 20) && used * 6 < all);
+            }
+            for (String sql : limitKeptQueries) {
+                assertRowsWithToTop(sql, compiler, context);
+                final long used = usedAtFirstRow(sql, compiler, context);
+                // only the few partitions holding the kept rows remain
+                Assert.assertTrue("workers=" + workers + " " + sql + ", used=" + used + " of all=" + all, used < all / 3);
+            }
+            // Boundary LIMIT 2_048 (all parts kept, keep() exits early) and LIMIT 2_049 (rowCount > BATCH_ROW_COUNT)
+            // both retain partitions compared to LIMIT 10.
+            final long used10 = usedAtFirstRow(groups + " ORDER BY v LIMIT 10", compiler, context);
+            for (String boundarySql : new String[]{groups + " ORDER BY v LIMIT 2_048", groups + " ORDER BY v LIMIT 2_049"}) {
+                assertRowsWithToTop(boundarySql, compiler, context);
+                final long used = usedAtFirstRow(boundarySql, compiler, context);
+                Assert.assertTrue("workers=" + workers + " " + boundarySql + ", used=" + used + ", all=" + all + ", used10=" + used10,
+                        used > all / 2 && used > used10 * 3);
+            }
+
+            // BatchSort (sortsInDrivers == false via volatile systimestamp() payload) over HashGroupsInput + RetainedGroups
+            final String batchSortSql = "SELECT v, k, n, s, a, b, f, systimestamp() >= 0 r FROM (" + groups + ") ORDER BY v LIMIT 10";
+            TestUtils.assertContains(explain(groups + " ORDER BY v LIMIT 10", false, compiler, context), "Partial Top K");
+            Assert.assertFalse("expected BatchSort without Partial Top K", explain(batchSortSql, false, compiler, context).contains("Partial Top K"));
+            assertRowsWithToTop(batchSortSql, compiler, context);
+            final long batchSortUsed = usedAtFirstRow(batchSortSql, compiler, context);
+            Assert.assertTrue("workers=" + workers + " batchSortUsed=" + batchSortUsed + " of all=" + all, batchSortUsed < all / 3);
+
+            // BuildRowNumbers (isNumbered == true, NUMBER_SET = 1) at >= 4 MiB scale
+            final String numberedBase = "SELECT d.id, d.val, count() n, sum(b.v) s, min(b.v) a, max(b.v) m, first(b.k) f FROM big b JOIN big_d d ON b.v = d.id GROUP BY d.id, d.val";
+            TestUtils.assertContains(explain(numberedBase + " ORDER BY d.id LIMIT 10", true, compiler, context), "grouped by: build row");
+            final long numberedFull = usedAtFirstRow(numberedBase + " ORDER BY d.id", compiler, context);
+            final long numberedLimit = usedAtFirstRow(numberedBase + " ORDER BY d.id LIMIT 10", compiler, context);
+            Assert.assertTrue("workers=" + workers + " numberedFull=" + numberedFull + ", numberedLimit=" + numberedLimit,
+                    numberedFull > (10L << 20) && numberedLimit < numberedFull / 3);
+            assertRowsWithToTop(numberedBase + " ORDER BY d.id LIMIT 10", compiler, context);
+            assertRowsWithToTop("SELECT d.id, d.name, count() n, sum(b.v) s FROM big b JOIN big_d d ON b.v = d.id GROUP BY d.id, d.name ORDER BY d.id LIMIT 10", compiler, context);
+
+            // SELECT DISTINCT (calls = [], state_size == 0) at >= 4 MiB scale
+            final String distinctBase = "SELECT DISTINCT v, k, v + 1 a, v + 2 b FROM big";
+            final long distinctFull = usedAtFirstRow(distinctBase + " ORDER BY v", compiler, context);
+            final long distinctLimit = usedAtFirstRow(distinctBase + " ORDER BY v LIMIT 10", compiler, context);
+            Assert.assertTrue("workers=" + workers + " distinctFull=" + distinctFull + ", distinctLimit=" + distinctLimit,
+                    distinctFull > (8L << 20) && distinctLimit < distinctFull / 3);
+            assertRowsWithToTop(distinctBase + " ORDER BY v LIMIT 10", compiler, context);
+            assertRowsWithToTop("SELECT DISTINCT v, k FROM big ORDER BY v LIMIT 10", compiler, context);
+
+            // Var-size LIMIT 10 queries: memory drops well below each query's own full-order baseline.
+            // Driver-side aggregate/non-lasting arenas stay shared in Grouped.sources for kept rows, so
+            // var-size aggregates and computed keys free > 50% while lasting native VARCHAR keys free > 67%.
+            final String[][] varSizeQueries = {
+                    {"SELECT v, count() n, string_agg(e, ',') t, count_distinct(k) d FROM big GROUP BY v", "2"},
+                    {"SELECT v, count() n, array_agg(w) a, count_distinct(k) d FROM big GROUP BY v", "2"},
+                    {"SELECT v, e, count() n FROM big GROUP BY v, e", "3"},
+                    {"SELECT v, ('dyn-' || v)::VARCHAR d, count() n FROM big GROUP BY v, d", "2"},
+                    {"SELECT v, e::STRING s, count() n FROM big GROUP BY v, s", "2"},
+            };
+            for (String[] entry : varSizeQueries) {
+                final String base = entry[0];
+                final int factor = Integer.parseInt(entry[1]);
+                final String limitSql = base + " ORDER BY v LIMIT 10";
+                assertRowsWithToTop(limitSql, compiler, context);
+                final long fullUsed = usedAtFirstRow(base + " ORDER BY v", compiler, context);
+                final long limitUsed = usedAtFirstRow(limitSql, compiler, context);
+                Assert.assertTrue("workers=" + workers + " " + limitSql + ", limitUsed=" + limitUsed + " of fullUsed=" + fullUsed,
+                        fullUsed > (8L << 20) && limitUsed * factor < fullUsed);
+            }
+
+            // HashGroupBy multi-morsel openMorsel() -> groups.restart() after groups.freePart(part) under RowPartitioning
+            final String rowPartSql = "SELECT v, k, m, count(*) c FROM (SELECT v, k, max(w) m FROM big GROUP BY v, k) GROUP BY v, k, m ORDER BY v LIMIT 10";
+            TestUtils.assertContains(explain(rowPartSql, false, compiler, context), "finds each group in one part of its input");
+            assertRowsWithToTop(rowPartSql, compiler, context);
+            // Skewed join puts 290k groups in a single morsel (> 262_144 spill threshold, so HashGroupBy spills to partitions and frees them) before subsequent morsels call groups.restart()
+            final String skewedRowPartSql = "SELECT a, n, count(*) c, sum(m) s FROM (SELECT v a, max(w) m FROM big WHERE v < 80_000 GROUP BY v) JOIN big_skew_r ON a = k GROUP BY a, n ORDER BY a, n LIMIT 10";
+            TestUtils.assertContains(explain(skewedRowPartSql, false, compiler, context), "finds each group in one part of its input");
+            assertRowsWithToTop(skewedRowPartSql, compiler, context);
+
+            // single-driver PARALLEL(1): 300k groups spill into partitions that HashGroupBy frees as downstream reads them
+            if (workers == 1) {
+                final String p1Groups = groups.replaceFirst("SELECT ", "SELECT /*+ PARALLEL(1) */ ");
+                // reading directly from HashGroupBy still holds unread partitions at row 0
+                final long p1Direct = usedAtFirstRow(p1Groups, compiler, context);
+                Assert.assertTrue("p1Direct " + p1Direct, p1Direct > groupBytes);
+                for (String sql : new String[]{
+                        p1Groups + " ORDER BY v",
+                        p1Groups + " ORDER BY v LIMIT 1",
+                        p1Groups + " ORDER BY v LIMIT 10",
+                        p1Groups + " ORDER BY v LIMIT 400_000, 400_010",
+                        "SELECT /*+ PARALLEL(1) */ sum(n) n, sum(s) s, sum(a) a, sum(b) b, sum(f) f FROM (" + groups + ")",
+                }) {
+                    assertRowsWithToTop(sql, compiler, context);
+                    final long used = usedAtFirstRow(sql, compiler, context);
+                    Assert.assertTrue(sql + ", used=" + used + " of p1Direct=" + p1Direct, used < (4L << 20) && used * 6 < p1Direct);
+                }
+                // single-driver PARALLEL(1) below the spill threshold keeps groups in grouped.whole (part_bytes == 0)
+                assertRowsWithToTop("SELECT /*+ PARALLEL(1) */ v, k, count() n, sum(v) s FROM big WHERE v < 50_000 GROUP BY v, k ORDER BY v LIMIT 10", compiler, context);
+                assertRowsWithToTop("SELECT /*+ PARALLEL(1) */ sum(n) n, sum(s) s FROM (SELECT v, k, count() n, sum(v) s FROM big WHERE v < 50_000 GROUP BY v, k)", compiler, context);
+            }
+
+            // Additional large-scale shapes: VARCHAR order-by, SYMBOL, ROLLUP, GROUPING SETS, CTE + UNION ALL
+            final String[] extraQueries = {
+                    "SELECT v, e, count() n FROM big GROUP BY v, e ORDER BY v LIMIT 100",
+                    "SELECT v, e, count() n FROM big GROUP BY v, e ORDER BY e, v LIMIT 10",
+                    "SELECT v, sym, count() n, sum(v) s FROM big GROUP BY v, sym ORDER BY sym, v LIMIT 10",
+                    "SELECT v, k, count() n, sum(v) s FROM big GROUP BY ROLLUP(v, k) ORDER BY v, k LIMIT 10",
+                    "SELECT sum(n) n, sum(s) s FROM (SELECT v, k, count() n, sum(v) s FROM big GROUP BY GROUPING SETS ((v, k), (v), ()))",
+                    "WITH g AS (" + groups + ") SELECT sum(n) n FROM (SELECT n FROM g UNION ALL SELECT n FROM g)",
+            };
+            for (String sql : extraQueries) {
+                assertRowsWithToTop(sql, compiler, context);
+            }
         });
     }
 
@@ -296,6 +650,34 @@ public class SortedGroupsTest extends AbstractCairoTest {
         return expected.length();
     }
 
+    /**
+     * Expects the rows that LEGACY returns, on two passes of one cursor via {@code toTop()} and on a second cursor from the
+     * same factory.
+     */
+    private static void assertRowsWithToTop(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final String expected;
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            expected = rows(factory, context);
+        }
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final StringSink sink = new StringSink();
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
+                TestUtils.assertEquals(sql + " (pass 1)", expected, sink);
+                cursor.toTop();
+                sink.clear();
+                CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
+                TestUtils.assertEquals(sql + " (toTop pass 2)", expected, sink);
+            }
+            TestUtils.assertEquals(sql + " (cursor 2)", expected, rows(factory, context));
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
     private static long assertSortedBytes(String sql, int memoryTag, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         final String expected;
         final QueryEngine previousEngine = context.getQueryEngine();
@@ -331,12 +713,94 @@ public class SortedGroupsTest extends AbstractCairoTest {
         return firstExecutionBytes;
     }
 
+    private static String explain(String sql, boolean isAnalyze, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile((isAnalyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") + sql, context).getRecordCursorFactory()) {
+            return rows(factory, context);
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
     private static String rows(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
         final StringSink sink = new StringSink();
         try (RecordCursor cursor = factory.getCursor(context)) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
         }
         return sink.toString();
+    }
+
+    /**
+     * The bytes that the groups of {@code sql} have once its first row is there, or once it has none.
+     */
+    private static long usedAtFirstRow(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION);
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            cursor.hasNext();
+            return Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION) - before;
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static final class CountingCircuitBreaker extends AtomicBooleanCircuitBreaker {
+        private final AtomicInteger checks = new AtomicInteger();
+        private volatile int cancelAt = Integer.MAX_VALUE;
+        private volatile boolean isArmed;
+        private volatile boolean isCountingGetState;
+
+        private CountingCircuitBreaker(CairoEngine engine) {
+            super(engine, 0);
+        }
+
+        @Override
+        public int getState() {
+            if (isArmed && isCountingGetState) {
+                tick();
+            }
+            return super.getState();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            if (isArmed && !isCountingGetState) {
+                tick();
+            }
+            super.statefulThrowExceptionIfTrippedNoThrottle();
+        }
+
+        void arm(int cancelAt) {
+            this.cancelAt = cancelAt;
+            this.isArmed = true;
+        }
+
+        int getChecks() {
+            return checks.get();
+        }
+
+        boolean isArmed() {
+            return isArmed;
+        }
+
+        void reset(boolean isCountingGetState) {
+            this.isArmed = false;
+            this.isCountingGetState = isCountingGetState;
+            this.cancelAt = Integer.MAX_VALUE;
+            checks.set(0);
+            super.reset();
+        }
+
+        private void tick() {
+            if (checks.incrementAndGet() >= cancelAt) {
+                cancel();
+            }
+        }
     }
 
     @FunctionalInterface

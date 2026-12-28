@@ -64,8 +64,10 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.batch.BatchProtocolEncoder;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -310,13 +312,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         state.pageFrameCursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
                         state.materializer.setUpPageFrameBacked(vf, state.pageFrameCursor, sqlExecutionContext);
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.BATCH_COLUMNS) {
-                        state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+                        state.descending = BatchRecordCursorFactory.getScanDirection(state.recordCursorFactory, state.cursor) == SCAN_DIRECTION_BACKWARD;
                         final BatchRecordCursorFactory factory = (BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                         state.materializer.setUpBatch(factory, state.cursor, ResultBatch.ofNetworkCursor(state.cursor), sqlExecutionContext.getMemoryTracker());
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.CURSOR_BASED) {
                         // The cursor writer marks the designated timestamp in the order of the plan it streams, which
                         // can be a recompiled one.
-                        state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+                        state.descending = BatchRecordCursorFactory.getScanDirection(state.recordCursorFactory, state.cursor) == SCAN_DIRECTION_BACKWARD;
                         RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                         if (unwrapped instanceof VirtualRecordCursorFactory vf) {
                             state.materializer.setUpCursorBacked(vf, state.cursor);
@@ -1074,6 +1076,60 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         response.bookmark();
                         // fall through
                     case QUERY_RECORD_START:
+                        response.bookmark();
+                        if (state.record == null && !state.hasNext && state.resultBatch != null) {
+                            while (state.count < state.skip && state.resultBatch.ensureRows()) {
+                                final int rows = (int) Math.min(state.skip - state.count, state.resultBatch.remaining());
+                                state.resultBatch.skip(rows);
+                                state.count += rows;
+                            }
+                            if (state.count >= state.stop && !state.countRows) {
+                                state.queryState = QUERY_SUFFIX;
+                                break;
+                            }
+                            if (state.count >= state.skip && state.count < state.stop && response.getWriteAvailable() >= 0) {
+                                final RecordMetadata metadata = recFac.getMetadata();
+                                final BatchProtocolEncoder encoder = state.getBatchEncoder();
+                                while (state.count < state.stop && state.resultBatch.ensureRows(
+                                        state.stop == Long.MAX_VALUE ? Long.MAX_VALUE : state.stop - state.count
+                                )) {
+                                    if (!state.resultBatch.canReadByColumn()) {
+                                        break;
+                                    }
+                                    final int rows = (int) Math.min(state.stop - state.count, state.resultBatch.remaining());
+                                    final int status = encoder.encodeCsv(
+                                            state.resultBatch,
+                                            metadata,
+                                            state.delimiter,
+                                            rows,
+                                            response.getWriteAddress(),
+                                            response.getWriteAvailable()
+                                    );
+                                    if (status == NativeEncode.STATUS_FALLBACK) {
+                                        break;
+                                    }
+                                    final int written = encoder.getLastRowsWritten();
+                                    if (written > 0) {
+                                        response.advanceWritePtr((int) encoder.getLastBytesWritten());
+                                        response.bookmark();
+                                        state.resultBatch.skip(written);
+                                        state.count += written;
+                                        context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                                    }
+                                    if (status == NativeEncode.STATUS_BUFFER_FULL) {
+                                        if (written > 0 || response.hasBufferedBytes()) {
+                                            throw NoSpaceLeftInResponseBufferException.instance(1, response.getWriteAvailable(), 0);
+                                        }
+                                        // Single row exceeds the response buffer: fall through to streaming 1 row.
+                                        break;
+                                    }
+                                }
+                                if (state.count >= state.stop && !state.countRows) {
+                                    state.queryState = QUERY_SUFFIX;
+                                    break;
+                                }
+                            }
+                        }
                         if (state.record == null) {
                             // check if cursor has any records
                             Record record = state.cursor.getRecord();
@@ -1112,6 +1168,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         // fall through
                     case QUERY_RECORD:
                         while (state.columnIndex < recFac.getMetadata().getColumnCount()) {
+                            response.bookmark();
                             if (state.columnIndex > 0 && state.columnValueFullySent) {
                                 response.putAscii(state.delimiter);
                             }
@@ -1131,6 +1188,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         // close cursor before returning complete response
                         // this will guarantee that by the time client reads the response fully the table will be released
                         state.resultBatch = null;
+                        state.releaseBatchEncoder();
                         state.cursor = Misc.free(state.cursor);
                         sendDone(response, state);
                         break OUT;

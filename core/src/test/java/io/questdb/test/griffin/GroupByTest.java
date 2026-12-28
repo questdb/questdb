@@ -3470,7 +3470,7 @@ public class GroupByTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("GroupBy vectorized: false")
-                    .withBatchPlanContaining("Group By", "keys: [null AS e0]", "values: [count_distinct(cnt) AS a0]")
+                    .withBatchPlanContaining("Group By", "keys: [null AS e0, cnt AS distinct_arg]", "values: [count(distinct_arg) AS a0]")
                     .expectSize()
                     .returns("""
                             e0\ta0

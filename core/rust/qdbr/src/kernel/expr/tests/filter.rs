@@ -908,3 +908,1197 @@ fn sparse_candidates_direct_selection_matches_oracle() {
         }
     }
 }
+
+/// Exhaustive tests for merging multiple shared bounds on the same column into one range test:
+/// all bound combinations (`<`, `<=`, `>`, `>=`, `=`, reversed operand order), 2/3/9 bounds,
+/// all numeric/temporal types (and mixed compared types), NULL/NaN/+-Inf/-0.0/MIN+1/MAX/empty/
+/// single-point intervals, runtime bind mutations (including `NaN` fallback), `proven` bitmasks,
+/// `Candidates`, `Adaptive` convergence, cell errors, and fallible/volatile barriers.
+#[test]
+fn merged_column_bounds_match_oracle_across_types_and_modes() {
+    use SqlType as T;
+
+    const DOUBLE_TOLERANCE: f64 = 0.000_000_000_1;
+    let double_equals =
+        |l: f64, r: f64| (!l.is_finite() && !r.is_finite()) || (l - r).abs() <= DOUBLE_TOLERANCE;
+    let less_than_double = |a: f64, b: f64, is_negated: bool| {
+        let is_eq = double_equals(a, b);
+        if is_negated {
+            is_eq || a > b
+        } else {
+            !is_eq && a < b
+        }
+    };
+    let less_than_long = |a: i64, b: i64, is_negated: bool| {
+        let is_eq = a == b;
+        (is_eq || (a != LONG_NULL && b != LONG_NULL))
+            && if is_negated {
+                is_eq || a > b
+            } else {
+                !is_eq && a < b
+            }
+    };
+    let less_than_ipv4 = |a: i32, b: i32, is_negated: bool| {
+        let (a1, b1) = (a as u32, b as u32);
+        let is_eq = a1 == b1;
+        (is_eq || (a != 0 && b != 0))
+            && if is_negated {
+                is_eq || a1 > b1
+            } else {
+                !is_eq && a1 < b1
+            }
+    };
+
+    let tas = TestAllocatorState::new();
+
+    // Helper: write a single bound comparison `(op, flags, is_col_left)` on `col`.
+    fn write_bound(
+        w: &mut Writer,
+        (col_idx, col_ty): (u32, SqlType),
+        cmp_name: &str,
+        cmp_ty: SqlType,
+        bytes: &[u8],
+        flags: u16,
+        is_col_left: bool,
+    ) -> u16 {
+        let c = w.column(col_idx, col_ty);
+        let v = w.constant(cmp_ty, bytes);
+        let args = if is_col_left { [c, v] } else { [v, c] };
+        w.call_flags(cmp_name, flags, T::BOOLEAN, &args)
+    }
+
+    type LongBound = (i64, u16, bool);
+
+    // 1. All bound pairs (`<`, `<=`, `>`, `>=`, both operand orders) on LONG, including
+    //    `LONG_NULL`, `i64::MIN + 1`, `i64::MAX`, empty (`lo > hi`, `x > 5 AND x < 5`,
+    //    `x > 5 AND x < 6`), single-point (`x >= 5 AND x <= 5`), open (`x >= 5 AND x >= 10`),
+    //    and >8 bounds (9 bounds on one column -> tests `MAX_MERGED_GROUP = 8` splitting).
+    let long_data: Vec<i64> = {
+        let base = [
+            LONG_NULL,
+            i64::MIN + 1,
+            i64::MIN + 2,
+            -10,
+            -1,
+            0,
+            4,
+            5,
+            6,
+            10,
+            19,
+            20,
+            21,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        base.iter().copied().cycle().take(73).collect()
+    };
+    let long_cases: [(&[LongBound], &str); 10] = [
+        // x >= 5 AND x < 20 (TPC-H Q6 shape)
+        (&[(5, flags::NEGATED, true), (20, 0, true)], "ge_lt"),
+        // 5 <= x AND 20 >= x (reversed operand order: `5 <= x` is `!(x < 5)` = col_on_left=true NEGATED;
+        // `x <= 20` is `!(20 < x)` = col_on_left=false NEGATED)
+        (
+            &[(5, flags::NEGATED, true), (20, flags::NEGATED, false)],
+            "ge_le",
+        ),
+        // x > 5 AND x <= 20
+        (&[(5, 0, false), (20, flags::NEGATED, false)], "gt_le"),
+        // x > 5 AND x < 20
+        (&[(5, 0, false), (20, 0, true)], "gt_lt"),
+        // Single-point: x >= 5 AND x <= 5
+        (
+            &[(5, flags::NEGATED, true), (5, flags::NEGATED, false)],
+            "single_point",
+        ),
+        // Empty: x > 5 AND x < 5
+        (&[(5, 0, false), (5, 0, true)], "empty_eq"),
+        // Empty integer gap: x > 5 AND x < 6
+        (&[(5, 0, false), (6, 0, true)], "empty_gap"),
+        // Reversed empty: x >= 20 AND x < 5
+        (
+            &[(20, flags::NEGATED, true), (5, 0, true)],
+            "empty_reversed",
+        ),
+        // Boundary MIN+1 / MAX: x >= MIN+1 AND x <= MAX
+        (
+            &[
+                (i64::MIN + 1, flags::NEGATED, true),
+                (i64::MAX, flags::NEGATED, false),
+            ],
+            "full_non_null",
+        ),
+        // 9 bounds on the same column (> MAX_MERGED_GROUP=8)
+        (
+            &[
+                (-10, flags::NEGATED, true),
+                (-1, flags::NEGATED, true),
+                (0, flags::NEGATED, true),
+                (4, 0, false),
+                (5, flags::NEGATED, true),
+                (21, 0, true),
+                (20, 0, true),
+                (19, flags::NEGATED, false),
+                (10, flags::NEGATED, false),
+            ],
+            "nine_bounds",
+        ),
+    ];
+
+    for (bounds, label) in long_cases {
+        let mut w = Writer::default();
+        let terms: Vec<u16> = bounds
+            .iter()
+            .map(|&(v, fl, left)| {
+                write_bound(
+                    &mut w,
+                    (0, T::LONG),
+                    "LT_LONG",
+                    T::LONG,
+                    &v.to_le_bytes(),
+                    fl,
+                    left,
+                )
+            })
+            .collect();
+        let root = terms
+            .into_iter()
+            .reduce(|a, b| w.call("AND", T::BOOLEAN, &[a, b]))
+            .unwrap();
+        w.root(root);
+
+        let eval_one = |x: i64, (v, fl, is_col_left): (i64, u16, bool)| {
+            let is_negated = fl != 0;
+            if is_col_left {
+                less_than_long(x, v, is_negated)
+            } else {
+                less_than_long(v, x, is_negated)
+            }
+        };
+
+        let cols = [fixed(T::LONG, &long_data)];
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            s.open().unwrap();
+            // Test every proven combination on small groups (and 0 + single bits on large groups).
+            let proven_masks: Vec<u64> = if bounds.len() <= 3 {
+                (0..(1u64 << bounds.len())).collect()
+            } else {
+                vec![0, 1, 1 << 4, 1 << 8]
+            };
+            for proven in proven_masks {
+                let mut target = vec![u32::MAX; long_data.len()];
+                // SAFETY: cols outlive evaluation.
+                let count = unsafe {
+                    s.filter(
+                        &cols,
+                        long_data.len(),
+                        usize::MAX,
+                        proven,
+                        None,
+                        &mut target,
+                    )
+                }
+                .unwrap();
+                target.truncate(count);
+                let oracle: Vec<u32> = long_data
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &x)| {
+                        bounds
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &b)| (proven & (1u64 << i) != 0) || eval_one(x, b))
+                    })
+                    .map(|(row, _)| row as u32)
+                    .collect();
+                assert_eq!(
+                    target, oracle,
+                    "LONG {label} tier={tier:?} proven={proven:#x}"
+                );
+            }
+        }
+    }
+
+    // 2. All other numeric & temporal types: BYTE, SHORT, INT (+ mixed INT/DOUBLE), IPV4, DATE,
+    //    TIMESTAMP_MICRO, TIMESTAMP_NANO, FLOAT, DOUBLE (including NaN, +-Inf, -0.0, +0.0,
+    //    DOUBLE_TOLERANCE, and NotEqual alongside bounds).
+    {
+        let n = 67usize;
+        let bytes_col: Vec<i8> = [i8::MIN, i8::MIN + 1, -5, 0, 5, 10, i8::MAX]
+            .into_iter()
+            .cycle()
+            .take(n)
+            .collect();
+        let shorts_col: Vec<i16> = [i16::MIN, i16::MIN + 1, -100, 0, 100, 500, i16::MAX]
+            .into_iter()
+            .cycle()
+            .take(n)
+            .collect();
+        let ints_col: Vec<i32> = [INT_NULL, i32::MIN + 1, -5, 0, 10, 15, 20, 21, i32::MAX]
+            .into_iter()
+            .cycle()
+            .take(n)
+            .collect();
+        let ipv4_col: Vec<i32> = [0, 1, 10, 100, i32::MAX, i32::MIN, -10, -1]
+            .into_iter()
+            .cycle()
+            .take(n)
+            .collect();
+        let ts_col: Vec<i64> = [LONG_NULL, i64::MIN + 1, -1000, 0, 100, 500, 1000, i64::MAX]
+            .into_iter()
+            .cycle()
+            .take(n)
+            .collect();
+        let float_col: Vec<f32> = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -0.0,
+            0.0,
+            0.05,
+            0.06,
+            0.07,
+            1.0,
+            f32::MIN,
+            f32::MAX,
+        ]
+        .into_iter()
+        .cycle()
+        .take(n)
+        .collect();
+        let double_col: Vec<f64> = [
+            f64::NAN,
+            -f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -0.0,
+            0.0,
+            0.05 - 2e-10,
+            0.05,
+            0.06,
+            0.07,
+            0.07 + 2e-10,
+            f64::MIN,
+            f64::MAX,
+        ]
+        .into_iter()
+        .cycle()
+        .take(n)
+        .collect();
+
+        // Build one filter per type and verify against scalar oracle on every tier.
+        // 2a. BYTE: col >= -5 AND col <= 10 (compared as INT)
+        {
+            let mut w = Writer::default();
+            let b0 = write_bound(
+                &mut w,
+                (0, T::BYTE),
+                "LT_INT",
+                T::INT,
+                &(-5i32).to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let b1 = write_bound(
+                &mut w,
+                (0, T::BYTE),
+                "LT_INT",
+                T::INT,
+                &10i32.to_le_bytes(),
+                flags::NEGATED,
+                false,
+            );
+            let r = w.call("AND", T::BOOLEAN, &[b0, b1]);
+            w.root(r);
+            let cols = [fixed(T::BYTE, &bytes_col)];
+            let oracle: Vec<u32> = bytes_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| (-5..=10).contains(&x))
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "BYTE tier={tier:?}");
+            }
+        }
+        // 2b. SHORT: col > -100 AND col < 500
+        {
+            let mut w = Writer::default();
+            let b0 = write_bound(
+                &mut w,
+                (0, T::SHORT),
+                "LT_INT",
+                T::INT,
+                &(-100i32).to_le_bytes(),
+                0,
+                false,
+            );
+            let b1 = write_bound(
+                &mut w,
+                (0, T::SHORT),
+                "LT_INT",
+                T::INT,
+                &500i32.to_le_bytes(),
+                0,
+                true,
+            );
+            let r = w.call("AND", T::BOOLEAN, &[b0, b1]);
+            w.root(r);
+            let cols = [fixed(T::SHORT, &shorts_col)];
+            let oracle: Vec<u32> = shorts_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| x > -100 && x < 500)
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "SHORT tier={tier:?}");
+            }
+        }
+        // 2c. INT with mixed compared types (`INT >= 10` as INT, `INT < 20.5` as DOUBLE, AND `INT != 15`)
+        {
+            let mut w = Writer::default();
+            let b0 = write_bound(
+                &mut w,
+                (0, T::INT),
+                "LT_INT",
+                T::INT,
+                &10i32.to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let b1 = write_bound(
+                &mut w,
+                (0, T::INT),
+                "LT_DOUBLE",
+                T::DOUBLE,
+                &20.5f64.to_le_bytes(),
+                0,
+                true,
+            );
+            let ne = write_bound(
+                &mut w,
+                (0, T::INT),
+                "EQ_INT",
+                T::INT,
+                &15i32.to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let r0 = w.call("AND", T::BOOLEAN, &[b0, ne]);
+            let r = w.call("AND", T::BOOLEAN, &[r0, b1]);
+            w.root(r);
+            let cols = [fixed(T::INT, &ints_col)];
+            let oracle: Vec<u32> = ints_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| x != INT_NULL && x >= 10 && (x as f64) < 20.5 && x != 15)
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "INT mixed+NE tier={tier:?}");
+            }
+        }
+        // 2d. IPV4 (unsigned comparison across sign boundary: `10 <= ip <= 0xFFFF_FFF6`)
+        {
+            let mut w = Writer::default();
+            let b0 = write_bound(
+                &mut w,
+                (0, T::IPV4),
+                "LT_IPV4",
+                T::IPV4,
+                &10i32.to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let b1 = write_bound(
+                &mut w,
+                (0, T::IPV4),
+                "LT_IPV4",
+                T::IPV4,
+                &(-10i32).to_le_bytes(),
+                flags::NEGATED,
+                false,
+            );
+            let r = w.call("AND", T::BOOLEAN, &[b0, b1]);
+            w.root(r);
+            let cols = [fixed(T::IPV4, &ipv4_col)];
+            let oracle: Vec<u32> = ipv4_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| less_than_ipv4(x, 10, true) && less_than_ipv4(-10, x, true))
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "IPV4 tier={tier:?}");
+            }
+        }
+        // 2e. DATE, TIMESTAMP_MICRO, TIMESTAMP_NANO
+        for (ty, op) in [
+            (T::DATE, "LT_DATE"),
+            (T::TIMESTAMP_MICRO, "LT_TIMESTAMP"),
+            (T::TIMESTAMP_NANO, "LT_TIMESTAMP"),
+        ] {
+            let mut w = Writer::default();
+            let b0 = write_bound(
+                &mut w,
+                (0, ty),
+                op,
+                ty,
+                &0i64.to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let b1 = write_bound(&mut w, (0, ty), op, ty, &1000i64.to_le_bytes(), 0, true);
+            let r = w.call("AND", T::BOOLEAN, &[b0, b1]);
+            w.root(r);
+            let cols = [fixed(ty, &ts_col)];
+            let oracle: Vec<u32> = ts_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| less_than_long(x, 0, true) && less_than_long(x, 1000, false))
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "{ty:?} tier={tier:?}");
+            }
+        }
+        // 2f. FLOAT and DOUBLE (TPC-H Q6 discount range + `= 0.0` with `-0.0` + `NaN`/`+-Inf`)
+        {
+            let mut wf = Writer::default();
+            let f0 = write_bound(
+                &mut wf,
+                (0, T::FLOAT),
+                "LT_DOUBLE",
+                T::DOUBLE,
+                &0.05f64.to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let f1 = write_bound(
+                &mut wf,
+                (0, T::FLOAT),
+                "LT_DOUBLE",
+                T::DOUBLE,
+                &0.07f64.to_le_bytes(),
+                flags::NEGATED,
+                false,
+            );
+            let rf = wf.call("AND", T::BOOLEAN, &[f0, f1]);
+            wf.root(rf);
+            let cols = [fixed(T::FLOAT, &float_col)];
+            let oracle: Vec<u32> = float_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| {
+                    let d = x as f64;
+                    less_than_double(d, 0.05, true) && less_than_double(0.07, d, true)
+                })
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&wf, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "FLOAT tier={tier:?}");
+            }
+        }
+        // 2g. DOUBLE with runtime bind variables mutated across executions: finite range,
+        //     `NaN` (exercises the `Ok(None)` fallback!), `+Inf`, `-Inf`, `0.0`, reversed range.
+        {
+            let mut wd = Writer::default();
+            let c0 = wd.column(0, T::DOUBLE);
+            let b0 = wd.bind(0, T::DOUBLE);
+            let ge = wd.call_flags("LT_DOUBLE", flags::NEGATED, T::BOOLEAN, &[c0, b0]);
+            let c1 = wd.column(0, T::DOUBLE);
+            let b1 = wd.bind(1, T::DOUBLE);
+            let le = wd.call_flags("LT_DOUBLE", flags::NEGATED, T::BOOLEAN, &[b1, c1]);
+            let r = wd.call("AND", T::BOOLEAN, &[ge, le]);
+            wd.root(r);
+            let program = shared(parse(&wd, &tas).unwrap(), &tas);
+            let cols = [fixed(T::DOUBLE, &double_col)];
+            let bind_pairs = [
+                (0.05f64, 0.07f64),
+                (0.0, 0.0),
+                (-0.0, 0.0),
+                (f64::NAN, 0.07),
+                (0.05, f64::NAN),
+                (f64::NAN, f64::NAN),
+                (f64::NEG_INFINITY, 0.07),
+                (0.05, f64::INFINITY),
+                (f64::INFINITY, f64::NEG_INFINITY),
+                (0.07, 0.05),
+                (f64::MIN, f64::MAX),
+            ];
+            for tier in tiers() {
+                let mut st =
+                    SlottedState::new(State::new(program.clone(), tier, tas.allocator()).unwrap());
+                for &(lo, hi) in &bind_pairs {
+                    st.bind_value(0, Some(&lo.to_le_bytes()));
+                    st.bind_value(1, Some(&hi.to_le_bytes()));
+                    let mut target = vec![u32::MAX; n];
+                    // SAFETY: cols outlive evaluation.
+                    let count =
+                        unsafe { st.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                    target.truncate(count);
+                    let oracle: Vec<u32> = double_col
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &x)| {
+                            less_than_double(x, lo, true) && less_than_double(hi, x, true)
+                        })
+                        .map(|(i, _)| i as u32)
+                        .collect();
+                    assert_eq!(target, oracle, "DOUBLE bind ({lo}, {hi}) tier={tier:?}");
+                }
+            }
+        }
+        // 2h. DOUBLE equality merged with upper bound (`x = 0.0 AND x <= 0.05`)
+        {
+            let mut w = Writer::default();
+            let eq = write_bound(
+                &mut w,
+                (0, T::DOUBLE),
+                "EQ_DOUBLE",
+                T::DOUBLE,
+                &0.0f64.to_le_bytes(),
+                0,
+                true,
+            );
+            let le = write_bound(
+                &mut w,
+                (0, T::DOUBLE),
+                "LT_DOUBLE",
+                T::DOUBLE,
+                &0.05f64.to_le_bytes(),
+                flags::NEGATED,
+                false,
+            );
+            let r = w.call("AND", T::BOOLEAN, &[eq, le]);
+            w.root(r);
+            let cols = [fixed(T::DOUBLE, &double_col)];
+            let oracle: Vec<u32> = double_col
+                .iter()
+                .enumerate()
+                .filter(|(_, &x)| double_equals(x, 0.0) && less_than_double(0.05, x, true))
+                .map(|(i, _)| i as u32)
+                .collect();
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                let mut target = vec![0u32; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "DOUBLE eq+le tier={tier:?}");
+            }
+        }
+    }
+
+    // 3. Fallible barrier MUST NOT allow bounds on opposite sides to merge:
+    //    `col0 >= 10 AND CAST(col1 AS BOOLEAN) AND col0 < 20` with row `col0 = 25, col1 = '?'`.
+    //    Original order MUST evaluate `col0 >= 10` (true) -> fail on `col1 = '?'` at that row!
+    {
+        let mut w = Writer::default();
+        let ge = write_bound(
+            &mut w,
+            (0, T::LONG),
+            "LT_LONG",
+            T::LONG,
+            &10i64.to_le_bytes(),
+            flags::NEGATED,
+            true,
+        );
+        let ch = w.column(1, T::CHAR);
+        let cast = w.call("CAST", T::BOOLEAN, &[ch]);
+        let lt = write_bound(
+            &mut w,
+            (0, T::LONG),
+            "LT_LONG",
+            T::LONG,
+            &20i64.to_le_bytes(),
+            0,
+            true,
+        );
+        let a = w.call("AND", T::BOOLEAN, &[ge, cast]);
+        let root = w.call("AND", T::BOOLEAN, &[a, lt]);
+        w.root(root);
+
+        // Row 0: col0=15, 'T' (passes)
+        // Row 1: col0=5,  '?' (ge drops it before cast -> no error)
+        // Row 2: col0=25, '?' (passes ge -> MUST fail on cast; merged lt must NOT drop it!)
+        // Row 3: col0=12, 'T' (after failure)
+        let longs = [15i64, 5, 25, 12];
+        let chars = [b'T' as u16, b'?' as u16, b'?' as u16, b'T' as u16];
+        let cols = [fixed(T::LONG, &longs), fixed(T::CHAR, &chars)];
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            let mut target = vec![0u32; longs.len()];
+            // SAFETY: cols outlive evaluation.
+            let count =
+                unsafe { s.filter(&cols, longs.len(), usize::MAX, 0, None, &mut target) }.unwrap();
+            target.truncate(count);
+            assert_eq!(target, vec![0], "barrier tier={tier:?}");
+            assert_eq!(s.errors().len(), 1, "barrier must fail on row 2");
+            assert_eq!(s.errors()[0].row, 2);
+            assert_eq!(s.errors()[0].kind, ErrorKind::InconvertibleChar as u16);
+        }
+    }
+
+    // 4. `Adaptive` converges cleanly to `Rest` when a merged group is present (including both
+    //    non-empty and 0%-selectivity merged groups alongside an expensive `LIKE` conjunct).
+    {
+        let input = Input::new([&[], &[]]);
+        let columns = input.columns();
+        for hi in [50i64, 5i64] {
+            // `long >= 10 AND long < hi AND varchar LIKE '%fox%'` (`hi = 5` makes the merged group
+            // empty -> exercises the unreached probe path too!)
+            let mut w = Writer::default();
+            let ge = write_bound(
+                &mut w,
+                (0, T::LONG),
+                "LT_LONG",
+                T::LONG,
+                &10i64.to_le_bytes(),
+                flags::NEGATED,
+                true,
+            );
+            let lt = write_bound(
+                &mut w,
+                (0, T::LONG),
+                "LT_LONG",
+                T::LONG,
+                &hi.to_le_bytes(),
+                0,
+                true,
+            );
+            let like = Term::IsLike.write(&mut w);
+            let a = w.call("AND", T::BOOLEAN, &[ge, lt]);
+            let root = w.call("AND", T::BOOLEAN, &[a, like]);
+            w.root(root);
+
+            let oracle: Vec<u32> = (0..ROWS)
+                .filter(|&row| {
+                    let x = input.longs[row];
+                    less_than_long(x, 10, true)
+                        && less_than_long(x, hi, false)
+                        && Term::IsLike.holds(&input, row) == Some(true)
+                })
+                .map(|row| row as u32)
+                .collect();
+
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let mut has_entered_rest = false;
+            for _ in 0..60 {
+                let mut target = vec![u32::MAX; ROWS];
+                // SAFETY: columns outlive evaluation.
+                let count =
+                    unsafe { s.filter(&columns, ROWS, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "adaptive merged hi={hi}");
+                if !s.adaptive_is_measuring() {
+                    has_entered_rest = true;
+                    break;
+                }
+            }
+            assert!(
+                has_entered_rest,
+                "Adaptive must enter Rest for merged group hi={hi}"
+            );
+        }
+    }
+}
+
+/// Covers `time_merged` (unreached probe after a 0%-selectivity narrowing conjunct,
+/// both normal folding and `DOUBLE >= NaN` fallback), timed fallback with a prior conjunct in
+/// `kept`, sparse/dense/backward `Candidates`, column cell errors (`batch.has_input_errors()`),
+/// volatile `RND_NUMBER` barriers, and `layout::DICT` columns with ready `DictKeyTable`s.
+#[test]
+fn merged_bounds_handle_unreached_probes_candidates_errors_volatile_and_dict() {
+    use crate::kernel::expr::input::layout;
+    use SqlType as T;
+
+    const DOUBLE_TOLERANCE: f64 = 0.000_000_000_1;
+    let double_equals =
+        |l: f64, r: f64| (!l.is_finite() && !r.is_finite()) || (l - r).abs() <= DOUBLE_TOLERANCE;
+    let less_than_double = |a: f64, b: f64, is_negated: bool| {
+        let is_eq = double_equals(a, b);
+        if is_negated {
+            is_eq || a > b
+        } else {
+            !is_eq && a < b
+        }
+    };
+    let less_than_long = |a: i64, b: i64, is_negated: bool| {
+        let is_eq = a == b;
+        (is_eq || (a != LONG_NULL && b != LONG_NULL))
+            && if is_negated {
+                is_eq || a > b
+            } else {
+                !is_eq && a < b
+            }
+    };
+
+    let tas = TestAllocatorState::new();
+    let input = Input::new([&[], &[]]);
+
+    // 1. 0%-selectivity conjunct + narrowing `LIKE` BEFORE a merged group so the merged group is
+    //    unreached and exercises `time_merged` (both normal folding and `DOUBLE >= NaN` fallback).
+    {
+        let double_col: Vec<f64> = (0..ROWS)
+            .map(|r| match r % 7 {
+                0 => f64::NAN,
+                1 => f64::NEG_INFINITY,
+                2 => f64::INFINITY,
+                _ => (r % 20) as f64 * 0.01,
+            })
+            .collect();
+        let mut columns = input.columns();
+        columns.push(fixed(T::DOUBLE, &double_col)); // col 6
+
+        // 1a. Normal folding in `time_merged`:
+        //     `int_col < -1` (0% selectivity) AND `varchar LIKE '%fox%'` (narrowing -> early exit!)
+        //     AND `long_col >= 10` AND `long_col < 50` (merged leader at place 2).
+        let mut w = Writer::default();
+        let zero_sel = {
+            let a = w.column(1, T::INT);
+            let b = w.int(-1);
+            w.call("LT_INT", T::BOOLEAN, &[a, b])
+        };
+        let narrow = Term::IsLike.write(&mut w);
+        let ge = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(10);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let lt = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(50);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let a0 = w.call("AND", T::BOOLEAN, &[zero_sel, narrow]);
+        let a1 = w.call("AND", T::BOOLEAN, &[a0, ge]);
+        let root = w.call("AND", T::BOOLEAN, &[a1, lt]);
+        w.root(root);
+
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let mut has_entered_rest = false;
+        for _ in 0..60 {
+            let mut target = vec![u32::MAX; ROWS];
+            // SAFETY: columns outlive evaluation.
+            let count =
+                unsafe { s.filter(&columns, ROWS, usize::MAX, 0, None, &mut target) }.unwrap();
+            assert_eq!(count, 0);
+            if !s.adaptive_is_measuring() {
+                has_entered_rest = true;
+                break;
+            }
+        }
+        assert!(
+            has_entered_rest,
+            "Adaptive must probe unreached merged group via time_merged and enter Rest"
+        );
+
+        // 1b. `DOUBLE >= NaN` fallback inside BOTH `time_merged` (when `int_col < -1` drops all
+        //     rows before `d_ge AND d_le`) AND the main-loop timed fallback with prior conjuncts
+        //     in `kept` (when `int_col < 200` keeps rows before `d_ge AND d_le`, with a trailing
+        //     narrowing `Term::IsLike` so `Adaptive` runs `Phase::Measure` and exercises
+        //     `count_all_true` under both `Sel::All` and sparse `Sel::Rows`).
+        let sparse_bits = [0x0101_0101_0101_0101u64; 8];
+        for int_limit in [-1i32, 200i32] {
+            let mut wd = Writer::default();
+            let first = {
+                let a = wd.column(1, T::INT);
+                let b = wd.int(int_limit);
+                wd.call("LT_INT", T::BOOLEAN, &[a, b])
+            };
+            let second = if int_limit < 0 {
+                // narrowing conjunct triggers early exit before unreached DOUBLE group
+                Term::IsLike.write(&mut wd)
+            } else {
+                // non-narrowing conjunct stays in `kept` before timed DOUBLE fallback
+                let a = wd.column(0, T::LONG);
+                let b = wd.long(80);
+                wd.call("LT_LONG", T::BOOLEAN, &[a, b])
+            };
+            let d_ge = {
+                let c = wd.column(6, T::DOUBLE);
+                let b = wd.bind(0, T::DOUBLE);
+                wd.call_flags("LT_DOUBLE", flags::NEGATED, T::BOOLEAN, &[c, b])
+            };
+            let d_le = {
+                let c = wd.column(6, T::DOUBLE);
+                let b = wd.bind(1, T::DOUBLE);
+                wd.call_flags("LT_DOUBLE", flags::NEGATED, T::BOOLEAN, &[b, c])
+            };
+            let x0 = wd.call("AND", T::BOOLEAN, &[first, second]);
+            let x1 = wd.call("AND", T::BOOLEAN, &[x0, d_ge]);
+            let x2 = wd.call("AND", T::BOOLEAN, &[x1, d_le]);
+            let root = if int_limit < 0 {
+                x2
+            } else {
+                // trailing narrowing conjunct activates `Phase::Measure` so `Adaptive` times the
+                // merged fallback and executes `count_all_true`
+                let like = Term::IsLike.write(&mut wd);
+                wd.call("AND", T::BOOLEAN, &[x2, like])
+            };
+            wd.root(root);
+
+            let prog = shared(parse(&wd, &tas).unwrap(), &tas);
+            for is_sparse in [false, true] {
+                let mut st = SlottedState::new(
+                    State::new(prog.clone(), Tier::detect(), tas.allocator()).unwrap(),
+                );
+                st.bind_value(0, Some(&f64::NAN.to_le_bytes()));
+                st.bind_value(1, Some(&0.10f64.to_le_bytes()));
+                let oracle: Vec<u32> = (0..ROWS)
+                    .filter(|&r| {
+                        let is_cand = !is_sparse || ((sparse_bits[r >> 6] >> (r & 63)) & 1 != 0);
+                        let c0 = input.ints[r] != INT_NULL && input.ints[r] < int_limit;
+                        let c1 = if int_limit < 0 {
+                            Term::IsLike.holds(&input, r) == Some(true)
+                        } else {
+                            less_than_long(input.longs[r], 80, false)
+                                && Term::IsLike.holds(&input, r) == Some(true)
+                        };
+                        let d = double_col[r];
+                        is_cand
+                            && c0
+                            && c1
+                            && less_than_double(d, f64::NAN, true)
+                            && less_than_double(0.10, d, true)
+                    })
+                    .map(|r| r as u32)
+                    .collect();
+
+                let mut has_entered_rest = false;
+                let mut batches = 0usize;
+                for batch in 0..160 {
+                    let candidates = is_sparse.then(|| Candidates::new(&sparse_bits, 0, false));
+                    let mut target = vec![u32::MAX; ROWS];
+                    // SAFETY: columns outlive evaluation.
+                    let count = unsafe {
+                        st.filter(&columns, ROWS, usize::MAX, 0, candidates, &mut target)
+                    }
+                    .unwrap();
+                    target.truncate(count);
+                    assert_eq!(
+                        target, oracle,
+                        "DOUBLE NaN fallback int_limit={int_limit} is_sparse={is_sparse}"
+                    );
+                    batches = batch + 1;
+                    if batch == 0 {
+                        assert!(
+                            st.adaptive_is_measuring(),
+                            "Adaptive must still measure after batch 0 (int_limit={int_limit} is_sparse={is_sparse})"
+                        );
+                    }
+                    if !st.adaptive_is_measuring() {
+                        has_entered_rest = true;
+                        break;
+                    }
+                }
+                assert!(
+                    has_entered_rest && batches > 1,
+                    "Adaptive must measure and enter Rest on DOUBLE NaN fallback (int_limit={int_limit} is_sparse={is_sparse} batches={batches})"
+                );
+            }
+        }
+    }
+
+    // 2. Merged bounds with sparse (`count * FEW < rows`), dense, and backward `Candidates`.
+    {
+        let mut w = Writer::default();
+        let ge = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(15);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let lt = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(65);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let root = w.call("AND", T::BOOLEAN, &[ge, lt]);
+        w.root(root);
+
+        let cols = input.columns();
+        let masks: [Vec<u64>; 4] = [
+            vec![0u64; 8],                                         // empty
+            vec![1u64 << 3, 1u64 << 40, 0, 1u64 << 5, 0, 0, 0, 0], // sparse (< rows/4)
+            vec![0x5555_5555_5555_5555u64; 8],                     // dense (50%)
+            vec![u64::MAX; 8],                                     // all
+        ];
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            s.open().unwrap();
+            for bits in &masks {
+                for (first, is_backward) in [
+                    (0usize, false),
+                    (11, false),
+                    (ROWS - 1, true),
+                    (ROWS + 17, true),
+                ] {
+                    let candidates = Candidates::new(bits, first, is_backward);
+                    let mut target = vec![u32::MAX; ROWS];
+                    // SAFETY: cols outlive evaluation.
+                    let count = unsafe {
+                        s.filter(&cols, ROWS, usize::MAX, 0, Some(candidates), &mut target)
+                    }
+                    .unwrap();
+                    target.truncate(count);
+                    let oracle: Vec<u32> = (0..ROWS)
+                        .filter(|&row| {
+                            let bit = if is_backward {
+                                first - row
+                            } else {
+                                first + row
+                            };
+                            let is_cand = (bits[bit >> 6] >> (bit & 63)) & 1 != 0;
+                            is_cand
+                                && less_than_long(input.longs[row], 15, true)
+                                && less_than_long(input.longs[row], 65, false)
+                        })
+                        .map(|row| row as u32)
+                        .collect();
+                    assert_eq!(
+                        target, oracle,
+                        "merged candidates tier={tier:?} first={first} is_backward={is_backward}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Column cell errors (`batch.has_input_errors()` -> written order, no merging):
+    //    `col0 >= 10 AND col1 > 20 AND col0 < 20` where col1 has a cell error at row 2 (`col0 = 25`):
+    //    Written order MUST keep row 2 past `col0 >= 10` and raise col1's error at row 2!
+    {
+        let mut w = Writer::default();
+        let ge = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(10);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let gt_col1 = {
+            let a = w.int(20);
+            let b = w.column(1, T::INT);
+            w.call("LT_INT", T::BOOLEAN, &[a, b])
+        };
+        let lt = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(20);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let a0 = w.call("AND", T::BOOLEAN, &[ge, gt_col1]);
+        let root = w.call("AND", T::BOOLEAN, &[a0, lt]);
+        w.root(root);
+
+        let longs = [15i64, 5, 25, 12];
+        let ints = [30i32, 30, 30, 30];
+        let mut errors = cell_errors(&[1, 2]);
+        for (err, ch) in errors.iter_mut().zip(['a', 'b']) {
+            err.kind = ErrorKind::InconvertibleChar as u16;
+            err.a = ch as i64;
+        }
+        let mut cols = [fixed(T::LONG, &longs), fixed(T::INT, &ints)];
+        cols[1].errors = errors.as_ptr() as u64;
+        cols[1].error_count = errors.len() as u64;
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            let mut target = vec![u32::MAX; longs.len()];
+            // SAFETY: cols and errors outlive evaluation.
+            let count =
+                unsafe { s.filter(&cols, longs.len(), usize::MAX, 0, None, &mut target) }.unwrap();
+            target.truncate(count);
+            // Row 0 passes; row 1 dropped by `col0 >= 10` (suppressing error 'a'); row 2 passes
+            // `col0 >= 10` and MUST fail on col1 error 'b' (not dropped by merged `col0 < 20`).
+            assert_eq!(target, vec![0], "cell-error tier={tier:?}");
+            assert_eq!(s.errors().len(), 1, "cell-error tier={tier:?}");
+            assert_eq!(s.errors()[0].row, 2);
+            assert_eq!(s.errors()[0].a, 'b' as i64);
+        }
+    }
+
+    // 4. Volatile barrier (`RND_NUMBER`) between two bounds on the same column MUST NOT merge
+    //    across the barrier, and must produce the exact same rows as running with an explicit
+    //    `Rnd` replay (each row reaching the `RND_NUMBER` conjunct draws once).
+    {
+        let mut w = Writer::default();
+        let ge = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(10);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let rnd = {
+            let r = w.call("RND_NUMBER", T::INT, &[]);
+            let z = w.int(0);
+            w.call("LT_INT", T::BOOLEAN, &[r, z])
+        };
+        let lt = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(60);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let a0 = w.call("AND", T::BOOLEAN, &[ge, rnd]);
+        let root = w.call("AND", T::BOOLEAN, &[a0, lt]);
+        w.root(root);
+
+        // Compare against a baseline program whose second bound reads a copy of col0 on col1 so
+        // it cannot possibly merge across the volatile barrier.
+        let mut w_ref = Writer::default();
+        let ge_r = {
+            let a = w_ref.column(0, T::LONG);
+            let b = w_ref.long(10);
+            w_ref.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let rnd_r = {
+            let r = w_ref.call("RND_NUMBER", T::INT, &[]);
+            let z = w_ref.int(0);
+            w_ref.call("LT_INT", T::BOOLEAN, &[r, z])
+        };
+        let lt_r = {
+            let a = w_ref.column(1, T::LONG);
+            let b = w_ref.long(60);
+            w_ref.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let a0_r = w_ref.call("AND", T::BOOLEAN, &[ge_r, rnd_r]);
+        let root_r = w_ref.call("AND", T::BOOLEAN, &[a0_r, lt_r]);
+        w_ref.root(root_r);
+
+        let cols = [fixed(T::LONG, &input.longs), fixed(T::LONG, &input.longs)];
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            let mut s_ref = state_on(&w_ref, tier, &tas);
+            s.open().unwrap();
+            s_ref.open().unwrap();
+            let mut t_actual = vec![u32::MAX; ROWS];
+            let mut t_ref = vec![u32::MAX; ROWS];
+            // SAFETY: cols outlive evaluation.
+            let n_act =
+                unsafe { s.filter(&cols, ROWS, usize::MAX, 0, None, &mut t_actual) }.unwrap();
+            let n_ref =
+                unsafe { s_ref.filter(&cols, ROWS, usize::MAX, 0, None, &mut t_ref) }.unwrap();
+            t_actual.truncate(n_act);
+            t_ref.truncate(n_ref);
+            assert_eq!(
+                t_actual, t_ref,
+                "volatile barrier must preserve exact RND draw alignment, tier={tier:?}"
+            );
+        }
+    }
+
+    // 5. `layout::DICT` column with two bounds separated by another column in the AST so both
+    //    bounds are standalone `DictSite`s (exercising `active_bound_groups` + `DictKeyTable`
+    //    promotion across batches).
+    {
+        let mut w = Writer::default();
+        let ge = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(10);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let other = Term::IntAbove.write(&mut w);
+        let lt = {
+            let a = w.column(0, T::LONG);
+            let b = w.long(50);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let a0 = w.call("AND", T::BOOLEAN, &[ge, other]);
+        let root = w.call("AND", T::BOOLEAN, &[a0, lt]);
+        w.root(root);
+
+        // Populate 400 dictionary entries (> max(EAGER_DICT_TABLE_ENTRIES=64, ROWS=300)) so
+        // batch 0 runs with `has_ready_dict == false` (merged bounds on `layout::DICT`) and
+        // batch 1+ promotes `DictKeyTable` to `has_ready_dict == true`.
+        let dict_vals: Vec<i64> = (0..400)
+            .map(|i| match i % 100 {
+                0 => LONG_NULL,
+                m => m as i64 - 20,
+            })
+            .collect();
+        let codes: Vec<i32> = (0..ROWS)
+            .map(|r| {
+                if r % 11 == 0 {
+                    -1
+                } else {
+                    ((r * 7) % dict_vals.len()) as i32
+                }
+            })
+            .collect();
+        let dict_col = ColumnDesc {
+            layout: layout::DICT,
+            ty: T::LONG.code(),
+            data: codes.as_ptr() as u64,
+            data_size: (codes.len() * size_of::<i32>()) as u64,
+            aux: dict_vals.as_ptr() as u64,
+            aux_size: (dict_vals.len() * size_of::<i64>()) as u64,
+            identity_step: 1,
+            symbols: 99,
+            ..ColumnDesc::default()
+        };
+        let cols = [dict_col, fixed(T::INT, &input.ints)];
+        let oracle: Vec<u32> = (0..ROWS)
+            .filter(|&r| {
+                let v = match codes[r] {
+                    -1 => LONG_NULL,
+                    c => dict_vals[c as usize],
+                };
+                less_than_long(v, 10, true)
+                    && less_than_long(v, 50, false)
+                    && Term::IntAbove.holds(&input, r) == Some(true)
+            })
+            .map(|r| r as u32)
+            .collect();
+
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            s.open().unwrap();
+            // Run multiple batches so `DictKeyTable` lazily discovers sites, promotes, and
+            // becomes ready; verify both before and after promotion match the oracle.
+            for batch in 0..8 {
+                let mut target = vec![u32::MAX; ROWS];
+                // SAFETY: cols outlive evaluation.
+                let count =
+                    unsafe { s.filter(&cols, ROWS, usize::MAX, 0, None, &mut target) }.unwrap();
+                target.truncate(count);
+                assert_eq!(target, oracle, "DICT column tier={tier:?} batch={batch}");
+            }
+            assert!(
+                s.program()
+                    .found_dict_sites()
+                    .is_some_and(|sites| sites.len() >= 2),
+                "expected standalone DictSites for both bounds after DICT batches"
+            );
+        }
+    }
+}

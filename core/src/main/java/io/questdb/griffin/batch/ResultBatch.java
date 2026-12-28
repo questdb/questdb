@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.QueryPendingException;
@@ -55,6 +56,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     private final Source source;
     private final TaskWait.Sink waitSink;
     private BatchView batch;
+    private long batchSeq;
     private RuntimeException failure;
     private Status status;
     private int nextRow;
@@ -94,6 +96,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public void accept(BatchView batch) {
         output.of(batch);
         this.batch = batch;
+        batchSeq++;
         rowCount = batch.getRowCount();
         nextRow = 0;
     }
@@ -281,6 +284,18 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public void skip(int count) {
         assert count >= 0 && count <= remaining();
         nextRow += count;
+    }
+
+    BatchView currentBatch() {
+        return batch;
+    }
+
+    long currentBatchSeq() {
+        return batchSeq;
+    }
+
+    int currentRowIndex() {
+        return nextRow;
     }
 
     /** Keeps evaluated result columns across retries until their consumer commits the range. */
@@ -491,5 +506,13 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         @Nullable TableScan getProjectionScan();
 
         @Nullable Output getResultOutput();
+
+        /**
+         * Returns the runtime scan direction of this cursor's execution, or
+         * {@link RecordCursorFactory#SCAN_DIRECTION_OTHER} when unknown.
+         */
+        default int getScanDirection() {
+            return RecordCursorFactory.SCAN_DIRECTION_OTHER;
+        }
     }
 }

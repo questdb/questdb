@@ -32,7 +32,7 @@ use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::lists::{renew_all, room_for, Excess, Renew};
 use crate::kernel::row_store::RowBatch;
-use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::lookup::{first_error, Latest, Lookup, RowTimes};
@@ -112,7 +112,8 @@ impl Bounds {
         let failure = first_error(failure, failed.as_slice());
         let Self { nearest, before, tolerance, clocks, times, tier } = self;
         let times = times.values()?;
-        let bound_of = |fine: Option<i128>| match nearest {
+        let bound_of = #[inline(always)]
+        |fine: Option<i128>| match nearest {
             Nearest::NotAfter => clocks.through(fine),
             Nearest::Before => clocks.before(fine),
         };
@@ -126,38 +127,84 @@ impl Bounds {
                 }
                 return Ok(failure);
             }
-            let effective = |time: i64| {
+            let effective = #[inline(always)]
+            |time: i64| {
                 (time != NULL_TIME).then(|| clocks.scale_left(time as i128 - length as i128))
             };
-            compute_each(*tier, times, through, |time| bound_of(effective(time)))?;
+            compute_each(
+                *tier,
+                times,
+                through,
+                #[inline(always)]
+                |time| bound_of(effective(time)),
+            )?;
             after.clear();
             if let Some(tolerance) = *tolerance {
-                compute_each(*tier, times, after, |time| {
-                    clocks.before(effective(time).map(|fine| fine - tolerance as i128))
-                })?;
+                compute_each(
+                    *tier,
+                    times,
+                    after,
+                    #[inline(always)]
+                    |time| clocks.before(effective(time).map(|fine| fine - tolerance as i128)),
+                )?;
             }
         } else {
             let length_of = before.lengths()?;
-            let effective = |row: usize, time: i64| {
+            let effective = #[inline(always)]
+            |row: usize, time: i64| {
                 let length = length_of(row);
                 (time != NULL_TIME && length != NULL_TIME)
                     .then(|| clocks.scale_left(time as i128 - length as i128))
             };
             through.clear();
-            let values = times
-                .iter()
-                .enumerate()
-                .map(|(row, &time)| bound_of(effective(row, time)));
-            dispatch(*tier, Loop(|| through.extend(values)))?;
+            through.resize(times.len(), 0)?;
+            dispatch(
+                *tier,
+                Loop(
+                    #[inline(always)]
+                    || {
+                        for (row, (dst, &time)) in through.iter_mut().zip(times).enumerate() {
+                            *dst = bound_of(effective(row, time));
+                        }
+                    },
+                ),
+            );
             after.clear();
             if let Some(tolerance) = *tolerance {
-                let values = times.iter().enumerate().map(|(row, &time)| {
-                    clocks.before(effective(row, time).map(|fine| fine - tolerance as i128))
-                });
-                dispatch(*tier, Loop(|| after.extend(values)))?;
+                after.resize(times.len(), 0)?;
+                dispatch(
+                    *tier,
+                    Loop(
+                        #[inline(always)]
+                        || {
+                            for (row, (dst, &time)) in after.iter_mut().zip(times).enumerate() {
+                                *dst = clocks.before(
+                                    effective(row, time).map(|fine| fine - tolerance as i128),
+                                );
+                            }
+                        },
+                    ),
+                );
             }
         }
         Ok(failure)
+    }
+}
+
+struct ComputeEach<'a, F> {
+    times: &'a [i64],
+    bounds: &'a mut [i64],
+    bound_of: F,
+}
+
+impl<F: Fn(i64) -> i64> SimdTask for ComputeEach<'_, F> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        for (dst, &time) in self.bounds.iter_mut().zip(self.times) {
+            *dst = (self.bound_of)(time);
+        }
     }
 }
 
@@ -169,8 +216,9 @@ pub(super) fn compute_each(
     bound_of: impl Fn(i64) -> i64,
 ) -> KernelResult<()> {
     bounds.clear();
-    let values = times.iter().map(|&time| bound_of(time));
-    Ok(dispatch(tier, Loop(|| bounds.extend(values)))?)
+    bounds.resize(times.len(), 0)?;
+    dispatch(tier, ComputeEach { times, bounds, bound_of });
+    Ok(())
 }
 
 /// The state of one driver of the join. Any number of them read one right side.

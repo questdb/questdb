@@ -150,22 +150,27 @@ fn change_utf16<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -
             if let Some(short) = Short::of::<Utf16>(units, text.is_ascii()) {
                 return change_short::<UPPER>(short).store::<Utf16>(arena);
             }
-            store::<Utf16>(arena, units.len() + UNITS, |room| {
-                let to = &mut room[..units.len()];
-                let is_ascii = text.is_ascii() || <Utf16 as Encoding>::is_ascii(units);
-                if is_ascii {
-                    map_units(
-                        units,
-                        to,
-                        #[inline(always)]
-                        |[byte, _]| [change_ascii::<UPPER>(byte), 0],
-                    );
-                } else {
-                    copy_units::<Utf16>(units, to);
-                    change_units::<UPPER>(room, units.len());
-                }
-                (units.len(), is_ascii)
-            })
+            store::<Utf16>(
+                arena,
+                units.len() + UNITS,
+                #[inline(always)]
+                |room| {
+                    let to = &mut room[..units.len()];
+                    let is_ascii = text.is_ascii() || <Utf16 as Encoding>::is_ascii(units);
+                    if is_ascii {
+                        map_units(
+                            units,
+                            to,
+                            #[inline(always)]
+                            |[byte, _]| [change_ascii::<UPPER>(byte), 0],
+                        );
+                    } else {
+                        copy_units::<Utf16>(units, to);
+                        change_units::<UPPER>(room, units.len());
+                    }
+                    (units.len(), is_ascii)
+                },
+            )
         },
     )
 }
@@ -182,23 +187,28 @@ fn change_utf8<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) ->
                 return change_short::<UPPER>(short).store::<Utf16>(arena);
             }
             let mut is_malformed = false;
-            let view = store::<Utf16>(arena, bytes.len() + DECODE_SPARE, |to| {
-                if text.is_ascii() || bytes.is_ascii() {
-                    map_units(
-                        bytes,
-                        &mut to[..bytes.len()],
-                        #[inline(always)]
-                        |byte| [change_ascii::<UPPER>(byte), 0],
-                    );
-                    return (bytes.len(), true);
-                }
-                let Some(len) = decode(bytes, to) else {
-                    is_malformed = true;
-                    return (0, false);
-                };
-                change_units::<UPPER>(to, len);
-                (len, false)
-            })?;
+            let view = store::<Utf16>(
+                arena,
+                bytes.len() + DECODE_SPARE,
+                #[inline(always)]
+                |to| {
+                    if text.is_ascii() || bytes.is_ascii() {
+                        map_units(
+                            bytes,
+                            &mut to[..bytes.len()],
+                            #[inline(always)]
+                            |byte| [change_ascii::<UPPER>(byte), 0],
+                        );
+                        return (bytes.len(), true);
+                    }
+                    let Some(len) = decode(bytes, to) else {
+                        is_malformed = true;
+                        return (0, false);
+                    };
+                    change_units::<UPPER>(to, len);
+                    (len, false)
+                },
+            )?;
             Ok(if is_malformed { View::NULL } else { view })
         },
     )
@@ -399,26 +409,31 @@ fn quote<E: Identifier>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelRes
             let quote = E::of_ascii(b'"');
             let quotes = units.iter().filter(|&&unit| unit == quote).count();
             let len = units.len() + quotes + 2;
-            store::<E>(arena, len, |to| {
-                let (first, last) = (0, to.len() - 1);
-                to[first] = quote;
-                to[last] = quote;
-                let to = &mut to[1..last];
-                if quotes == 0 {
-                    copy_units::<E>(units, to);
-                } else {
-                    let mut to = to.iter_mut();
-                    for &unit in units {
-                        // the iterator has a slot for each unit written
-                        for _ in 0..1 + (unit == quote) as usize {
-                            if let Some(to) = to.next() {
-                                *to = unit;
+            store::<E>(
+                arena,
+                len,
+                #[inline(always)]
+                |to| {
+                    let (first, last) = (0, to.len() - 1);
+                    to[first] = quote;
+                    to[last] = quote;
+                    let to = &mut to[1..last];
+                    if quotes == 0 {
+                        copy_units::<E>(units, to);
+                    } else {
+                        let mut to = to.iter_mut();
+                        for &unit in units {
+                            // the iterator has a slot for each unit written
+                            for _ in 0..1 + (unit == quote) as usize {
+                                if let Some(to) = to.next() {
+                                    *to = unit;
+                                }
                             }
                         }
                     }
-                }
-                (len, text.is_ascii())
-            })
+                    (len, text.is_ascii())
+                },
+            )
         },
     )
 }

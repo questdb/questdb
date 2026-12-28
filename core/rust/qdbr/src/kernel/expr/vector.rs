@@ -566,6 +566,10 @@ impl OwnedVector {
         self.storage.allocator()
     }
 
+    pub fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
     /// The vector with room for `rows` values. The values it has stay.
     pub fn with_room(&mut self, rows: usize) -> KernelResult<&mut Vector> {
         let vector = &mut self.vector;

@@ -474,6 +474,38 @@ pub extern "C" fn qdb_window_text_bytes(execution: *const Held<WindowExecution>)
     })
 }
 
+/// Number of independently freeable bulk parts in a completed execution (0 before completion).
+#[no_mangle]
+pub extern "C" fn qdb_window_free_parts(execution: *const Held<WindowExecution>) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live execution.
+        Ok(unsafe { live(execution, "execution") }?.value.free_parts())
+    })
+}
+
+/// Total bulk native bytes held across all freeable parts of a completed execution.
+#[no_mangle]
+pub extern "C" fn qdb_window_part_bytes(execution: *const Held<WindowExecution>) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live execution.
+        Ok(unsafe { live(execution, "execution") }?.value.part_bytes())
+    })
+}
+
+/// Frees part `part` of a completed window execution once all readers have stopped.
+/// Threads may call this concurrently for distinct `part` indices.
+#[no_mangle]
+pub extern "C" fn qdb_window_free_part(execution: *const Held<WindowExecution>, part: i64) -> i64 {
+    // SAFETY: Java calls this during teardown once all readers stopped,
+    // with distinct `part` indices per thread.
+    let run = || unsafe {
+        live(execution, "execution")?
+            .value
+            .free_part(size(part, "part")?)
+    };
+    call(CONTEXT, run)
+}
+
 /// See [`WindowReader::new`].
 #[no_mangle]
 pub extern "C" fn qdb_window_create_reader(

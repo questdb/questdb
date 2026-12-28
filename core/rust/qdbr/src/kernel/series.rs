@@ -41,7 +41,8 @@ const LANES: usize = 8;
 
 /// Writes `first` to `out`, then each number `step` after the one before it, which may wrap.
 fn fill(tier: Tier, first: i64, step: i64, out: &mut [MaybeUninit<i64>]) {
-    let write = || {
+    let write = #[inline(always)]
+    || {
         let mut numbers = Simd::from_array(array::from_fn::<_, LANES, _>(|at| {
             first.wrapping_add(step.wrapping_mul(at as i64))
         }));

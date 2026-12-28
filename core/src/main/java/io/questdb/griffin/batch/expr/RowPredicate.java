@@ -53,20 +53,28 @@ public final class RowPredicate implements BatchPredicate {
     // the values the function computed before a wait in the row it evaluates, null for a predicate that cannot wait
     private final @Nullable ObjList<MemoizerFunction> memoizers;
     private final BatchRecord record = new BatchRecord();
+    // WaitWalFunction and DeferredScalarPredicate instances to release on morsel exit, null on non-waiting predicates
+    private final @Nullable ObjList<Function> waitingFunctions;
     private boolean isInitialized;
     // a wait interrupted the row the next call evaluates
     private boolean isResuming;
     private int nextRow;
 
-    private RowPredicate(Function function, @Nullable ObjList<MemoizerFunction> memoizers) {
+    private RowPredicate(Function function, @Nullable ObjList<MemoizerFunction> memoizers, @Nullable ObjList<Function> waitingFunctions) {
         this.function = function;
         this.memoizers = memoizers;
+        this.waitingFunctions = waitingFunctions;
     }
 
     public static RowPredicate of(BoundExpression predicate, OutputSchema input, RecordMetadata metadata, FunctionInstantiator instantiator,
-                           SqlExecutionContext context) throws SqlException {
-        final ObjList<MemoizerFunction> memoizers = SqlExecutionRequirements.requiresLiveWalProgress(predicate) ? new ObjList<>() : null;
-        return new RowPredicate(instantiator.instantiateBatchExpression(predicate, input, metadata, context, memoizers), memoizers);
+                                  SqlExecutionContext context) throws SqlException {
+        if (!SqlExecutionRequirements.requiresLiveWalProgress(predicate)) {
+            return new RowPredicate(instantiator.instantiateBatchExpression(predicate, input, metadata, context, null), null, null);
+        }
+        final ObjList<MemoizerFunction> memoizers = new ObjList<>();
+        final ObjList<Function> waiting = new ObjList<>();
+        final Function function = instantiator.instantiateBatchExpression(predicate, input, metadata, context, memoizers, waiting);
+        return new RowPredicate(function, memoizers, waiting.size() > 0 ? waiting : null);
     }
 
     @Override
@@ -103,6 +111,17 @@ public final class RowPredicate implements BatchPredicate {
     @Override
     public boolean isWaiting() {
         return memoizers != null;
+    }
+
+    @Override
+    public void leaveMorsel() {
+        final Throwable failure = waitingFunctions != null
+                ? DeferredScalarPredicate.leaveWaitingFunctions(null, waitingFunctions)
+                : null;
+        clearMemoizers();
+        isResuming = false;
+        nextRow = 0;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

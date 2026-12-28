@@ -906,16 +906,25 @@ impl KeyMap {
     }
 
     /// Hands over the keys by number, whose texts are not the map's, as with
-    /// [`StoredKeys`](crate::kernel::key_columns::StoredKeys). The map is empty then, and keeps
-    /// the memory of its index.
-    pub fn take(&mut self) -> KernelResult<RowArray> {
+    /// [`StoredKeys`](crate::kernel::key_columns::StoredKeys), putting `replacement` in their
+    /// place. The map is empty then, and keeps the memory of its index.
+    pub fn take_with(&mut self, mut replacement: RowArray) -> KernelResult<RowArray> {
         debug_assert!(!self.has_texts());
-        let empty = RowArray::new(self.keys.stride(), self.added.allocator())?;
+        debug_assert_eq!(replacement.stride(), self.keys.stride());
+        replacement.clear();
         self.forget_keys();
-        let keys = std::mem::replace(&mut self.keys, empty);
+        let keys = std::mem::replace(&mut self.keys, replacement);
         self.drop_keys();
         self.clear_texts();
         Ok(keys)
+    }
+
+    /// Hands over the keys by number, whose texts are not the map's, as with
+    /// [`StoredKeys`](crate::kernel::key_columns::StoredKeys). The map is empty then, and keeps
+    /// the memory of its index.
+    pub fn take(&mut self) -> KernelResult<RowArray> {
+        let empty = RowArray::new(self.keys.stride(), self.added.allocator())?;
+        self.take_with(empty)
     }
 
     /// Frees the memory that only batches need, for a map that waits for its next one.

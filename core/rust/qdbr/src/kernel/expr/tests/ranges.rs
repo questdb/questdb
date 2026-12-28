@@ -685,3 +685,435 @@ fn wide_32bit_kernels_match_across_tails_and_sparse_selections() {
         }
     }
 }
+
+/// Exhaustive check for 64-bit mask paths (`LT_LONG`, `GE_LONG`, `EQ_DOUBLE`, `NE_DOUBLE`,
+/// `LT_DOUBLE`, `GE_DOUBLE`, `DOUBLE` two-bound range/negated range, and `IN_LONG` for list
+/// sizes 1..=16) across all SIMD tiers and non-multiple-of-32/64 tail lengths.
+#[test]
+fn wide_64bit_masks_match_scalar_across_tails_and_tiers() {
+    use super::values;
+    use SqlType as T;
+
+    const DOUBLE_TOLERANCE: f64 = 0.000_000_000_1;
+    let double_equals =
+        |l: f64, r: f64| (!l.is_finite() && !r.is_finite()) || (l - r).abs() <= DOUBLE_TOLERANCE;
+    let less_than_double = |a: f64, b: f64, is_negated: bool| {
+        let is_eq = double_equals(a, b);
+        if is_negated {
+            is_eq || a > b
+        } else {
+            !is_eq && a < b
+        }
+    };
+    let less_than_long = |a: i64, b: i64, is_negated: bool| {
+        let is_eq = a == b;
+        (is_eq || (a != i64::MIN && b != i64::MIN))
+            && if is_negated {
+                is_eq || a > b
+            } else {
+                !is_eq && a < b
+            }
+    };
+
+    let tas = TestAllocatorState::new();
+    let long_edges: [i64; 10] = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000_000,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let double_edges: [f64; 18] = [
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        5e-324,
+        -5e-324,
+        f64::MIN_POSITIVE,
+        DOUBLE_TOLERANCE,
+        DOUBLE_TOLERANCE.next_up(),
+        DOUBLE_TOLERANCE.next_down(),
+        -1.0,
+        1.0,
+        1.0 + DOUBLE_TOLERANCE,
+        1.0 + 2.0 * DOUBLE_TOLERANCE,
+        f64::MIN,
+        f64::MAX,
+    ];
+
+    let in_lists: [&[i64]; 7] = [
+        &[0],
+        &[i64::MIN, i64::MAX],
+        &[i64::MIN + 1, 0, i64::MAX],
+        &[-2, -1, 1, 2],
+        &[i64::MIN, i64::MIN + 1, -2, -1, 0, 1, 2, i64::MAX],
+        &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+        &[
+            i64::MIN,
+            i64::MIN + 1,
+            -1_000_000,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            i64::MAX - 1,
+            i64::MAX,
+        ],
+    ];
+
+    let mut w = Writer::default();
+    let (a, b) = (w.column(0, T::LONG), w.column(1, T::LONG));
+    let r_lt_l = w.call("LT_LONG", T::BOOLEAN, &[a, b]);
+    let (a, b) = (w.column(0, T::LONG), w.column(1, T::LONG));
+    let r_ge_l = w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[a, b]);
+    let (a, b) = (w.column(2, T::DOUBLE), w.column(3, T::DOUBLE));
+    let r_eq_d = w.call("EQ_DOUBLE", T::BOOLEAN, &[a, b]);
+    let (a, b) = (w.column(2, T::DOUBLE), w.column(3, T::DOUBLE));
+    let r_ne_d = w.call_flags("EQ_DOUBLE", flags::NEGATED, T::BOOLEAN, &[a, b]);
+    let (a, b) = (w.column(2, T::DOUBLE), w.column(3, T::DOUBLE));
+    let r_lt_d = w.call("LT_DOUBLE", T::BOOLEAN, &[a, b]);
+    let (a, b) = (w.column(2, T::DOUBLE), w.column(3, T::DOUBLE));
+    let r_ge_d = w.call_flags("LT_DOUBLE", flags::NEGATED, T::BOOLEAN, &[a, b]);
+    let a = w.column(2, T::DOUBLE);
+    let c_one = w.constant(T::DOUBLE, &1.0f64.to_le_bytes());
+    let r_eq_d1 = w.call("EQ_DOUBLE", T::BOOLEAN, &[a, c_one]);
+    let a = w.column(2, T::DOUBLE);
+    let c_one2 = w.constant(T::DOUBLE, &1.0f64.to_le_bytes());
+    let r_ne_d1 = w.call_flags("EQ_DOUBLE", flags::NEGATED, T::BOOLEAN, &[a, c_one2]);
+    w.root(r_lt_l);
+    w.root(r_ge_l);
+    w.root(r_eq_d);
+    w.root(r_ne_d);
+    w.root(r_lt_d);
+    w.root(r_ge_d);
+    w.root(r_eq_d1);
+    w.root(r_ne_d1);
+
+    let in_base = w.roots.len();
+    for &list in &in_lists {
+        let mut args = Vec::with_capacity(1 + list.len());
+        args.push(w.column(0, T::LONG));
+        for &val in list {
+            args.push(w.long(val));
+        }
+        let r = w.call("IN_LONG", T::BOOLEAN, &args);
+        w.root(r);
+    }
+
+    let program = shared(parse(&w, &tas).unwrap(), &tas);
+    for tier in tiers() {
+        let mut s = State::new(program.clone(), tier, tas.allocator()).unwrap();
+        for len in [
+            0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 67, 100,
+        ] {
+            let la: Vec<i64> = (0..len).map(|i| long_edges[i % long_edges.len()]).collect();
+            let lb: Vec<i64> = (0..len)
+                .map(|i| long_edges[(i * 3 + 1) % long_edges.len()])
+                .collect();
+            let da: Vec<f64> = (0..len)
+                .map(|i| double_edges[i % double_edges.len()])
+                .collect();
+            let db: Vec<f64> = (0..len)
+                .map(|i| double_edges[(i * 5 + 2) % double_edges.len()])
+                .collect();
+            let columns = [
+                fixed(T::LONG, &la),
+                fixed(T::LONG, &lb),
+                fixed(T::DOUBLE, &da),
+                fixed(T::DOUBLE, &db),
+            ];
+            // SAFETY: columns outlive evaluation.
+            unsafe { s.evaluate(&columns, len) }.unwrap();
+            let out = s.outputs();
+            let exp_lt_l: Vec<u8> = la
+                .iter()
+                .zip(&lb)
+                .map(|(&x, &y)| less_than_long(x, y, false) as u8)
+                .collect();
+            let exp_ge_l: Vec<u8> = la
+                .iter()
+                .zip(&lb)
+                .map(|(&x, &y)| less_than_long(x, y, true) as u8)
+                .collect();
+            let exp_eq_d: Vec<u8> = da
+                .iter()
+                .zip(&db)
+                .map(|(&x, &y)| double_equals(x, y) as u8)
+                .collect();
+            let exp_ne_d: Vec<u8> = exp_eq_d.iter().map(|&v| 1 - v).collect();
+            let exp_lt_d: Vec<u8> = da
+                .iter()
+                .zip(&db)
+                .map(|(&x, &y)| less_than_double(x, y, false) as u8)
+                .collect();
+            let exp_ge_d: Vec<u8> = da
+                .iter()
+                .zip(&db)
+                .map(|(&x, &y)| less_than_double(x, y, true) as u8)
+                .collect();
+            let exp_eq_d1: Vec<u8> = da.iter().map(|&x| double_equals(x, 1.0) as u8).collect();
+            let exp_ne_d1: Vec<u8> = exp_eq_d1.iter().map(|&v| 1 - v).collect();
+            assert_eq!(
+                values::<u8>(&out[0], len),
+                exp_lt_l,
+                "LT_LONG {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[1], len),
+                exp_ge_l,
+                "GE_LONG {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[2], len),
+                exp_eq_d,
+                "EQ_DOUBLE {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[3], len),
+                exp_ne_d,
+                "NE_DOUBLE {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[4], len),
+                exp_lt_d,
+                "LT_DOUBLE {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[5], len),
+                exp_ge_d,
+                "GE_DOUBLE {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[6], len),
+                exp_eq_d1,
+                "EQ_D1 {tier:?} {len}"
+            );
+            assert_eq!(
+                values::<u8>(&out[7], len),
+                exp_ne_d1,
+                "NE_D1 {tier:?} {len}"
+            );
+            for (k, &list) in in_lists.iter().enumerate() {
+                let exp: Vec<u8> = la.iter().map(|v| list.contains(v) as u8).collect();
+                assert_eq!(
+                    values::<u8>(&out[in_base + k], len),
+                    exp,
+                    "IN_LONG({}) {tier:?} len={len}",
+                    list.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_int_div_and_rem_match_sql_semantics_across_tiers_and_tails() {
+    use super::values;
+    use crate::kernel::expr::types::nulls::INT as INT_NULL;
+    use SqlType as T;
+
+    let dividends: [i32; 24] = [
+        INT_NULL,
+        i32::MIN + 1,
+        i32::MIN + 2,
+        -(1 << 30) - 1,
+        -(1 << 30),
+        -(1 << 30) + 1,
+        -1_000,
+        -100,
+        -10,
+        -7,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        7,
+        10,
+        100,
+        (1 << 30) - 1,
+        1 << 30,
+        i32::MAX - 1,
+        i32::MAX,
+    ];
+    let divisors: [i32; 28] = [
+        0,
+        INT_NULL,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        -3,
+        4,
+        -4,
+        7,
+        -7,
+        8,
+        -8,
+        10,
+        -10,
+        16,
+        -16,
+        100,
+        -100,
+        1 << 29,
+        -(1 << 29),
+        1 << 30,
+        -(1 << 30),
+        i32::MAX - 1,
+        -(i32::MAX - 1),
+        i32::MAX,
+        i32::MIN + 1,
+    ];
+
+    let tas = TestAllocatorState::new();
+    let tiers = tiers();
+
+    // 1. Constant divisors (dense) + scalar dividends across all tails and tiers.
+    let mut w = Writer::default();
+    for &d in &divisors {
+        let a0 = w.column(0, T::INT);
+        let b0 = w.int(d);
+        let q = w.call("DIV_INT", T::INT, &[a0, b0]);
+        w.root(q);
+        let a1 = w.column(0, T::INT);
+        let b1 = w.int(d);
+        let r = w.call("REM_INT", T::INT, &[a1, b1]);
+        w.root(r);
+    }
+    let scalar_base = w.roots.len();
+    let scalar_cases = [
+        (INT_NULL, 3),
+        (INT_NULL, -1),
+        (INT_NULL, 1),
+        (i32::MIN + 1, -1),
+        (-7, 3),
+        (-7, -3),
+        (7, -3),
+        (42, 0),
+        (42, INT_NULL),
+    ];
+    for &(a, b) in &scalar_cases {
+        let ca = w.int(a);
+        let cb = w.int(b);
+        let q = w.call("DIV_INT", T::INT, &[ca, cb]);
+        w.root(q);
+        let ca2 = w.int(a);
+        let cb2 = w.int(b);
+        let r = w.call("REM_INT", T::INT, &[ca2, cb2]);
+        w.root(r);
+    }
+    let program = shared(parse(&w, &tas).unwrap(), &tas);
+
+    let expected_div = |a: i32, b: i32| {
+        if a == INT_NULL || b == INT_NULL || b == 0 {
+            INT_NULL
+        } else {
+            a / b
+        }
+    };
+    let expected_rem = |a: i32, b: i32| {
+        if a == INT_NULL || b == INT_NULL || b == 0 {
+            INT_NULL
+        } else {
+            a % b
+        }
+    };
+
+    for &tier in &tiers {
+        let mut s = State::new(program.clone(), tier, tas.allocator()).unwrap();
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            let col: Vec<i32> = dividends.iter().copied().cycle().take(len).collect();
+            let columns = [fixed(T::INT, &col)];
+            // SAFETY: columns outlive evaluation.
+            unsafe { s.evaluate(&columns, len) }.unwrap();
+            let out = s.outputs();
+            for (i, &d) in divisors.iter().enumerate() {
+                let exp_q: Vec<i32> = col.iter().map(|&a| expected_div(a, d)).collect();
+                let exp_r: Vec<i32> = col.iter().map(|&a| expected_rem(a, d)).collect();
+                assert_eq!(
+                    values::<i32>(&out[2 * i], len),
+                    exp_q,
+                    "DIV_INT tier={tier:?} d={d} len={len}"
+                );
+                assert_eq!(
+                    values::<i32>(&out[2 * i + 1], len),
+                    exp_r,
+                    "REM_INT tier={tier:?} d={d} len={len}"
+                );
+            }
+            for (k, &(a, b)) in scalar_cases.iter().enumerate() {
+                assert_eq!(
+                    values::<i32>(&out[scalar_base + 2 * k], len),
+                    vec![expected_div(a, b); len],
+                    "scalar DIV_INT {a} / {b}"
+                );
+                assert_eq!(
+                    values::<i32>(&out[scalar_base + 2 * k + 1], len),
+                    vec![expected_rem(a, b); len],
+                    "scalar REM_INT {a} % {b}"
+                );
+            }
+        }
+    }
+
+    // 2. Bind-variable divisor mutated across executions on the same State + sparse CASE.
+    let mut wb = Writer::default();
+    let flag = wb.column(1, T::BOOLEAN);
+    let a0 = wb.column(0, T::INT);
+    let bd0 = wb.bind(0, T::INT);
+    let q = wb.call("DIV_INT", T::INT, &[a0, bd0]);
+    let zero = wb.int(0);
+    let cq = wb.call("CASE", T::INT, &[flag, q, zero]);
+    wb.root(cq);
+    let flag2 = wb.column(1, T::BOOLEAN);
+    let a1 = wb.column(0, T::INT);
+    let bd1 = wb.bind(0, T::INT);
+    let r = wb.call("REM_INT", T::INT, &[a1, bd1]);
+    let zero2 = wb.int(0);
+    let cr = wb.call("CASE", T::INT, &[flag2, r, zero2]);
+    wb.root(cr);
+    let pb = shared(parse(&wb, &tas).unwrap(), &tas);
+    let len = 37usize;
+    let col: Vec<i32> = dividends.iter().copied().cycle().take(len).collect();
+    let mask: Vec<u8> = (0..len).map(|i| (i % 3 != 0) as u8).collect();
+    let cols = [fixed(T::INT, &col), fixed(T::BOOLEAN, &mask)];
+    for &tier in &tiers {
+        let mut st = SlottedState::new(State::new(pb.clone(), tier, tas.allocator()).unwrap());
+        for &d in &divisors {
+            st.bind_value(0, Some(&d.to_le_bytes()));
+            // SAFETY: cols outlive evaluation.
+            unsafe { st.evaluate(&cols, len) }.unwrap();
+            let exp_q: Vec<i32> = col
+                .iter()
+                .zip(&mask)
+                .map(|(&a, &m)| if m == 1 { expected_div(a, d) } else { 0 })
+                .collect();
+            let exp_r: Vec<i32> = col
+                .iter()
+                .zip(&mask)
+                .map(|(&a, &m)| if m == 1 { expected_rem(a, d) } else { 0 })
+                .collect();
+            assert_eq!(values::<i32>(&st.outputs()[0], len), exp_q, "bind DIV {d}");
+            assert_eq!(values::<i32>(&st.outputs()[1], len), exp_r, "bind REM {d}");
+        }
+    }
+}

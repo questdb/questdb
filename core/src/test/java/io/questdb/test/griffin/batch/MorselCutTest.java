@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -418,6 +419,123 @@ public class MorselCutTest extends AbstractCairoTest {
                 context.getCairoEngine().execute("DROP TABLE t", context);
             });
         }
+    }
+
+    @Test
+    public void testCanClaimAtOnceRespectsOpenNativeColumnsAndDynamicRuntimeFilterReuse() throws Exception {
+        setProperty(PropertyKey.CAIRO_INACTIVE_READER_MAX_OPEN_PARTITIONS, 100);
+        assertOnWorkers((compiler, context) -> {
+            // 4 daily partitions of 100_000 rows each (< MORSEL_ROWS so each partition is one frame).
+            context.getCairoEngine().execute("""
+                    CREATE TABLE t AS (
+                        SELECT x::INT k, x v,
+                            timestamp_sequence(0, 864_000L) ts
+                        FROM long_sequence(400_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+            context.getCairoEngine().execute("""
+                    CREATE TABLE u AS (
+                        SELECT (x * 100)::INT k, timestamp_sequence(86_400_000_000L, 1_000_000L) ts
+                        FROM long_sequence(100)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+
+            // 1. Cached plan over native partitions: cold run holds claims to open partitions,
+            //    warm run finds all partitions & active columns already open and claims under lock.
+            final String sumSql = "SELECT sum(v) FROM t";
+            final long expectedSum = 400_000L * 400_001L / 2;
+            try (RecordCursorFactory factory = compiler.compile(sumSql, context).getRecordCursorFactory()) {
+                final ExchangeEvidence cold = new ExchangeEvidence();
+                try (RecordCursor c = factory.getCursor(context)) {
+                    Assert.assertTrue(c.hasNext());
+                    Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
+                    Assert.assertFalse(c.hasNext());
+                }
+                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(cold);
+                Assert.assertTrue("cold held claims=" + cold.getHeldClaims(), cold.getHeldClaims() > 0);
+
+                // Warm run: TableReader from pool already has all 4 partitions & active columns open.
+                final ExchangeEvidence warm = new ExchangeEvidence();
+                try (RecordCursor c = factory.getCursor(context)) {
+                    Assert.assertTrue(c.hasNext());
+                    Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
+                    Assert.assertFalse(c.hasNext());
+                }
+                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(warm);
+                Assert.assertEquals("warm held claims=" + warm.getHeldClaims(), 0, warm.getHeldClaims());
+            }
+
+            // 2. Previously unread column `k` is not yet mapped on existing partitions, so cold run holds claims
+            //    to open it, while warm run finds it already open; newly added `ALTER TABLE ADD COLUMN` also returns false.
+            final String kSql = "SELECT sum(k) FROM t";
+            try (RecordCursorFactory factory = compiler.compile(kSql, context).getRecordCursorFactory()) {
+                final ExchangeEvidence coldK = new ExchangeEvidence();
+                try (RecordCursor c = factory.getCursor(context)) {
+                    Assert.assertTrue(c.hasNext());
+                    Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
+                    Assert.assertFalse(c.hasNext());
+                }
+                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(coldK);
+                Assert.assertTrue("unopened column k held claims=" + coldK.getHeldClaims(), coldK.getHeldClaims() > 0);
+
+                final ExchangeEvidence warmK = new ExchangeEvidence();
+                try (RecordCursor c = factory.getCursor(context)) {
+                    Assert.assertTrue(c.hasNext());
+                    Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
+                    Assert.assertFalse(c.hasNext());
+                }
+                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(warmK);
+                Assert.assertEquals("warm column k held claims=" + warmK.getHeldClaims(), 0, warmK.getHeldClaims());
+            }
+
+            // Two scans sharing one TableReaderSnapshot stay race-free and lock-free when active columns are open.
+            final String selfUnionSql = "SELECT sum(v) FROM (SELECT v FROM t UNION ALL SELECT k::LONG v FROM t)";
+            try (RecordCursorFactory factory = compiler.compile(selfUnionSql, context).getRecordCursorFactory()) {
+                final ExchangeEvidence warmShared = new ExchangeEvidence();
+                try (RecordCursor c = factory.getCursor(context)) {
+                    Assert.assertTrue(c.hasNext());
+                    Assert.assertEquals(2 * expectedSum, c.getRecord().getLong(0));
+                    Assert.assertFalse(c.hasNext());
+                }
+                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(warmShared);
+                Assert.assertEquals("shared snapshot held claims=" + warmShared.getHeldClaims(), 0, warmShared.getHeldClaims());
+            }
+
+            context.getCairoEngine().execute("ALTER TABLE t ADD COLUMN extra LONG", context);
+            try (TableReader reader = context.getCairoEngine().getReader("t")) {
+                // Newly added column has no mapped file in existing partitions, so helper stays conservatively false.
+                Assert.assertFalse(reader.hasAllNativePartitionsAndActiveColumnsOpen());
+            }
+            final ExchangeEvidence coldExtra = new ExchangeEvidence();
+            Assert.assertEquals(0, run("SELECT count(extra) FROM t", coldExtra, compiler, context), 0);
+            Assert.assertTrue("added column held claims=" + coldExtra.getHeldClaims(), coldExtra.getHeldClaims() > 0);
+
+            // 3. Reusing a cached join plan with dynamic runtime filter interval pruning across executions:
+            //    dynamicIntervalCursor stays non-null after detach(), while origPartitionFrameCursor resets cleanly.
+            final String joinSql = "SELECT sum(t.v) FROM t JOIN u ON t.ts = u.ts";
+            final long expectedJoin;
+            final QueryEngine prev = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.LEGACY);
+            try (
+                    RecordCursorFactory lf = compiler.compile(joinSql, context).getRecordCursorFactory();
+                    RecordCursor lc = lf.getCursor(context)
+            ) {
+                Assert.assertTrue(lc.hasNext());
+                expectedJoin = lc.getRecord().getLong(0);
+            } finally {
+                context.setQueryEngine(prev);
+            }
+            try (RecordCursorFactory factory = compiler.compile(joinSql, context).getRecordCursorFactory()) {
+                for (int i = 0; i < 3; i++) {
+                    try (RecordCursor c = factory.getCursor(context)) {
+                        Assert.assertTrue("iter=" + i, c.hasNext());
+                        Assert.assertEquals("iter=" + i, expectedJoin, c.getRecord().getLong(0));
+                        Assert.assertFalse("iter=" + i, c.hasNext());
+                    }
+                }
+            }
+            context.getCairoEngine().execute("DROP TABLE u", context);
+            context.getCairoEngine().execute("DROP TABLE t", context);
+        });
     }
 
     private static void assertBetween(String message, long least, long most, long actual) {

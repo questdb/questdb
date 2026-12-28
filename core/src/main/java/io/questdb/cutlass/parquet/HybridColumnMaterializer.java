@@ -678,7 +678,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     }
 
     public void setUp(RecordCursorFactory factory, RecordCursor cursor) {
-        setUp(factory.getMetadata(), cursor, null, isExportTimestampKept(factory));
+        setUp(factory.getMetadata(), cursor, null, isExportTimestampKept(factory, cursor));
     }
 
     public void setUpBatch(BatchRecordCursorFactory factory, @Nullable RecordCursor cursor, ResultBatch batch, MemoryTracker tracker) throws SqlException {
@@ -686,7 +686,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         this.batchTracker = tracker;
         final TableScan scan = batch.getProjectionScan();
         batchFrames = scan != null && scan.getPageFrameCursor() instanceof TablePageFrameCursor ? scan.getPageFrameCursor() : null;
-        setUp(factory.getMetadata(), cursor, factory, isExportTimestampKept(factory));
+        setUp(factory.getMetadata(), cursor, factory, isExportTimestampKept(factory, cursor));
         stagedRows = batch.new StagedRows(factory.getMetadata(), tracker);
     }
 
@@ -700,11 +700,11 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
      * Nullable timestamp columns promoted solely by {@code ORDER BY} stay {@code OPTIONAL}
      * ({@code maxDefLevel = 1}) so NULL values round-trip intact.
      */
-    private static boolean isExportTimestampKept(RecordCursorFactory factory) {
+    private static boolean isExportTimestampKept(RecordCursorFactory factory, @Nullable RecordCursor cursor) {
         if (factory.getMetadata().getTimestampIndex() < 0) {
             return false;
         }
-        final int direction = factory.getScanDirection();
+        final int direction = BatchRecordCursorFactory.getScanDirection(factory, cursor);
         if (direction != RecordCursorFactory.SCAN_DIRECTION_FORWARD
                 && direction != RecordCursorFactory.SCAN_DIRECTION_BACKWARD) {
             return false;
@@ -825,7 +825,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         buildComputedColumnIndices();
 
         int tsIdx = outputMeta.getTimestampIndex();
-        if (tsIdx >= 0 && isExportTimestampKept(vf)) {
+        if (tsIdx >= 0 && isExportTimestampKept(vf, cursor)) {
             adjustedMetadata.setTimestampIndex(tsIdx);
         }
     }
@@ -926,7 +926,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
 
         // Set timestamp index
         int tsIdx = outputMeta.getTimestampIndex();
-        if (tsIdx >= 0 && isExportTimestampKept(vf)) {
+        if (tsIdx >= 0 && isExportTimestampKept(vf, null)) {
             adjustedMetadata.setTimestampIndex(tsIdx);
         }
 

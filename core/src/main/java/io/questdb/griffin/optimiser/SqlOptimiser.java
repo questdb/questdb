@@ -207,6 +207,8 @@ public final class SqlOptimiser implements Mutable {
         // A projection of the arguments of an aggregate comes before pruning, which drops the columns it alone reads.
         passes.add(new SymbolArgumentProjection(context, characterStore, takenNames));
         passes.add(new WindowJoinDecomposition(configuration, context, planNodes, characterStore, takenNames));
+        // Rewrite single-column count_distinct into two-stage GROUP BY before ColumnPruning pushes unread outputs down.
+        passes.add(new DistinctAggregateRewrite(context, planNodes, filterPushdown, characterStore, takenNames));
         passes.add(new ColumnPruning(context, aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, projects, tmpIndexes, tmpValues,
                 columnIds, tmpPlans, tmpPlanPath, tmpSchema));
         passes.add(projectionMerge);

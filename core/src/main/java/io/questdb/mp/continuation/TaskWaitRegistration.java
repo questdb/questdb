@@ -27,6 +27,8 @@ package io.questdb.mp.continuation;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.TimeUnit;
+
 /**
  * A saved-state wait: its sources, the query's cancellation and a periodic timer fire the wake its owner arms. One
  * registration serves the successive waits of its owner, each with a new token, so an event of an earlier wait is
@@ -197,6 +199,22 @@ public class TaskWaitRegistration extends TaskWait implements FiberWaitCoordinat
         this.cancellationGeneration = cancellationGeneration;
         this.supplementalCancellation = supplementalCancellation == cancellation ? null : supplementalCancellation;
         this.supplementalGeneration = supplementalGeneration;
+    }
+
+    /**
+     * Disarms the timer wheel for an in-place OS-thread wait and returns its wake interval in nanoseconds, or 0 when no
+     * running timer exists. Callers enforce the returned timeout locally via {@link TaskWait#awaitInPlace(TaskWait, long)}
+     * to avoid global {@link TimerShards} lock traffic on short progress waits.
+     */
+    public synchronized long takeLocalWakeNanos() {
+        if (token != 0) {
+            throw new IllegalStateException("task wait already armed");
+        }
+        if (timers == null || !timers.isRunning()) {
+            return 0L;
+        }
+        timers = null;
+        return TimeUnit.MILLISECONDS.toNanos(Math.max(1L, wakeIntervalMillis));
     }
 
     @FunctionalInterface

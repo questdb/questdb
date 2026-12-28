@@ -44,7 +44,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.locks.Lock;
 
@@ -59,6 +61,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     private final long metadataVersion;
     private final long o3MaxLag;
     private final TableToken tableToken;
+    private final @Nullable IntList targetColumns;
     private final int timestampIndex;
     private long rowCount;
 
@@ -72,11 +75,26 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             long batchSize,
             long o3MaxLag
     ) {
+        this(engine, tableToken, cursorFactory, copier, null, metadataVersion, timestampIndex, batchSize, o3MaxLag);
+    }
+
+    public InsertAsSelectOperationImpl(
+            CairoEngine engine,
+            TableToken tableToken,
+            RecordCursorFactory cursorFactory,
+            RecordToRowCopier copier,
+            @Nullable IntList targetColumns,
+            long metadataVersion,
+            int timestampIndex,
+            long batchSize,
+            long o3MaxLag
+    ) {
         this.batchSize = batchSize;
         this.copier = copier;
         this.engine = engine;
         this.o3MaxLag = o3MaxLag;
         this.tableToken = tableToken;
+        this.targetColumns = targetColumns;
         this.metadataVersion = metadataVersion;
         this.factory = cursorFactory;
         this.timestampIndex = timestampIndex;
@@ -189,13 +207,14 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 final RecordCursor cursor = factory.getCursor(executionContext);
                 try (cursor) {
                     if (timestampIndex == -1) {
-                        rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
+                        rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, factory.getMetadata(), targetColumns, writer, copier);
                     } else {
                         if (batchSize > 0) {
                             rowCount = SqlCompilerImpl.copyOrderedBatched(
                                     executionContext,
                                     writer,
                                     factory.getMetadata(),
+                                    targetColumns,
                                     cursor,
                                     copier,
                                     timestampIndex,
@@ -203,7 +222,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     o3MaxLag
                             );
                         } else {
-                            rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
+                            rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), targetColumns, cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
                         }
                     }
                 } catch (Throwable e) {

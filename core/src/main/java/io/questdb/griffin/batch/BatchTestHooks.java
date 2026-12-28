@@ -65,7 +65,12 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.table.WaitWalFunction;
+import io.questdb.griffin.engine.functions.table.WaitWalTableFunctionFactory;
+import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -84,6 +89,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
@@ -121,6 +127,7 @@ public final class BatchTestHooks {
     private volatile @Nullable LongConsumer runtimeFilterAdaptiveBypassObserver;
     private volatile int runtimeFilterSampleBatches;
     private volatile long runtimeFilterSampleRows;
+    private volatile @Nullable Runnable sharedWorkWaitObserver;
     private volatile @Nullable Runnable stopWaitObserver;
     private volatile @Nullable IntConsumer textSlotZeroCopyObserver;
     private volatile long unpartitionedWindowParallelRows;
@@ -134,6 +141,50 @@ public final class BatchTestHooks {
     @TestOnly
     public static boolean isLongWide(Record record, int col) {
         return !(record instanceof BatchRecord batchRecord) || batchRecord.isFixedWidth(col, 3);
+    }
+
+    /**
+     * Verifies {@link HeldWork} LIFO release order, reference-identity deduplication, and cleanup error folding.
+     */
+    @TestOnly
+    public static void verifyHeldWorkLifo() {
+        final HeldWork held = new HeldWork();
+        final IntList releasedOrder = new IntList();
+        final HeldWork.Held item1 = failure -> {
+            releasedOrder.add(1);
+            return failure;
+        };
+        final HeldWork.Held item2 = failure -> {
+            releasedOrder.add(2);
+            throw new RuntimeException("cleanup-boom");
+        };
+        final HeldWork.Held item3 = failure -> {
+            releasedOrder.add(3);
+            return failure;
+        };
+        final HeldWork prev = HeldWork.enter(held);
+        try {
+            HeldWork.hold(item1);
+            HeldWork.hold(item2);
+            HeldWork.hold(item2); // duplicate ignored by identity, preserves order
+            HeldWork.hold(item3);
+            if (!held.hasHeld()) {
+                throw new AssertionError("expected held items");
+            }
+        } finally {
+            HeldWork.enter(prev);
+        }
+        final Throwable folded = held.letGo(null);
+        if (folded == null || !"cleanup-boom".equals(folded.getMessage())) {
+            throw new AssertionError("expected cleanup-boom, got " + folded);
+        }
+        if (held.hasHeld()) {
+            throw new AssertionError("expected held to be empty after letGo");
+        }
+        if (releasedOrder.size() != 3 || releasedOrder.getQuick(0) != 3
+                || releasedOrder.getQuick(1) != 2 || releasedOrder.getQuick(2) != 1) {
+            throw new AssertionError("expected LIFO order [3, 2, 1], got " + releasedOrder);
+        }
     }
 
     /**
@@ -596,6 +647,375 @@ public final class BatchTestHooks {
                 r1.close();
                 r2.close();
             }
+        }
+    }
+
+    /**
+     * Verifies that {@link BatchDriver#stopAlone} never races with an active {@link BatchDriver#nextAlone} call,
+     * skips half-opened drivers before {@code finishOpen()}, and releases all reserved decode pages once via
+     * {@link BatchDriver#nextAlone}'s Dekker exit check when {@link DriverSegment#stop()} runs concurrently.
+     */
+    @TestOnly
+    public static void verifyBatchDriverStopAloneRace(CairoEngine engine, SqlExecutionContext context, MemoryTracker limitedTracker) throws Exception {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+        final CountDownLatch inNext = new CountDownLatch(1);
+        final CountDownLatch allowNext = new CountDownLatch(1);
+        final AtomicBoolean isInNext = new AtomicBoolean();
+        final AtomicBoolean isFailFirstOpen = new AtomicBoolean(true);
+        final AtomicBoolean hasConcurrentForget = new AtomicBoolean();
+        final AtomicInteger forgetCount = new AtomicInteger();
+        final SegmentInput input = new SegmentInput() {
+            @Override
+            public void beginOpen(BatchOpen open) {
+            }
+
+            @Override
+            public long calculateSize() {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public DriverSource newDriverSource(int driver) {
+                return new DriverSource() {
+                    private boolean isClaimed;
+                    private boolean isDecoded;
+
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                        if (isFailFirstOpen.compareAndSet(true, false)) {
+                            throw CairoException.nonCritical().put("half-open-fail");
+                        }
+                        isClaimed = false;
+                        isDecoded = false;
+                    }
+
+                    @Override
+                    public boolean claimNext(int phase, int maxRows) {
+                        if (isClaimed) {
+                            return false;
+                        }
+                        isClaimed = true;
+                        isDecoded = false;
+                        return true;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public void forgetPages() {
+                        if (isInNext.get()) {
+                            hasConcurrentForget.set(true);
+                        }
+                        forgetCount.incrementAndGet();
+                    }
+
+                    @Override
+                    public @Nullable BatchView next() {
+                        if (isDecoded) {
+                            return null;
+                        }
+                        isInNext.set(true);
+                        try {
+                            inNext.countDown();
+                            awaitLatch(allowNext, "allowNext stopAlone race");
+                        } finally {
+                            isInNext.set(false);
+                        }
+                        isDecoded = true;
+                        return null;
+                    }
+
+                    @Override
+                    public long pendingPageBytes(int rows) {
+                        return 65_536L;
+                    }
+
+                    @Override
+                    public int pendingWindowRows() {
+                        return isDecoded ? 0 : 1;
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+                };
+            }
+
+            @Override
+            public @Nullable Throwable release(@Nullable Throwable failure) {
+                return failure;
+            }
+
+            @Override
+            public long reportedSize() {
+                return -1;
+            }
+
+            @Override
+            public void stop() {
+            }
+        };
+        final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(1);
+        stages.add(new ObjList<>());
+        final SegmentRows segRows = new SegmentRows(input, stages, ChainTraits.ofOperators(new ObjList<>(), 0), new SegmentSpec(), null);
+        final DriverSegment segment = new DriverSegment(engine.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+        final MemoryTracker prevTracker = context.getMemoryTracker();
+        context.setMemoryTracker(limitedTracker);
+        try {
+            // Half-opened driver: source.beginOpen throws before finishOpen runs, while openDriverCount == 1
+            // and pageAccount is already registered -> segment.stop() / stopAlone() must skip forgetPages().
+            boolean hasThrownHalfOpen = false;
+            try (BatchOpen open = new BatchOpen(context)) {
+                segment.beginOpen(open);
+                open.finish();
+            } catch (CairoException ex) {
+                hasThrownHalfOpen = true;
+            }
+            if (!hasThrownHalfOpen) {
+                throw new AssertionError("expected half-open failure");
+            }
+            segment.stop();
+            if (forgetCount.get() != 0) {
+                throw new AssertionError("stopAlone() touched half-opened driver [forgetCount=" + forgetCount.get() + ']');
+            }
+            CairoException.rethrowCleanupFailure(segment.release(null));
+            forgetCount.set(0);
+
+            try (BatchOpen open = new BatchOpen(context)) {
+                segment.beginOpen(open);
+                open.finish();
+            }
+            final AtomicReference<Throwable> threadErr = new AtomicReference<>();
+            final Thread consumer = new Thread(() -> {
+                try {
+                    segment.next();
+                } catch (Throwable th) {
+                    threadErr.compareAndSet(null, th);
+                }
+            }, "stop-alone-race-consumer");
+            consumer.start();
+            try {
+                awaitLatch(inNext, "inNext stopAlone race");
+                // Concurrent stop() while nextAlone() is running must NOT call forgetPages() concurrently.
+                segment.stop();
+                if (hasConcurrentForget.get()) {
+                    throw new AssertionError("stopAlone() called forgetPages() concurrently with nextAlone()");
+                }
+            } finally {
+                allowNext.countDown();
+                consumer.join(20_000);
+            }
+            if (consumer.isAlive()) {
+                throw new AssertionError("consumer thread hung");
+            }
+            rethrowIfPresent(threadErr.get());
+            if (hasConcurrentForget.get()) {
+                throw new AssertionError("concurrent forgetPages() detected");
+            }
+            final BatchDriver driver0 = segment.getDriverForTesting(0);
+            if (driver0.getPageAccount().getBytes() != 0 || limitedTracker.getBudget().getDecodePageBytes() != 0) {
+                throw new AssertionError("decode pages leaked after concurrent stopAlone [driver="
+                        + driver0.getPageAccount().getBytes()
+                        + ", budget=" + limitedTracker.getBudget().getDecodePageBytes() + ']');
+            }
+            CairoException.rethrowCleanupFailure(segment.release(null));
+        } finally {
+            context.setMemoryTracker(prevTracker);
+            segment.close();
+        }
+    }
+
+    /**
+     * Verifies that {@link RuntimeFilter#markEmpty()} and {@link RuntimeFilter#markBypassedIfUnbuilt} do not overwrite
+     * terminal states ({@code STATE_EMPTY}, {@code STATE_BYPASSED} with {@code CYCLE}).
+     */
+    @TestOnly
+    public static void verifyRuntimeFilterTerminalGuards() {
+        JoinTestHooks.verifyRuntimeFilterTerminalGuards();
+    }
+
+    /**
+     * Verifies that when a {@link SharedRows} producer suspends on {@link WaitWalFunction} under a stopped outer
+     * segment's supplemental cancellation signal, yielding the producer closes the saved wait via {@link HeldWork}
+     * so a surviving reader resumes cleanly without throwing a spurious {@code CairoException.queryCancelled()}.
+     */
+    @TestOnly
+    public static void verifySharedRowsYieldReleasesWaitWal(
+            SqlExecutionContext context,
+            CharSequence walTableName,
+            Runnable drainWal
+    ) throws Exception {
+        final ObjList<Function> args = new ObjList<>(1);
+        args.add(new StrConstant(walTableName));
+        final IntList argPositions = new IntList(1);
+        argPositions.add(0);
+        final WaitWalFunction waitWal = (WaitWalFunction) new WaitWalTableFunctionFactory().newInstance(
+                0, args, argPositions, context.getCairoEngine().getConfiguration(), context
+        );
+        final WaitWalFunction.Target target = new WaitWalFunction.Target();
+        waitWal.enableSavedWait(target);
+        waitWal.init(null, context);
+
+        final TestSharedRows rows = new TestSharedRows(waitWal::getBool);
+        final TestSharedInput r1 = new TestSharedInput(rows);
+        final TestSharedInput r2 = new TestSharedInput(rows);
+        final AtomicReference<TaskWait> captured = new AtomicReference<>();
+        final TaskWait.Sink sink = captured::set;
+        final FiberCancellationSignal segmentAStop = new FiberCancellationSignal();
+        final long segmentAGen = segmentAStop.reopen();
+        try {
+            try (BatchOpen open = new BatchOpen(context)) {
+                r1.beginOpen(open);
+                r2.beginOpen(open);
+                open.finish();
+            }
+
+            // Reader 1 suspends inside WaitWalFunction under Segment A's supplemental stop signal.
+            final TaskWait.Scope waitScope = TaskWait.scope();
+            final TaskWait.Sink prevSink = waitScope.enter(sink);
+            SuspensionScope.enterSupplementalCancellationSignal(segmentAStop, segmentAGen);
+            boolean hasSuspendedR1 = false;
+            try {
+                r1.complete();
+            } catch (QueryPendingException pending) {
+                hasSuspendedR1 = true;
+            } finally {
+                SuspensionScope.enterSupplementalCancellationSignal(null, 0);
+                waitScope.enter(prevSink);
+            }
+            if (!hasSuspendedR1 || captured.get() == null) {
+                throw new AssertionError("expected r1 to suspend on WaitWalFunction");
+            }
+
+            // Segment A stops (cancelling its supplemental stop signal) and r1 yields the producer.
+            segmentAStop.cancel();
+            captured.set(null);
+            r1.stop();
+
+            // Reader 2 resumes under a non-cancelled context: must suspend cleanly (not throw queryCancelled).
+            final TaskWait.Sink prevSink2 = waitScope.enter(sink);
+            boolean hasSuspendedR2 = false;
+            try {
+                r2.complete();
+            } catch (QueryPendingException pending) {
+                hasSuspendedR2 = true;
+            } finally {
+                waitScope.enter(prevSink2);
+            }
+            if (!hasSuspendedR2 || captured.get() == null) {
+                throw new AssertionError("expected r2 to re-suspend cleanly on WaitWalFunction after r1 yielded");
+            }
+
+            // Drain WAL and verify r2 completes without error.
+            drainWal.run();
+            captured.set(null);
+            final TaskWait.Sink prevSink3 = waitScope.enter(sink);
+            try {
+                r2.complete();
+            } finally {
+                waitScope.enter(prevSink3);
+            }
+            if (!r2.isComplete()) {
+                throw new AssertionError("expected r2 to complete after WAL drain");
+            }
+            r2.finishRead();
+            CairoException.rethrowCleanupFailure(r1.release(null));
+            CairoException.rethrowCleanupFailure(r2.release(null));
+        } finally {
+            r1.close();
+            r2.close();
+            waitWal.close();
+        }
+    }
+
+    /**
+     * Verifies that two {@code SpliceInput.SingleDriverStream} sides sharing the same {@code SpliceInput} budget
+     * owner do not see each other via {@link QueryBudget#hasOtherDecodeDrivers(Object)}.
+     */
+    @TestOnly
+    public static void verifySpliceSingleDriverBudgetGroup(MemoryTracker tracker) {
+        JoinTestHooks.verifySpliceSingleDriverBudgetGroup(tracker);
+    }
+
+    /**
+     * Verifies that {@link SharedRows#beginProducing} waits while {@code isLettingGo} is true instead of returning
+     * {@code BEGIN_COMPLETE} prematurely while nested held resources are still releasing outside the monitor.
+     */
+    @TestOnly
+    public static void verifySharedRowsLettingGoWaits(SqlExecutionContext context) throws Exception {
+        final CountDownLatch inLetGo = new CountDownLatch(1);
+        final CountDownLatch allowLetGo = new CountDownLatch(1);
+        final TestSharedRows rows = new TestSharedRows(() -> HeldWork.hold(failure -> {
+            inLetGo.countDown();
+            awaitLatch(allowLetGo, "allowLetGo");
+            return failure;
+        }));
+        final TestSharedInput r1 = new TestSharedInput(rows);
+        final TestSharedInput r2 = new TestSharedInput(rows);
+        try {
+            try (BatchOpen open = new BatchOpen(context)) {
+                r1.beginOpen(open);
+                r2.beginOpen(open);
+                open.finish();
+            }
+            final AtomicReference<Throwable> err1 = new AtomicReference<>();
+            final AtomicReference<Throwable> err2 = new AtomicReference<>();
+            final AtomicBoolean isR2Returned = new AtomicBoolean();
+            final Thread t1 = new Thread(() -> {
+                try {
+                    r1.complete();
+                } catch (Throwable th) {
+                    err1.compareAndSet(null, th);
+                }
+            }, "shared-rows-letgo-1");
+            final Thread t2 = new Thread(() -> {
+                try {
+                    r2.complete();
+                    isR2Returned.set(true);
+                } catch (Throwable th) {
+                    err2.compareAndSet(null, th);
+                }
+            }, "shared-rows-letgo-2");
+            t1.start();
+            try {
+                awaitLatch(inLetGo, "inLetGo");
+                t2.start();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (t2.getState() != Thread.State.WAITING && t2.getState() != Thread.State.TIMED_WAITING
+                        && !isR2Returned.get() && System.nanoTime() < deadline) {
+                    Thread.onSpinWait();
+                }
+                if (isR2Returned.get()) {
+                    throw new AssertionError("r2 observed BEGIN_COMPLETE while t1 was still in isLettingGo");
+                }
+            } finally {
+                allowLetGo.countDown();
+                t1.join(20_000);
+                t2.join(20_000);
+            }
+            if (t1.isAlive() || t2.isAlive()) {
+                throw new AssertionError("shared-rows-letgo helper threads hung");
+            }
+            rethrowIfPresent(err1.get());
+            rethrowIfPresent(err2.get());
+            if (!isR2Returned.get() || !r1.isComplete() || !r2.isComplete()) {
+                throw new AssertionError("r2 did not complete cleanly after isLettingGo ended");
+            }
+            r1.finishRead();
+            r2.finishRead();
+            CairoException.rethrowCleanupFailure(r1.release(null));
+            CairoException.rethrowCleanupFailure(r2.release(null));
+        } finally {
+            r1.close();
+            r2.close();
         }
     }
 
@@ -2947,6 +3367,15 @@ public final class BatchTestHooks {
     }
 
     /**
+     * Runs when a driver is about to wait on {@code SharedWork} held by another driver, so a test can deterministically
+     * order a concurrent morsel failure after the waiter has observed progress; null removes it.
+     */
+    @TestOnly
+    public void setSharedWorkWaitObserver(@Nullable Runnable observer) {
+        sharedWorkWaitObserver = observer;
+    }
+
+    /**
      * Runs on a driver's thread each time a reader of explicit reads is about to look whether the reads of the window
      * it has just started to read ahead completed, so a test can let them complete first: the reader then serves the
      * window in the same call, and the window after it starts only in a later call. The reader reads the hook as its
@@ -3072,6 +3501,10 @@ public final class BatchTestHooks {
 
     public @Nullable Runnable getReadAheadObserver() {
         return readAheadObserver;
+    }
+
+    public @Nullable Runnable getSharedWorkWaitObserver() {
+        return sharedWorkWaitObserver;
     }
 
     int getReaderBatchLimit() {
@@ -3803,6 +4236,497 @@ public final class BatchTestHooks {
     @TestOnly
     public static boolean tryClaimDriverIdle(DriverSegment segment, int driverIndex) {
         return segment.getDriverForTesting(driverIndex).getTask().tryClaim(QueryTaskGroup.Task.IDLE);
+    }
+
+    @TestOnly
+    public static void verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(
+            CairoEngine engine,
+            SqlExecutionContext context
+    ) throws Exception {
+        // Verify HotSpot field layout isolates read-mostly fields from the object header and from claim-hot fields,
+        // and isolates claim-hot fields from MorselScheduler instance fields (no superclass alignment-gap backfill).
+        final long endOffset = Unsafe.getFieldOffset(MorselSchedulerReadMostly.class, "end");
+        final long hasInputEndedOffset = Unsafe.getFieldOffset(MorselSchedulerReadMostly.class, "hasInputEnded");
+        final long isClaimingOffset = Unsafe.getFieldOffset(MorselSchedulerClaimHot.class, "isClaiming");
+        final long pendingClaimOffset = Unsafe.getFieldOffset(MorselSchedulerClaimHot.class, "pendingClaim");
+        final long nextOffset = Unsafe.getFieldOffset(MorselScheduler.class, "next");
+        if (endOffset < 128L || hasInputEndedOffset < 128L) {
+            throw new AssertionError(
+                    "read-mostly fields share header cache line [endOffset=" + endOffset
+                            + ", hasInputEndedOffset=" + hasInputEndedOffset + ']'
+            );
+        }
+        if (isClaimingOffset - endOffset < 128L || isClaimingOffset - hasInputEndedOffset < 128L
+                || pendingClaimOffset - endOffset < 128L || pendingClaimOffset - hasInputEndedOffset < 128L) {
+            throw new AssertionError(
+                    "claim-hot fields share read-mostly cache line [endOffset=" + endOffset
+                            + ", hasInputEndedOffset=" + hasInputEndedOffset
+                            + ", isClaimingOffset=" + isClaimingOffset
+                            + ", pendingClaimOffset=" + pendingClaimOffset + ']'
+            );
+        }
+        if (nextOffset - isClaimingOffset < 128L || nextOffset - pendingClaimOffset < 128L) {
+            throw new AssertionError(
+                    "scheduler fields share claim-hot cache line [isClaimingOffset=" + isClaimingOffset
+                            + ", pendingClaimOffset=" + pendingClaimOffset
+                            + ", nextOffset=" + nextOffset + ']'
+            );
+        }
+
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+        final int driverCount = 8;
+        final AtomicInteger remainingMorsels = new AtomicInteger(100);
+        final AtomicBoolean isFastClaim = new AtomicBoolean(true);
+        final AtomicInteger failOnClaim = new AtomicInteger(-1);
+        final AtomicInteger claimCounter = new AtomicInteger();
+        final SegmentInput input = new SegmentInput() {
+            @Override
+            public void beginOpen(BatchOpen open) {
+            }
+
+            @Override
+            public long calculateSize() {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public DriverSource newDriverSource(int driver) {
+                return new DriverSource() {
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                    }
+
+                    @Override
+                    public boolean canClaimAtOnce(int phase) {
+                        return isFastClaim.get();
+                    }
+
+                    @Override
+                    public boolean claimNext(int phase, int maxRows) {
+                        final int call = claimCounter.getAndIncrement();
+                        if (failOnClaim.get() == call) {
+                            throw CairoException.nonCritical().put("fast claim boom");
+                        }
+                        return remainingMorsels.getAndDecrement() > 0;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public @Nullable BatchView next() {
+                        return null;
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+                };
+            }
+
+            @Override
+            public @Nullable Throwable release(@Nullable Throwable failure) {
+                return failure;
+            }
+
+            @Override
+            public long reportedSize() {
+                return -1;
+            }
+
+            @Override
+            public void stop() {
+            }
+        };
+        final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(driverCount);
+        for (int i = 0; i < driverCount; i++) {
+            stages.add(new ObjList<>());
+        }
+        final SegmentRows segRows = new SegmentRows(input, stages, ChainTraits.ofOperators(new ObjList<>(), 0), new SegmentSpec(), null);
+        final DriverSegment segment = new DriverSegment(engine.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+        final ObjList<BatchDriver> wakeups = new ObjList<>();
+        try {
+            try (BatchOpen open = new BatchOpen(context)) {
+                segment.beginOpen(open);
+                open.finish();
+            }
+            segment.unbind();
+            final MorselScheduler scheduler = segment.scheduler();
+            final AtomicBoolean canClaimAhead = new AtomicBoolean(true);
+            final AtomicInteger claimWindow = new AtomicInteger(16);
+            final SegmentDelivery delivery = new SegmentDelivery.Headless(scheduler, false) {
+                @Override
+                public boolean canClaimAhead() {
+                    return canClaimAhead.get();
+                }
+
+                @Override
+                public int claimWindow() {
+                    return claimWindow.get();
+                }
+
+                @Override
+                public int getBatchWriterCount() {
+                    return driverCount;
+                }
+
+                @Override
+                public boolean isArrivalFailure() {
+                    return false;
+                }
+
+                @Override
+                public boolean isEnded() {
+                    return false;
+                }
+
+                @Override
+                public int publish(BatchLease lease) {
+                    return PUBLISH_ACCEPTED;
+                }
+
+                @Override
+                public @Nullable Throwable release(@Nullable Throwable failure) {
+                    return failure;
+                }
+
+                @Override
+                public void stop() {
+                }
+
+                @Override
+                public @Nullable BatchLease take(ObjList<BatchDriver> w) {
+                    return null;
+                }
+            };
+            final ObjList<BatchDriver> drivers = new ObjList<>(driverCount);
+            for (int i = 0; i < driverCount; i++) {
+                drivers.add(segment.getDriver(i));
+            }
+
+            // Part A: 1/4 window hysteresis + bounded waking + wokenNext anti-storm.
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < driverCount; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            for (int m = 0; m < 16; m++) {
+                final int ord = scheduler.claim(drivers.getQuick(0), 2048);
+                if (ord != m) {
+                    throw new AssertionError("expected ordinal " + m + ", got " + ord);
+                }
+            }
+            for (int i = 0; i < driverCount; i++) {
+                final int outcome = scheduler.claim(drivers.getQuick(i), 2048);
+                if (outcome != MorselScheduler.WAIT || drivers.getQuick(i).getTask().isBusy()) {
+                    throw new AssertionError("expected driver " + i + " parked in windowWaiters");
+                }
+            }
+            // Free slots 1..3 stay below window/4 (= 4): no driver wakes yet.
+            for (int c = 1; c <= 3; c++) {
+                wakeups.clear();
+                scheduler.resumeClaims(c, wakeups);
+                if (wakeups.size() != 0) {
+                    throw new AssertionError("expected 0 wakeups below 1/4 window [consumed=" + c + ", woke=" + wakeups.size() + ']');
+                }
+            }
+            // Free slots == 4 (window/4): wake exactly 4 drivers, leaving 4 parked.
+            wakeups.clear();
+            scheduler.resumeClaims(4, wakeups);
+            if (wakeups.size() != 4) {
+                throw new AssertionError("expected 4 wakeups at 1/4 window, got " + wakeups.size());
+            }
+            for (int i = 0; i < 4; i++) {
+                if (wakeups.getQuick(i) != drivers.getQuick(i)) {
+                    throw new AssertionError("expected FIFO wakeup order at index " + i);
+                }
+            }
+            // Consecutive resumeClaims before woken drivers claim must not wake additional drivers.
+            wakeups.clear();
+            scheduler.resumeClaims(4, wakeups);
+            scheduler.resumeClaims(5, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("wokenNext failed to suppress duplicate wakeups, got " + wakeups.size());
+            }
+            // If a woken driver re-parks without claiming (e.g. window full via !canClaimAhead),
+            // park() must decrement wokenNext so subsequent wakeups are not stranded.
+            canClaimAhead.set(false);
+            drivers.getQuick(0).getTask().wakeWithoutLaunch();
+            if (scheduler.claim(drivers.getQuick(0), 2048) != MorselScheduler.WAIT) {
+                throw new AssertionError("expected re-parked driver 0 to wait when !canClaimAhead");
+            }
+            canClaimAhead.set(true);
+            // wokenNext dropped from 20 to 19; at consumed=7, freeSlots = 16 - (19 - 7) = 4 >= 4 -> wakes 4 drivers.
+            wakeups.clear();
+            scheduler.resumeClaims(7, wakeups);
+            if (wakeups.size() != 4) {
+                throw new AssertionError("expected 4 wakeups after park() decremented wokenNext, got " + wakeups.size());
+            }
+            // Also verify complete(consumed, wakeups) applies the same bounded waking without storming.
+            wakeups.clear();
+            scheduler.complete(8, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("complete() must respect wokenNext and 1/4 window hysteresis, got " + wakeups.size());
+            }
+            wakeups.clear();
+            scheduler.complete(11, wakeups);
+            if (wakeups.size() != 1 || wakeups.getQuick(0) != drivers.getQuick(0)) {
+                throw new AssertionError("expected complete(11) to wake remaining re-parked driver 0, got " + wakeups.size());
+            }
+
+            // Part B: !canClaimAhead() wakes at most 1 driver when consumer catches up to next.
+            canClaimAhead.set(false);
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < 4; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            if (scheduler.claim(drivers.getQuick(0), 2048) != 0) {
+                throw new AssertionError("expected head ordinal 0");
+            }
+            for (int i = 0; i < 4; i++) {
+                if (scheduler.claim(drivers.getQuick(i), 2048) != MorselScheduler.WAIT) {
+                    throw new AssertionError("expected driver " + i + " parked while !canClaimAhead");
+                }
+            }
+            wakeups.clear();
+            scheduler.resumeClaims(0, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("expected 0 wakeups before head consumed");
+            }
+            wakeups.clear();
+            scheduler.resumeClaims(1, wakeups);
+            if (wakeups.size() != 1 || wakeups.getQuick(0) != drivers.getQuick(0)) {
+                throw new AssertionError("expected exactly 1 head wakeup when !canClaimAhead, got " + wakeups.size());
+            }
+            wakeups.clear();
+            scheduler.resumeClaims(1, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("expected 0 duplicate head wakeups before driver 0 claims");
+            }
+
+            // Part C: endInput() wakes all parked windowWaiters immediately regardless of window fill.
+            canClaimAhead.set(true);
+            claimWindow.set(1);
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < 4; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            if (scheduler.claim(drivers.getQuick(0), 2048) != 0) {
+                throw new AssertionError("expected ordinal 0");
+            }
+            for (int i = 1; i < 4; i++) {
+                if (scheduler.claim(drivers.getQuick(i), 2048) != MorselScheduler.WAIT) {
+                    throw new AssertionError("expected driver " + i + " parked in windowWaiters");
+                }
+            }
+            scheduler.endInput();
+            for (int i = 1; i < 4; i++) {
+                if (!drivers.getQuick(i).getTask().isBusy()) {
+                    throw new AssertionError("endInput() must wake parked windowWaiter " + i);
+                }
+            }
+
+            // Part D (C3): fast-path claim exception records failure, sets end=next, wakes all waiters, and respects endInput(ordinal).
+            claimWindow.set(1);
+            remainingMorsels.set(10);
+            isFastClaim.set(true);
+            claimCounter.set(0);
+            failOnClaim.set(1);
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < 4; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            if (scheduler.claim(drivers.getQuick(0), 2048) != 0) {
+                throw new AssertionError("expected ordinal 0 before fast-path failure");
+            }
+            for (int i = 1; i < 4; i++) {
+                if (scheduler.claim(drivers.getQuick(i), 2048) != MorselScheduler.WAIT) {
+                    throw new AssertionError("expected driver " + i + " parked while window=1 full");
+                }
+            }
+            // Advance consumed without waking d1..d3 via wakeDrivers() so they remain parked when d0 hits fastFailure.
+            scheduler.resumeClaims(1, wakeups);
+            // Re-park d1 so at least one windowWaiter stays parked across d0's fast-path failure.
+            if (wakeups.size() != 1) {
+                throw new AssertionError("expected 1 wakeup for window=1, got " + wakeups.size());
+            }
+            final int failOutcome = scheduler.claim(drivers.getQuick(0), 2048);
+            if (failOutcome != MorselScheduler.EXHAUSTED) {
+                throw new AssertionError("expected EXHAUSTED on fast-path failure, got " + failOutcome);
+            }
+            if (scheduler.end() != 1) {
+                throw new AssertionError("expected end=1 after fast-path failure at ordinal 1, got " + scheduler.end());
+            }
+            if (scheduler.getFailedMorsel() != 1) {
+                throw new AssertionError("expected failedMorsel=1, got " + scheduler.getFailedMorsel());
+            }
+            for (int i = 2; i < 4; i++) {
+                if (!drivers.getQuick(i).getTask().isBusy()) {
+                    throw new AssertionError("fast-path claim failure must wake remaining windowWaiter " + i);
+                }
+            }
+            boolean hasThrown = false;
+            try {
+                scheduler.throwIfFailed();
+            } catch (CairoException e) {
+                hasThrown = e.getFlyweightMessage().toString().contains("fast claim boom");
+            }
+            if (!hasThrown) {
+                throw new AssertionError("expected fast claim boom from throwIfFailed()");
+            }
+            scheduler.endInput(1);
+            if (scheduler.getFailedMorsel() != -1) {
+                throw new AssertionError("endInput(1) must clear failure recorded at ordinal 1");
+            }
+        } finally {
+            CairoException.rethrowCleanupFailure(segment.release(null));
+            Misc.free(segment);
+        }
+    }
+
+    @TestOnly
+    public static void verifyWorkerDriverYieldSignalsOwner(
+            CairoEngine engine,
+            SqlExecutionContext context,
+            AtomicLong clockTicks
+    ) throws Exception {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+        final AtomicInteger morselsRemaining = new AtomicInteger(3);
+        final SegmentInput input = new SegmentInput() {
+            @Override
+            public void beginOpen(BatchOpen open) {
+            }
+
+            @Override
+            public long calculateSize() {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public DriverSource newDriverSource(int driver) {
+                return new DriverSource() {
+                    private boolean isClaimed;
+
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                    }
+
+                    @Override
+                    public boolean canClaimAtOnce(int phase) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean claimNext(int phase, int maxRows) {
+                        if (morselsRemaining.getAndDecrement() > 0) {
+                            isClaimed = true;
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public @Nullable BatchView next() {
+                        if (isClaimed) {
+                            isClaimed = false;
+                            // Advance the clock past SLICE_NANOS so the worker-run driver yields on morsel completion.
+                            clockTicks.addAndGet(QueryTaskGroup.SLICE_NANOS + 1L);
+                        }
+                        return null;
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+                };
+            }
+
+            @Override
+            public @Nullable Throwable release(@Nullable Throwable failure) {
+                return failure;
+            }
+
+            @Override
+            public long reportedSize() {
+                return -1;
+            }
+
+            @Override
+            public void stop() {
+            }
+        };
+        final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(2);
+        stages.add(new ObjList<>());
+        stages.add(new ObjList<>());
+        final SegmentRows segRows = new SegmentRows(input, stages, ChainTraits.ofOperators(new ObjList<>(), 0), new SegmentSpec(), null);
+        final DriverSegment segment = new DriverSegment(engine.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+        final BatchTestHooks hooks = engine.getBatchTestHooks();
+        hooks.setSmallDataShared(true);
+        boolean isOpen = false;
+        try {
+            try (BatchOpen open = new BatchOpen(context)) {
+                segment.beginOpen(open);
+                isOpen = true;
+                open.finish();
+            }
+            segment.openPhasesForTesting();
+            segment.runOnOwner();
+            final BatchDriver workerDriver = segment.getDriver(1);
+            workerDriver.renewTask();
+            workerDriver.getTask().wakeWithoutLaunch();
+            // First morsel claim calls segment.signal() at claim time, then completes and yields because
+            // clockTicks jumped past SLICE_NANOS. Verify Task.run(false) case YIELDED signals progress again.
+            final long versionBefore = segment.getProgressVersionForTesting();
+            if (!workerDriver.getTask().tryRun(false)) {
+                throw new AssertionError("expected worker driver task to run");
+            }
+            final long versionAfter = segment.getProgressVersionForTesting();
+            // Claim emits 1 signal and case YIELDED emits a second signal (delta >= 2).
+            if (versionAfter - versionBefore < 2L) {
+                throw new AssertionError(
+                        "expected worker driver YIELDED to signal owner progress [before="
+                                + versionBefore + ", after=" + versionAfter + ']'
+                );
+            }
+            if (!workerDriver.getTask().isBusy() || workerDriver.getTask().hasEnded()) {
+                throw new AssertionError("expected yielded worker driver to stay READY");
+            }
+        } finally {
+            hooks.setSmallDataShared(false);
+            if (isOpen) {
+                segment.stop();
+                CairoException.rethrowCleanupFailure(segment.release(null));
+            }
+            Misc.free(segment);
+        }
     }
 
     @TestOnly

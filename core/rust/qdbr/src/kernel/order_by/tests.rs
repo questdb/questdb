@@ -163,8 +163,23 @@ impl Query {
         self.columns = (0..count).filter(|_| rng.random()).collect();
         self.has_ids = rng.random_bool(0.3);
         self.locator = rng.random_bool(0.4).then(|| rng.random());
-        if self.locator.is_some() && self.columns.is_empty() {
-            // the order then is that of the locators
+        let has_text_key = self
+            .keys
+            .iter()
+            .any(|&(k, _)| matches!(self.relation.types[k].tag(), tag::VARCHAR | tag::STRING));
+        let is_told_type = |ty: SqlType| {
+            !matches!(
+                ty.tag(),
+                tag::FLOAT | tag::DOUBLE | tag::SYMBOL | tag::LONG128 | tag::VARCHAR | tag::STRING
+            )
+        };
+        let is_told_key = |col: &usize| {
+            self.keys.iter().any(|&(k, _)| k == *col) && is_told_type(self.relation.types[*col])
+        };
+        let is_locator_eligible =
+            self.columns.is_empty() || (!has_text_key && self.columns.iter().all(is_told_key));
+        if self.locator.is_some() && is_locator_eligible {
+            // the order then is that of the locators when every column is told by the keys
             self.has_ids = true;
             self.locator = Some(1 << 40);
         }
@@ -501,6 +516,20 @@ impl Query {
         let rows = self.read(order_by, &batches.allocator(), rng).unwrap();
         for (at, (row, expected)) in rows.iter().zip(self.output(&expected)).enumerate() {
             assert!(*row == expected, "row {at} of {}", self.describe());
+        }
+        let mut locators = vec![0; rows.len()];
+        let mut from = 0;
+        while from < rows.len() {
+            let count = rng.random_range(1..=rows.len() - from);
+            let read = order_by.read_locators(from, &mut locators[from..from + count]);
+            assert_eq!(read.is_ok(), self.locator.is_some());
+            from += count;
+        }
+        if let Some(offset) = self.locator {
+            let expected = expected
+                .iter()
+                .map(|&row| self.id(row).wrapping_add(offset));
+            assert!(locators.into_iter().eq(expected), "{}", self.describe());
         }
     }
 
@@ -1861,4 +1890,553 @@ fn keys_and_shape_allocate_their_lists_alone() {
     let types: Vec<_> = shape.layout.fields().iter().map(|field| field.ty).collect();
     assert_eq!(types, [SqlType::DOUBLE, SqlType::VARCHAR, SqlType::LONG]);
     assert_eq!(shape.fields[..], [0, 1, 2]);
+}
+
+#[test]
+fn read_locators_handles_empty_reversed_and_error_paths() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let shape = Shape {
+        drivers: 1,
+        morsel_rows: 100,
+        batch_rows: 32,
+        has_threads: false,
+    };
+
+    // 1) Empty result (rows.len() == 0): succeeds with locator: Some(...), fails with None.
+    for columns in [vec![], vec![0]] {
+        let empty = Relation::new(vec![SqlType::LONG, SqlType::LONG], vec![], 1, &mut rng);
+        let mut with_locator = Query::new(empty, vec![(0, ASC)], columns.clone());
+        with_locator.locator = Some(17);
+        with_locator.has_ids = true;
+        let op = with_locator.run(shape, &allocator, &mut rng).unwrap();
+        assert_eq!(op.rows(), 0);
+        op.read_locators(0, &mut []).unwrap();
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        assert!(op.read_locators(1, &mut []).is_err());
+        drop(op);
+
+        let empty = Relation::new(vec![SqlType::LONG, SqlType::LONG], vec![], 1, &mut rng);
+        let without_locator = Query::new(empty, vec![(0, ASC)], columns);
+        let op = without_locator.run(shape, &allocator, &mut rng).unwrap();
+        assert_eq!(op.rows(), 0);
+        assert!(op.read_locators(0, &mut []).is_err());
+        drop(op);
+    }
+
+    // 2) Non-empty error paths: Step::Push, out-of-bounds, usize::MAX, Step::Trimmed.
+    {
+        let rows: Vec<Row> = (0..12i64)
+            .map(|i| vec![long((i * 5) % 12), long(i * 100), long(1_000 + i)])
+            .collect();
+        let rel = Relation::new(
+            vec![SqlType::LONG, SqlType::LONG, SqlType::LONG],
+            rows,
+            1,
+            &mut rng,
+        );
+        let mut q = Query::new(rel, vec![(0, ASC)], vec![]);
+        q.locator = Some(77);
+        q.has_ids = true;
+        let mut op = q.operator(1, &allocator).unwrap();
+        q.push_to(&op, shape, &mut rng).unwrap();
+        // Step::Push must fail.
+        assert!(op.read_locators(0, &mut []).is_err());
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        q.complete(&mut op, shape).unwrap();
+        assert_eq!(op.rows(), 12);
+        // Out-of-bounds & overflow checks.
+        assert!(op.read_locators(12, &mut [0]).is_err());
+        assert!(op.read_locators(11, &mut [0; 2]).is_err());
+        assert!(op.read_locators(13, &mut []).is_err());
+        assert!(op.read_locators(usize::MAX, &mut []).is_err());
+        assert!(op.read_locators(usize::MAX, &mut [0]).is_err());
+        // Step::Trimmed must fail.
+        op.trim_idle().unwrap();
+        assert!(op.read_locators(0, &mut []).is_err());
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        drop(op);
+    }
+
+    // 3) Reversed input (`is_reversed == true`) with `locator: Some(...)`, both empty and
+    //    non-empty, with and without payload columns.
+    for columns in [vec![], vec![0, 1]] {
+        let rows: Vec<Row> = (0..25i64)
+            .map(|i| vec![long(100 - i), long(i * 3), long(5_000 + i * 7)])
+            .collect();
+        let rel = Relation::new(
+            vec![SqlType::LONG, SqlType::LONG, SqlType::LONG],
+            rows,
+            1,
+            &mut rng,
+        );
+        let offset = 123u64;
+        let mut q = Query::new(rel, vec![(0, ASC)], columns.clone());
+        q.is_reversed = true;
+        q.locator = Some(offset);
+        q.has_ids = true;
+        let op = q.run(shape, &allocator, &mut rng).unwrap();
+        q.check_order(&op, &mut rng);
+        let expected: Vec<u64> = (0..25u64)
+            .rev()
+            .map(|i| (5_000 + i * 7).wrapping_add(offset))
+            .collect();
+        let mut actual = vec![0u64; 25];
+        op.read_locators(0, &mut []).unwrap();
+        op.read_locators(0, &mut actual[..10]).unwrap();
+        op.read_locators(10, &mut actual[10..]).unwrap();
+        assert_eq!(actual, expected);
+        assert!(op.read_locators(25, &mut [0]).is_err());
+        drop(op);
+
+        // Empty reversed input with locator.
+        let empty = Relation::new(
+            vec![SqlType::LONG, SqlType::LONG, SqlType::LONG],
+            vec![],
+            1,
+            &mut rng,
+        );
+        let mut q = Query::new(empty, vec![(0, ASC)], columns);
+        q.is_reversed = true;
+        q.locator = Some(offset);
+        q.has_ids = true;
+        let op = q.run(shape, &allocator, &mut rng).unwrap();
+        assert_eq!(op.rows(), 0);
+        op.read_locators(0, &mut []).unwrap();
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        drop(op);
+    }
+
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn locator_coexists_with_told_keys_across_types_orders_and_limits() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let shape = Shape {
+        drivers: 3,
+        morsel_rows: 128,
+        batch_rows: 64,
+        has_threads: true,
+    };
+
+    // 1. 1 LONG, 2 LONG, INT + LONG, and composite (LONG told + DOUBLE/SYMBOL non-told) with locator.
+    type ToldCase = (Vec<SqlType>, Vec<(usize, Order)>, Vec<usize>);
+    let told_cases: &[ToldCase] = &[
+        (vec![SqlType::LONG], vec![(0, ASC)], vec![0]),
+        (
+            vec![SqlType::LONG],
+            vec![(0, Order { is_desc: true, nulls_first: Some(true) })],
+            vec![0],
+        ),
+        (
+            vec![SqlType::LONG],
+            vec![(0, Order { is_desc: true, nulls_first: Some(false) })],
+            vec![0],
+        ),
+        (
+            vec![SqlType::LONG, SqlType::LONG],
+            vec![
+                (0, ASC),
+                (1, Order { is_desc: true, nulls_first: Some(true) }),
+            ],
+            vec![0, 1],
+        ),
+        (
+            vec![SqlType::INT, SqlType::LONG],
+            vec![(0, ASC), (1, ASC)],
+            vec![1, 0],
+        ),
+        // Duplicate told key column in output projection.
+        (vec![SqlType::LONG], vec![(0, ASC)], vec![0, 0]),
+        // Composite key: col 0 (LONG, told) + col 1 (DOUBLE, not told); only col 0 projected + locator.
+        (
+            vec![SqlType::LONG, SqlType::DOUBLE],
+            vec![(0, ASC), (1, Order { is_desc: true, nulls_first: None })],
+            vec![0],
+        ),
+        // All other told scalar/wide fixed types individually with locator.
+        (vec![SqlType::BOOLEAN], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::BYTE], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::SHORT], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::CHAR], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::IPV4], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::DATE], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::TIMESTAMP_MICRO], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::TIMESTAMP_NANO], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::UUID], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::LONG256], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::decimal(2, 0)], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::decimal(18, 4)], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::decimal(38, 6)], vec![(0, ASC)], vec![0]),
+        (vec![SqlType::decimal(76, 8)], vec![(0, ASC)], vec![0]),
+    ];
+
+    for (key_types, keys, columns) in told_cases {
+        let mut types = key_types.clone();
+        // Extra payload column not passed in `columns` (fetched via locator in SQL).
+        types.push(SqlType::VARCHAR);
+        // Row id column (last column in Query).
+        types.push(SqlType::LONG);
+        let rows_count = 600usize;
+        let mut lines = Vec::with_capacity(rows_count);
+        for id in 0..rows_count as i64 {
+            let mut row: Row = key_types
+                .iter()
+                .map(|&ty| cell(ty, rng.random_range(0..15), false))
+                .collect();
+            row.push(cell(SqlType::VARCHAR, id as u64, true));
+            row.push(long((id + 1) * 7));
+            lines.push(row);
+        }
+        let relation = Relation::new(types, lines, 1, &mut rng);
+        let mut query = Query::new(relation, keys.clone(), columns.clone());
+        query.locator = Some(1 << 40);
+        query.has_ids = true;
+
+        for (limit, skip_first, skip_last, tie_mask) in [
+            (Limit::NONE, 0, 0, 0u64),
+            (Limit::NONE, 0, 0, u64::MAX),
+            (
+                Limit { rows: 25, is_first: true, is_presorted: false },
+                3,
+                2,
+                0,
+            ),
+            (
+                Limit { rows: 25, is_first: false, is_presorted: false },
+                2,
+                1,
+                0,
+            ),
+        ] {
+            // 32-byte key (LONG256/DECIMAL256) with tie_mask != 0 exceeds MAX_FIXED_BYTES (32 + 8 = 40),
+            // so `Naming::Locator` applies when total key bytes + row_key fit in 32 bytes.
+            let key_bytes: usize = key_types
+                .iter()
+                .map(|ty| ty.fixed_width().unwrap_or(0))
+                .sum();
+            let is_locator_expected = key_bytes + if tie_mask != 0 { 8 } else { 0 } <= 32;
+
+            query.tie_mask = tie_mask;
+            query.limit = limit;
+            query.skip_first = skip_first;
+            query.skip_last = skip_last;
+
+            let tas = TestAllocatorState::new();
+            let order_by = query.run(shape, &tas.allocator(), &mut rng).unwrap();
+            assert_eq!(
+                matches!(order_by.naming, super::Naming::Locator(offset) if offset == 1 << 40),
+                is_locator_expected,
+                "types={key_types:?} tie_mask={tie_mask:#x} limit={limit:?} naming={:?}",
+                order_by.naming
+            );
+            // Read twice to verify cursor.toTop() idempotency on Naming::Locator + told keys.
+            query.check_order(&order_by, &mut rng);
+            query.check_order(&order_by, &mut rng);
+            drop(order_by);
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+}
+
+#[test]
+fn locator_falls_back_when_columns_contain_non_told_keys() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let shape = Shape {
+        drivers: 2,
+        morsel_rows: 100,
+        batch_rows: 50,
+        has_threads: false,
+    };
+
+    // Non-told key types projected in `columns` must NOT pick `Naming::Locator`.
+    for ty in [
+        SqlType::FLOAT,
+        SqlType::DOUBLE,
+        SqlType::SYMBOL,
+        SqlType::VARCHAR,
+        SqlType::STRING,
+        SqlType::LONG128,
+    ] {
+        let mut lines = Vec::with_capacity(200);
+        for id in 0..200i64 {
+            let val = match ty {
+                SqlType::FLOAT if id % 7 == 0 => Some((-0.0f32).to_le_bytes().to_vec()),
+                SqlType::FLOAT if id % 7 == 1 => Some(0.0f32.to_le_bytes().to_vec()),
+                SqlType::DOUBLE if id % 7 == 0 => Some((-0.0f64).to_le_bytes().to_vec()),
+                SqlType::DOUBLE if id % 7 == 1 => Some(0.0f64.to_le_bytes().to_vec()),
+                _ => cell(ty, rng.random_range(0..20), false),
+            };
+            lines.push(vec![val, long(id * 3 + 1)]);
+        }
+        let relation = Relation::new(vec![ty, SqlType::LONG], lines, 1, &mut rng);
+        let mut query = Query::new(relation, vec![(0, ASC)], vec![0]);
+        query.locator = Some(1 << 40);
+        query.has_ids = true;
+        let tas = TestAllocatorState::new();
+        let order_by = query.run(shape, &tas.allocator(), &mut rng).unwrap();
+        assert!(
+            !matches!(order_by.naming, super::Naming::Locator(_)),
+            "non-told type {ty:?} must not use Naming::Locator"
+        );
+        query.check_order(&order_by, &mut rng);
+        drop(order_by);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // Composite key with a text key: even the LONG column is not told (variable-size entry).
+    let lines: Vec<Row> = (0..120i64)
+        .map(|id| {
+            vec![
+                long(id % 11),
+                cell(SqlType::VARCHAR, (id % 17) as u64, false),
+                long(id),
+            ]
+        })
+        .collect();
+    let relation = Relation::new(
+        vec![SqlType::LONG, SqlType::VARCHAR, SqlType::LONG],
+        lines,
+        1,
+        &mut rng,
+    );
+    let mut query = Query::new(relation, vec![(0, ASC), (1, ASC)], vec![0]);
+    query.locator = Some(1 << 40);
+    query.has_ids = true;
+    let tas = TestAllocatorState::new();
+    let order_by = query.run(shape, &tas.allocator(), &mut rng).unwrap();
+    assert!(!matches!(order_by.naming, super::Naming::Locator(_)));
+    query.check_order(&order_by, &mut rng);
+    drop(order_by);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn renew_transitions_between_locator_and_stored_rows() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let shape = Shape {
+        drivers: 2,
+        morsel_rows: 128,
+        batch_rows: 64,
+        has_threads: false,
+    };
+    let lines: Vec<Row> = (0..250i64)
+        .map(|id| {
+            vec![
+                long((id * 37) % 23),
+                cell(SqlType::SYMBOL, (id % 7) as u64, false),
+                long(id * 5 + 3),
+                long(id + 1),
+            ]
+        })
+        .collect();
+    let relation = Relation::new(
+        vec![SqlType::LONG, SqlType::SYMBOL, SqlType::LONG, SqlType::LONG],
+        lines,
+        1,
+        &mut rng,
+    );
+
+    let mut query = Query::new(relation, vec![(0, ASC), (1, ASC)], vec![0]);
+    query.locator = Some(1 << 40);
+    query.has_ids = true;
+    query.knows_symbols = false;
+
+    let tas = TestAllocatorState::new();
+    let mut order_by = query.operator(shape.drivers, &tas.allocator()).unwrap();
+
+    // 1. No LIMIT + growing symbol dict -> ranked fixed entries -> col 0 told -> Naming::Locator.
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    assert!(matches!(order_by.naming, super::Naming::Locator(_)));
+    query.check_order(&order_by, &mut rng);
+
+    // 2. Renew with LIMIT + unknown symbol dict -> unranked variable entries -> Naming::Driver.
+    query.limit = Limit { rows: 20, is_first: true, is_presorted: false };
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert_eq!(order_by.naming, super::Naming::Driver);
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    // 3. Renew with LIMIT + known small static symbol dict -> ranked fixed entries -> Naming::Locator.
+    query.knows_symbols = true;
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert!(matches!(order_by.naming, super::Naming::Locator(_)));
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    // 4. Renew adding a non-key column (col 2) -> must switch away from Naming::Locator.
+    query.columns = vec![0, 2];
+    query.limit = Limit::NONE;
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert_eq!(order_by.naming, super::Naming::Driver);
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    // 5. Renew back to told-only col 0 + locator -> back to Naming::Locator.
+    query.columns = vec![0];
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert!(matches!(order_by.naming, super::Naming::Locator(_)));
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    drop(order_by);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn renew_upgrades_driver_to_locator_with_symbol_key() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let shape = Shape {
+        drivers: 2,
+        morsel_rows: 128,
+        batch_rows: 64,
+        has_threads: false,
+    };
+    // 3 * LONG (24B) + SYMBOL (4B growing):
+    // - Under Naming::Driver (has_ids=true -> +8B row key = 36B > 32B): variable entries.
+    // - Under Naming::Locator (tie_mask=0 -> no row key = 28B <= 32B): fixed entries, cols 0..3 told.
+    let lines: Vec<Row> = (0..200i64)
+        .map(|id| {
+            vec![
+                long((id * 17) % 19),
+                long((id * 29) % 13),
+                long(id * 3),
+                cell(SqlType::SYMBOL, (id % 5) as u64, false),
+                long(id + 1),
+            ]
+        })
+        .collect();
+    let relation = Relation::new(
+        vec![
+            SqlType::LONG,
+            SqlType::LONG,
+            SqlType::LONG,
+            SqlType::SYMBOL,
+            SqlType::LONG,
+        ],
+        lines,
+        1,
+        &mut rng,
+    );
+    let mut query = Query::new(
+        relation,
+        vec![(0, ASC), (1, ASC), (2, ASC), (3, ASC)],
+        vec![0, 1, 2],
+    );
+    query.locator = Some(1 << 40);
+    query.has_ids = true;
+    query.tie_mask = 0;
+    query.knows_symbols = false;
+    query.limit = Limit { rows: 20, is_first: true, is_presorted: false };
+
+    let tas = TestAllocatorState::new();
+    let mut order_by = query.operator(shape.drivers, &tas.allocator()).unwrap();
+
+    // 1. LIMIT + unknown symbol dict -> unranked variable entries -> Naming::Driver.
+    assert_eq!(order_by.naming, super::Naming::Driver);
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    // 2. Renew to Limit::NONE (4B growing ranked symbol) -> must upgrade to Naming::Locator
+    //    even though keys_of(spec, Naming::Driver) would still yield variable entries (36B > 32B).
+    query.limit = Limit::NONE;
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert!(matches!(order_by.naming, super::Naming::Locator(offset) if offset == 1 << 40));
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    // 3. Renew to LIMIT + known small symbol dict (1B rank -> 25B <= 32B) -> stays Naming::Locator.
+    query.limit = Limit { rows: 25, is_first: true, is_presorted: false };
+    query.knows_symbols = true;
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert!(matches!(order_by.naming, super::Naming::Locator(offset) if offset == 1 << 40));
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    // 4. Renew back to LIMIT + unknown symbol dict -> downgrades cleanly to Naming::Driver.
+    query.knows_symbols = false;
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    assert_eq!(order_by.naming, super::Naming::Driver);
+    query.push_to(&order_by, shape, &mut rng).unwrap();
+    query.complete(&mut order_by, shape).unwrap();
+    query.check_order(&order_by, &mut rng);
+
+    drop(order_by);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn locator_with_told_keys_handles_empty_and_single_row() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let shape = Shape {
+        drivers: 2,
+        morsel_rows: 64,
+        batch_rows: 32,
+        has_threads: false,
+    };
+
+    for row_count in [0usize, 1usize] {
+        let lines: Vec<Row> = (0..row_count as i64)
+            .map(|id| {
+                vec![
+                    long(42 + id),
+                    cell(SqlType::VARCHAR, 7, true),
+                    long(100 + id),
+                ]
+            })
+            .collect();
+        let relation = Relation::new(
+            vec![SqlType::LONG, SqlType::VARCHAR, SqlType::LONG],
+            lines,
+            1,
+            &mut rng,
+        );
+        let mut query = Query::new(relation, vec![(0, ASC)], vec![0]);
+        query.locator = Some(1 << 40);
+        query.has_ids = true;
+
+        let tas = TestAllocatorState::new();
+        let order_by = query.run(shape, &tas.allocator(), &mut rng).unwrap();
+        assert!(matches!(order_by.naming, super::Naming::Locator(offset) if offset == 1 << 40));
+        assert_eq!(order_by.rows(), row_count);
+
+        let mut batch = RowBatch::new(&tas.allocator());
+        order_by.read(0, row_count, &mut batch).unwrap();
+        assert_eq!(batch.rows(), row_count);
+        if row_count == 1 {
+            let got = read(batch.columns(), 1);
+            assert_eq!(got, vec![vec![long(42), long((1i64 << 40) + 100)]]);
+        }
+        // Zero-row read at start must also succeed on both 0-row and 1-row results.
+        order_by.read(0, 0, &mut batch).unwrap();
+        assert_eq!(batch.rows(), 0);
+
+        drop(batch);
+        drop(order_by);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
 }

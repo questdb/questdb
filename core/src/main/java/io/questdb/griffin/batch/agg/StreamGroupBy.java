@@ -67,6 +67,8 @@ final class StreamGroupBy implements BatchOperator {
     private boolean isEnded;
     // whether the kernel wants the same input again, as it has more output or rows to read
     private boolean isInputPending;
+    // whether a downstream LIMIT bounds output rows, so early small batches pay off
+    private boolean isLimited;
     // whether all groups of the last morsel that are complete went out
     private boolean isMorselDone;
     // whether the kernel is in a morsel: to it, all those that a driver reads alone are one
@@ -101,7 +103,7 @@ final class StreamGroupBy implements BatchOperator {
         if (isSerial) {
             groups.open(context);
         }
-        isInputPending = isEnded = false;
+        isInputPending = isEnded = isLimited = false;
         groupOutput.open(input);
         // a group goes out in a batch of its own
         rows.open(context.getMemoryTracker(), false);
@@ -118,6 +120,22 @@ final class StreamGroupBy implements BatchOperator {
     public void close() {
         final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(release(null), rows), key);
         CairoException.rethrowCleanupFailure(isSerial ? Misc.freeBestEffort(failure, groups) : failure);
+    }
+
+    @Override
+    public long demand(long outputRows) {
+        if (outputRows != Long.MAX_VALUE) {
+            isLimited = true;
+        }
+        return BatchOperator.super.demand(outputRows);
+    }
+
+    @Override
+    public long enoughRows(long outputRows) {
+        if (outputRows != Long.MAX_VALUE) {
+            isLimited = true;
+        }
+        return Long.MAX_VALUE;
     }
 
     @Override
@@ -167,7 +185,8 @@ final class StreamGroupBy implements BatchOperator {
             description = rows.describe(input);
         }
         final NativeOutputs batch = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
-        isInputPending = publish(NativeStreamGroups.push(handle, groups.getAddress(), description, batch.getAddress()), batch, output);
+        final boolean isFullBatch = !isSerial && !isLimited && !groups.isAlone();
+        isInputPending = publish(NativeStreamGroups.push(handle, groups.getAddress(), description, batch.getAddress(), isFullBatch), batch, output);
         return isInputPending ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
     }
 

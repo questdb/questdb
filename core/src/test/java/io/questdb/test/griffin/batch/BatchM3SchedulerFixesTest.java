@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.FunctionFactoryDescriptor;
@@ -68,7 +69,9 @@ import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
+import io.questdb.griffin.batch.LateRows;
 import io.questdb.griffin.batch.MemoryTurns;
+import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.ProgressWait;
 import io.questdb.griffin.batch.QueryBudget;
 import io.questdb.griffin.batch.ResultBatch;
@@ -81,10 +84,16 @@ import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWaitRegistration;
+import io.questdb.mp.continuation.TimerShards;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -92,7 +101,9 @@ import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -105,10 +116,13 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -1558,8 +1572,9 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
     }
 
     /**
-     * Verifies that {@code BatchDriver.onCapacityReleased()} does not spuriously wake an unmeasured decode-page
-     * waiter while {@code decodePageBytes > 0}, and wakes it once {@code decodePageBytes == 0}.
+     * Verifies that an unmeasured sole-allowed lookup admits when other drivers hold well within half the limit,
+     * blocks when the decode share is saturated, does not wake spuriously on a partial release, and wakes once
+     * capacity frees.
      */
     @Test(timeout = 30_000)
     public void testOnCapacityReleasedGuardsUnmeasuredWaiters() throws Exception {
@@ -1591,21 +1606,30 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 final QueryBudget budget = tracker.getBudget();
                 budget.register(otherHandle);
                 otherRegistered = true;
-                // Other driver holds 2000 bytes (decodePageBytes > 0)
+                final QueryBudget.Handle driverAccount = BatchTestHooks.getDriverPageAccount(driver);
+                // Small measured reservation (2 KB out of 4 MB) must NOT deadlock an unmeasured sole-allowed lookup.
                 Assert.assertTrue("expected head reservation to succeed", budget.reserveDecodePages(otherHandle, 2_000L, true, true, true, null));
-                // Driver parks waiting for unmeasured pages (isMeasured == false)
+                Assert.assertTrue(
+                        "expected unmeasured sole-allowed lookup to admit within decode share",
+                        budget.reserveDecodePages(driverAccount, 1_000L, false, true, false, null)
+                );
+                budget.releaseDecodePages(driverAccount, 1_000L);
+                budget.releaseDecodePages(otherHandle, 2_000L);
+                // Saturate half the limit (2 MB) so the decode share cannot fit an unmeasured reservation.
+                final long halfLimit = limitBytes / 2;
+                Assert.assertTrue("expected head reservation to succeed", budget.reserveDecodePages(otherHandle, halfLimit, true, true, true, null));
                 BatchTestHooks.prepareDriverPageWait(driver, 1_000L, false);
                 Assert.assertFalse(
-                        "expected unmeasured reservation to block while decodePageBytes > 0",
-                        budget.reserveDecodePages(BatchTestHooks.getDriverPageAccount(driver), 1_000L, false, true, false, driver)
+                        "expected unmeasured reservation to block when decode share is full",
+                        budget.reserveDecodePages(driverAccount, 1_000L, false, true, false, driver)
                 );
                 Assert.assertFalse("expected driver parked in IDLE", BatchTestHooks.isDriverTaskBusy(segment, 0));
-                // Partial release: 1500 bytes still held -> unmeasured waiter must not wake spuriously
+                // Partial release: decode share still saturated -> unmeasured waiter must not wake spuriously.
                 budget.releaseDecodePages(otherHandle, 500L);
-                Assert.assertTrue("unmeasured waiter must keep waiting while decodePageBytes > 0", driver.onCapacityReleased());
-                Assert.assertFalse("unmeasured waiter was spuriously woken while decodePageBytes > 0", BatchTestHooks.isDriverTaskBusy(segment, 0));
-                // Full release: decodePageBytes == 0 -> available == Long.MAX_VALUE -> waiter wakes
-                budget.releaseDecodePages(otherHandle, 1_500L);
+                Assert.assertTrue("unmeasured waiter must keep waiting while decode share is full", driver.onCapacityReleased());
+                Assert.assertFalse("unmeasured waiter was spuriously woken while decode share is full", BatchTestHooks.isDriverTaskBusy(segment, 0));
+                // Full release: decodePageBytes == 0 -> waiter wakes.
+                budget.releaseDecodePages(otherHandle, halfLimit - 500L);
                 Assert.assertFalse("unmeasured waiter must wake once decodePageBytes == 0", driver.onCapacityReleased());
                 Assert.assertTrue("unmeasured waiter task was not woken to READY", BatchTestHooks.isDriverTaskBusy(segment, 0));
             } finally {
@@ -1628,6 +1652,106 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 Misc.free(tracker);
             }
         });
+    }
+
+    @Test(timeout = 30_000)
+    public void testDriver0LaunchDeferredWhileOwnerDrivesAndLaunchedOnOwnerLeave() throws Exception {
+        // Use a deterministic constant NanosecondClock so isYieldDue() never flakes under CI load or GC pauses.
+        final DefaultTestCairoConfiguration fixedClockCfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+            @Override
+            public @NotNull NanosecondClock getNanosecondClock() {
+                return () -> 1_000L;
+            }
+        };
+        assertMemoryLeak(() -> {
+            final int workers = 4;
+            final TestWorkerPool pool = new TestWorkerPool("batch-driver0-defer", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                // 200_000 rows exceeds LEAD_ROWS (131_072) so activeDriverCount == workers + 1 == 5 with !isLeading.
+                engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v FROM long_sequence(200_000))", context);
+                context.setQueryEngine(QueryEngine.BATCH);
+                final FiberRuntime runtime = pool.getFiberRuntime();
+                final CountDownLatch held = new CountDownLatch(workers);
+                final CountDownLatch release = new CountDownLatch(1);
+                for (int i = 0; i < workers; i++) {
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected boolean runStep() {
+                            held.countDown();
+                            try {
+                                Assert.assertTrue(release.await(20, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                            return true;
+                        }
+                    }));
+                }
+                Assert.assertTrue(held.await(10, TimeUnit.SECONDS));
+                try {
+                    // Part A: LocalSinks (GROUP BY / sum) -> owner drives driver 0 to DONE directly,
+                    // launching only drivers 1..4 (exactly workers launches, zero launch for driver 0).
+                    try (RecordCursorFactory factory = compiler.compile("SELECT count(*), sum(v) FROM t", context).getRecordCursorFactory()) {
+                        final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(200_000L, cursor.getRecord().getLong(0));
+                            Assert.assertEquals(20_000_100_000L, cursor.getRecord().getLong(1));
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED) - launchesBefore;
+                        Assert.assertEquals("driver 0 must not launch while owner drives it to completion", workers, launches);
+                    }
+
+                    // Part B: OrderedGather -> owner drives driver 0 until first batch yields, then launches driver 0
+                    // onto the worker pool cleanly when leaving it.
+                    try (RecordCursorFactory factory = compiler.compile("SELECT v FROM t WHERE v > 0", context).getRecordCursorFactory()) {
+                        final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1L, cursor.getRecord().getLong(0));
+                            final long launchesAfterFirstBatch = runtime.getLaunchCount(LaunchResult.LAUNCHED) - launchesBefore;
+                            Assert.assertEquals("driver 0 must launch once owner leaves after first batch", workers + 1L, launchesAfterFirstBatch);
+                            release.countDown();
+                            long rows = 1;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(200_000L, rows);
+                        }
+                    }
+                } finally {
+                    release.countDown();
+                }
+            }, fixedClockCfg, LOG);
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testMorselSchedulerBoundedWindowWakeupsAndFastPathFailure() throws Exception {
+        assertOnWorkers(4, (engine, compiler, context) ->
+                BatchTestHooks.verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(engine, context));
+    }
+
+    @Test(timeout = 30_000)
+    public void testWorkerDriverYieldSignalsOwner() throws Exception {
+        final AtomicLong clockTicks = new AtomicLong(1_000L);
+        final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+            @Override
+            public @NotNull NanosecondClock getNanosecondClock() {
+                return clockTicks::get;
+            }
+        };
+        assertMemoryLeak(() -> TestUtils.execute(
+                new TestWorkerPool("batch-yield-signal", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                (engine, compiler, context) -> {
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    BatchTestHooks.verifyWorkerDriverYieldSignalsOwner(engine, context, clockTicks);
+                },
+                cfg,
+                LOG
+        ));
     }
 
     private static DriverSegment findDriverSegment(BatchRecordCursorFactory factory) {
@@ -2110,6 +2234,849 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
             Misc.free(tracker);
             CairoException.rethrowCleanupFailure(cleanup);
         }
+    }
+
+    /**
+     * Verifies that when {@code SegmentInput#canClaimAtOnce} returns {@code true} and fast-path {@code claimNext()}
+     * throws a fault on morsel 2, {@code MorselScheduler.claimOnce()} delivers morsels 0..1 in order, reports the
+     * fault cleanly, wakes all waiting drivers, and leaks nothing.
+     */
+    @Test
+    public void testFastClaimFaultDeliversOrderedErrorAndWakesWaiters() throws Exception {
+        assertOnWorkers(4, (db, compiler, context) -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+            final AtomicInteger nextMorsel = new AtomicInteger();
+            final SegmentInput input = new SegmentInput() {
+                @Override
+                public void beginOpen(BatchOpen open) {
+                    nextMorsel.set(0);
+                }
+
+                @Override
+                public long calculateSize() {
+                    return -1;
+                }
+
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public DriverSource newDriverSource(int driver) {
+                    return new DriverSource() {
+                        private final BufferPool sourcePool = new BufferPool();
+                        private final BatchView view = new BatchView(1, 1, sourcePool);
+                        private int morsel = -1;
+                        private boolean isEmitted;
+
+                        @Override
+                        public void beginOpen(BatchOpen open) {
+                            sourcePool.open(open.getExecutionContext().getMemoryTracker());
+                            view.open(open.getExecutionContext().getMemoryTracker());
+                            morsel = -1;
+                            isEmitted = true;
+                        }
+
+                        @Override
+                        public boolean canClaimAtOnce(int phase) {
+                            return true;
+                        }
+
+                        @Override
+                        public boolean claimNext(int phase, int maxRows) {
+                            final int m = nextMorsel.getAndIncrement();
+                            if (m == 2) {
+                                throw CairoException.nonCritical().put("fast-claim fault");
+                            }
+                            if (m >= 6) {
+                                return false;
+                            }
+                            morsel = m;
+                            isEmitted = false;
+                            return true;
+                        }
+
+                        @Override
+                        public void close() {
+                            CairoException.rethrowCleanupFailure(sourcePool.release(Misc.freeBestEffort(null, view)));
+                        }
+
+                        @Override
+                        public int getBatchRows() {
+                            return 1;
+                        }
+
+                        @Override
+                        public @Nullable BatchView next() {
+                            if (isEmitted) {
+                                return null;
+                            }
+                            isEmitted = true;
+                            writeSingleLong(view, morsel * 10L);
+                            return view;
+                        }
+
+                        @Override
+                        public @Nullable Throwable release(@Nullable Throwable failure) {
+                            return sourcePool.release(view.release(failure));
+                        }
+                    };
+                }
+
+                @Override
+                public @Nullable Throwable release(@Nullable Throwable failure) {
+                    return failure;
+                }
+
+                @Override
+                public long reportedSize() {
+                    return -1;
+                }
+
+                @Override
+                public void stop() {
+                }
+            };
+            final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(4);
+            for (int i = 0; i < 4; i++) {
+                stages.add(new ObjList<>());
+            }
+            final SegmentRows segRows = new SegmentRows(input, stages, BatchTestHooks.emptyChainTraits(), new SegmentSpec(), null);
+            final DriverSegment segment = new DriverSegment(db.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+            final BatchTestHooks hooks = db.getBatchTestHooks();
+            hooks.setSmallDataShared(true);
+            try {
+                try (BatchOpen open = new BatchOpen(context)) {
+                    segment.beginOpen(open);
+                    open.finish();
+                }
+                final IntList seen = new IntList();
+                try {
+                    BatchView batch;
+                    while ((batch = segment.next()) != null) {
+                        for (int r = 0, n = batch.getRowCount(); r < n; r++) {
+                            final ColumnView col = batch.getColumn(0);
+                            seen.add((int) Unsafe.getLong(col.getDataAddress() + ((long) col.physicalRow(r) << 3)));
+                        }
+                    }
+                    Assert.fail("expected fast-claim fault");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "fast-claim fault");
+                }
+                Assert.assertEquals(2, seen.size());
+                Assert.assertEquals(0, seen.getQuick(0));
+                Assert.assertEquals(10, seen.getQuick(1));
+            } finally {
+                hooks.setSmallDataShared(false);
+                segment.stop();
+                final Throwable cleanup = segment.release(null);
+                Misc.free(segment);
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+        });
+    }
+
+    /**
+     * Verifies {@link LateRows#isSolo()} wakes at most one driver to execute the solo late-rows phase and properly
+     * propagates both errors and circuit-breaker cancellation without leaving parked waiters behind.
+     */
+    @Test
+    public void testSoloLateRowsWakesSingleDriverAndPropagatesErrorAndCancel() throws Exception {
+        assertOnWorkers(4, (db, compiler, context) -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+            for (int mode = 0; mode < 3; mode++) {
+                final int runMode = mode; // 0 = normal, 1 = error in claimNext, 2 = cancel during solo phase
+                final AtomicInteger inputMorsels = new AtomicInteger();
+                final AtomicInteger lateClaims = new AtomicInteger();
+                final Set<Integer> soloDrivers = ConcurrentHashMap.newKeySet();
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(db);
+                final SqlExecutionContext runCtx = runMode == 2
+                        ? new SqlExecutionContextImpl(db, 4).with(context.getSecurityContext(), null, null, -1, breaker)
+                        : context;
+                if (runMode == 2) {
+                    ((SqlExecutionContextImpl) runCtx).setQueryEngine(QueryEngine.BATCH);
+                }
+                final SegmentInput input = new SegmentInput() {
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                        inputMorsels.set(0);
+                    }
+
+                    @Override
+                    public long calculateSize() {
+                        return -1;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public DriverSource newDriverSource(int driver) {
+                        return new DriverSource() {
+                            private final BufferPool sourcePool = new BufferPool();
+                            private final BatchView view = new BatchView(1, 1, sourcePool);
+                            private int morsel = -1;
+                            private boolean isEmitted = true;
+
+                            @Override
+                            public void beginOpen(BatchOpen open) {
+                                sourcePool.open(open.getExecutionContext().getMemoryTracker());
+                                view.open(open.getExecutionContext().getMemoryTracker());
+                                morsel = -1;
+                                isEmitted = true;
+                            }
+
+                            @Override
+                            public boolean canClaimAtOnce(int phase) {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean claimNext(int phase, int maxRows) {
+                                final int m = inputMorsels.getAndIncrement();
+                                if (m >= 4) {
+                                    return false;
+                                }
+                                morsel = m;
+                                isEmitted = false;
+                                return true;
+                            }
+
+                            @Override
+                            public void close() {
+                                CairoException.rethrowCleanupFailure(sourcePool.release(Misc.freeBestEffort(null, view)));
+                            }
+
+                            @Override
+                            public int getBatchRows() {
+                                return 1;
+                            }
+
+                            @Override
+                            public @Nullable BatchView next() {
+                                if (isEmitted) {
+                                    return null;
+                                }
+                                isEmitted = true;
+                                writeSingleLong(view, morsel + 1L);
+                                return view;
+                            }
+
+                            @Override
+                            public @Nullable Throwable release(@Nullable Throwable failure) {
+                                return sourcePool.release(view.release(failure));
+                            }
+                        };
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+
+                    @Override
+                    public long reportedSize() {
+                        return -1;
+                    }
+
+                    @Override
+                    public void stop() {
+                    }
+                };
+                final LateRows soloLate = new LateRows() {
+                    @Override
+                    public boolean hasExternalRows() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean isSolo() {
+                        return true;
+                    }
+
+                    @Override
+                    public Reader newReader(int driver) {
+                        return new Reader() {
+                            private boolean isEmitted = true;
+
+                            @Override
+                            public boolean claimNext() {
+                                soloDrivers.add(driver);
+                                if (lateClaims.getAndIncrement() > 0) {
+                                    return false;
+                                }
+                                if (runMode == 1) {
+                                    throw CairoException.nonCritical().put("solo late fault");
+                                }
+                                if (runMode == 2) {
+                                    breaker.cancel();
+                                }
+                                isEmitted = false;
+                                return true;
+                            }
+
+                            @Override
+                            public void close() {
+                            }
+
+                            @Override
+                            public int getEntryStage() {
+                                return 1;
+                            }
+
+                            @Override
+                            public boolean next(BatchView output) {
+                                if (isEmitted) {
+                                    return false;
+                                }
+                                isEmitted = true;
+                                writeSingleLong(output, 999L);
+                                return true;
+                            }
+
+                            @Override
+                            public void open(BatchOpen open) {
+                                isEmitted = true;
+                            }
+
+                            @Override
+                            public @Nullable Throwable release(@Nullable Throwable failure) {
+                                return failure;
+                            }
+                        };
+                    }
+
+                    @Override
+                    public void open(SqlExecutionContext executionContext) {
+                        lateClaims.set(0);
+                    }
+                };
+                final SegmentSpec spec = new SegmentSpec();
+                spec.addLateRows(soloLate, 1, -1);
+                final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(4);
+                for (int i = 0; i < 4; i++) {
+                    final ObjList<BatchOperator> ops = new ObjList<>(1);
+                    ops.add(new BaseSingleColOperator());
+                    stages.add(ops);
+                }
+                final SegmentRows segRows = new SegmentRows(input, stages, BatchTestHooks.emptyChainTraits(), spec, null);
+                final DriverSegment segment = new DriverSegment(db.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+                final BatchTestHooks hooks = db.getBatchTestHooks();
+                hooks.setSmallDataShared(true);
+                try {
+                    try (BatchOpen open = new BatchOpen(runCtx)) {
+                        segment.beginOpen(open);
+                        open.finish();
+                    }
+                    final IntList seen = new IntList();
+                    if (runMode == 0) {
+                        BatchView batch;
+                        while ((batch = segment.next()) != null) {
+                            for (int r = 0, n = batch.getRowCount(); r < n; r++) {
+                                final ColumnView col = batch.getColumn(0);
+                                seen.add((int) Unsafe.getLong(col.getDataAddress() + ((long) col.physicalRow(r) << 3)));
+                            }
+                        }
+                        Assert.assertEquals(5, seen.size());
+                        Assert.assertEquals(999, seen.getQuick(4));
+                        Assert.assertEquals("solo late phase must run on exactly one driver", 1, soloDrivers.size());
+                    } else {
+                        try {
+                            while (segment.next() != null) {
+                                // drain until fault or cancel
+                            }
+                            Assert.fail("expected failure in mode=" + runMode);
+                        } catch (CairoException expected) {
+                            if (runMode == 1) {
+                                TestUtils.assertContains(expected.getFlyweightMessage(), "solo late fault");
+                            } else {
+                                Assert.assertTrue(expected.isInterruption());
+                            }
+                        }
+                        Assert.assertEquals("solo late phase must still enter at most one driver", 1, soloDrivers.size());
+                    }
+                } finally {
+                    hooks.setSmallDataShared(false);
+                    segment.stop();
+                    final Throwable cleanup = segment.release(null);
+                    Misc.free(segment);
+                    if (runMode == 2) {
+                        ((SqlExecutionContextImpl) runCtx).close();
+                    }
+                    CairoException.rethrowCleanupFailure(cleanup);
+                }
+            }
+        });
+    }
+
+    /**
+     * Exercises {@code LocalSinks.finishNext()} parking a driver directly inside its monitor when a round has fewer
+     * remaining parts than drivers and returning {@code Finish.DONE} immediately when the final {@code combine()}
+     * returns 0 parts.
+     */
+    @Test
+    public void testLocalSinksFinishNextParksOnIncompleteRoundAndEndsOnZeroParts() throws Exception {
+        assertOnWorkers(3, (db, compiler, context) -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+            final AtomicInteger nextMorsel = new AtomicInteger();
+            final AtomicInteger combineRound = new AtomicInteger();
+            final AtomicInteger mergedParts = new AtomicInteger();
+            final CountDownLatch part0Entered = new CountDownLatch(1);
+            final CountDownLatch part1Completed = new CountDownLatch(1);
+            final SegmentInput input = new SegmentInput() {
+                @Override
+                public void beginOpen(BatchOpen open) {
+                    nextMorsel.set(0);
+                }
+
+                @Override
+                public long calculateSize() {
+                    return -1;
+                }
+
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public DriverSource newDriverSource(int driver) {
+                    return new DriverSource() {
+                        private final BufferPool sourcePool = new BufferPool();
+                        private final BatchView view = new BatchView(1, 1, sourcePool);
+                        private boolean isEmitted = true;
+
+                        @Override
+                        public void beginOpen(BatchOpen open) {
+                            sourcePool.open(open.getExecutionContext().getMemoryTracker());
+                            view.open(open.getExecutionContext().getMemoryTracker());
+                            isEmitted = true;
+                        }
+
+                        @Override
+                        public boolean canClaimAtOnce(int phase) {
+                            return true;
+                        }
+
+                        @Override
+                        public boolean claimNext(int phase, int maxRows) {
+                            if (nextMorsel.getAndIncrement() >= 6) {
+                                return false;
+                            }
+                            isEmitted = false;
+                            return true;
+                        }
+
+                        @Override
+                        public void close() {
+                            CairoException.rethrowCleanupFailure(sourcePool.release(Misc.freeBestEffort(null, view)));
+                        }
+
+                        @Override
+                        public int getBatchRows() {
+                            return 1;
+                        }
+
+                        @Override
+                        public @Nullable BatchView next() {
+                            if (isEmitted) {
+                                return null;
+                            }
+                            isEmitted = true;
+                            writeSingleLong(view, 1L);
+                            return view;
+                        }
+
+                        @Override
+                        public @Nullable Throwable release(@Nullable Throwable failure) {
+                            return sourcePool.release(view.release(failure));
+                        }
+                    };
+                }
+
+                @Override
+                public @Nullable Throwable release(@Nullable Throwable failure) {
+                    return failure;
+                }
+
+                @Override
+                public long reportedSize() {
+                    return -1;
+                }
+
+                @Override
+                public void stop() {
+                }
+            };
+            final PipelineSink sink = new PipelineSink() {
+                @Override
+                public int combine() {
+                    return combineRound.getAndIncrement() == 0 ? 2 : 0;
+                }
+
+                @Override
+                public boolean merge(int part, int driver) {
+                    if (part == 0) {
+                        part0Entered.countDown();
+                        TestUtils.await(part1Completed);
+                    } else if (part == 1) {
+                        TestUtils.await(part0Entered);
+                        part1Completed.countDown();
+                    }
+                    mergedParts.incrementAndGet();
+                    return true;
+                }
+
+                @Override
+                public void push(int driver, int ordinal, BatchView batch) {
+                }
+            };
+            final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(3);
+            for (int i = 0; i < 3; i++) {
+                stages.add(new ObjList<>());
+            }
+            final SegmentRows segRows = new SegmentRows(input, stages, BatchTestHooks.emptyChainTraits(), new SegmentSpec(), null);
+            final DriverSegment segment = new DriverSegment(db.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, true);
+            final BatchTestHooks hooks = db.getBatchTestHooks();
+            hooks.setSmallDataShared(true);
+            try {
+                try (BatchOpen open = new BatchOpen(context)) {
+                    segment.beginOpen(open);
+                    open.finish();
+                }
+                segment.deliverLocally(sink);
+                Assert.assertNull(segment.next());
+                Assert.assertEquals(2, mergedParts.get());
+                Assert.assertEquals(2, combineRound.get());
+            } finally {
+                hooks.setSmallDataShared(false);
+                segment.stop();
+                final Throwable cleanup = segment.release(null);
+                Misc.free(segment);
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+        });
+    }
+
+    /**
+     * Exercises {@code LeaseDrainer} draining leases under high multi-driver contention inside {@code OrderedGather},
+     * both during full ordered consumption and mid-stream error teardown, verifying exact row order and zero leaks.
+     */
+    @Test
+    public void testLeaseDrainerHighContentionDrainsWithoutStarvationOrLeak() throws Exception {
+        assertOnWorkers(4, (db, compiler, context) -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+            final int morsels = 12;
+            final int batchesPerMorsel = 24;
+            for (boolean isFailingMidStream : new boolean[]{false, true}) {
+                final AtomicInteger claimed = new AtomicInteger();
+                final SegmentInput input = new SegmentInput() {
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                        claimed.set(0);
+                    }
+
+                    @Override
+                    public long calculateSize() {
+                        return -1;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public DriverSource newDriverSource(int driver) {
+                        return new DriverSource() {
+                            private final BufferPool sourcePool = new BufferPool();
+                            private final BatchView view = new BatchView(1, 1, sourcePool);
+                            private int batchIndex;
+                            private int morsel = -1;
+
+                            @Override
+                            public void beginOpen(BatchOpen open) {
+                                sourcePool.open(open.getExecutionContext().getMemoryTracker());
+                                view.open(open.getExecutionContext().getMemoryTracker());
+                                morsel = -1;
+                                batchIndex = batchesPerMorsel;
+                            }
+
+                            @Override
+                            public boolean canClaimAtOnce(int phase) {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean claimNext(int phase, int maxRows) {
+                                final int m = claimed.getAndIncrement();
+                                if (m >= morsels) {
+                                    return false;
+                                }
+                                morsel = m;
+                                batchIndex = 0;
+                                return true;
+                            }
+
+                            @Override
+                            public void close() {
+                                CairoException.rethrowCleanupFailure(sourcePool.release(Misc.freeBestEffort(null, view)));
+                            }
+
+                            @Override
+                            public int getBatchRows() {
+                                return 1;
+                            }
+
+                            @Override
+                            public @Nullable BatchView next() {
+                                if (batchIndex >= batchesPerMorsel) {
+                                    return null;
+                                }
+                                if (isFailingMidStream && morsel == 5 && batchIndex == 10) {
+                                    throw CairoException.nonCritical().put("mid-stream drain fault");
+                                }
+                                writeSingleLong(view, (long) morsel * 1_000L + batchIndex);
+                                batchIndex++;
+                                return view;
+                            }
+
+                            @Override
+                            public @Nullable Throwable release(@Nullable Throwable failure) {
+                                return sourcePool.release(view.release(failure));
+                            }
+                        };
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+
+                    @Override
+                    public long reportedSize() {
+                        return -1;
+                    }
+
+                    @Override
+                    public void stop() {
+                    }
+                };
+                final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(4);
+                for (int i = 0; i < 4; i++) {
+                    stages.add(new ObjList<>());
+                }
+                final SegmentRows segRows = new SegmentRows(input, stages, BatchTestHooks.emptyChainTraits(), new SegmentSpec(), null);
+                final DriverSegment segment = new DriverSegment(db.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+                final BatchTestHooks hooks = db.getBatchTestHooks();
+                hooks.setSmallDataShared(true);
+                try {
+                    try (BatchOpen open = new BatchOpen(context)) {
+                        segment.beginOpen(open);
+                        open.finish();
+                    }
+                    int seen = 0;
+                    if (!isFailingMidStream) {
+                        BatchView batch;
+                        while ((batch = segment.next()) != null) {
+                            for (int r = 0, n = batch.getRowCount(); r < n; r++) {
+                                final long expected = (seen / batchesPerMorsel) * 1_000L + (seen % batchesPerMorsel);
+                                final ColumnView col = batch.getColumn(0);
+                                Assert.assertEquals(expected, Unsafe.getLong(col.getDataAddress() + ((long) col.physicalRow(r) << 3)));
+                                seen++;
+                            }
+                        }
+                        Assert.assertEquals(morsels * batchesPerMorsel, seen);
+                    } else {
+                        try {
+                            BatchView batch;
+                            while ((batch = segment.next()) != null) {
+                                seen += batch.getRowCount();
+                            }
+                            Assert.fail("expected mid-stream drain fault");
+                        } catch (CairoException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "mid-stream drain fault");
+                        }
+                        Assert.assertEquals(5 * batchesPerMorsel + 10, seen);
+                    }
+                } finally {
+                    hooks.setSmallDataShared(false);
+                    segment.stop();
+                    final Throwable cleanup = segment.release(null);
+                    Misc.free(segment);
+                    CairoException.rethrowCleanupFailure(cleanup);
+                }
+            }
+        });
+    }
+
+    /**
+     * Verifies {@link TaskWait#awaitInPlace(TaskWait, long)}, {@link TaskWaitRegistration#takeLocalWakeNanos()},
+     * and {@link ProgressWait} scope cancellation across expiry, progress signals, already-armed guard, stopped
+     * {@link TimerShards}, pinned fiber fallback, and primary/supplemental {@link SuspensionScope} cancellation.
+     */
+    @Test
+    public void testTaskWaitLocalWakeNanosAndProgressWaitScopeCancellation() throws Exception {
+        final TimerShards timers = new TimerShards(1, "test-local-wake", LOG);
+        timers.start();
+        try {
+            final AsyncQueryProgressState progress = new AsyncQueryProgressState();
+            final long v0 = progress.getVersion();
+            final TaskWaitRegistration reg = new TaskWaitRegistration((coord, token) -> progress.register(coord, token, v0));
+
+            // 1. Local wake timeout expires cleanly with REASON_TIMER on OS thread
+            reg.of(timers, MillisecondClockImpl.INSTANCE, 15, null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+            final long localNanos = reg.takeLocalWakeNanos();
+            Assert.assertEquals(15_000_000L, localNanos);
+            final long t0 = System.nanoTime();
+            final int expiredReason = TaskWait.awaitInPlace(reg, localNanos);
+            final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            reg.close();
+            Assert.assertEquals(FiberWaitCoordinator.REASON_TIMER, expiredReason);
+            Assert.assertTrue("expected >= 10ms park, got " + elapsedMs + "ms", elapsedMs >= 10);
+
+            // 2. Progress signal wakes awaitInPlace before timeout with REASON_PROGRESS
+            final long v1 = progress.getVersion();
+            final TaskWaitRegistration signalReg = new TaskWaitRegistration((coord, token) -> progress.register(coord, token, v1));
+            signalReg.of(timers, MillisecondClockImpl.INSTANCE, 2_000, null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+            final long longTimeout = signalReg.takeLocalWakeNanos();
+            Assert.assertEquals(2_000_000_000L, longTimeout);
+            final CountDownLatch armed = new CountDownLatch(1);
+            final Thread waker = new Thread(() -> {
+                TestUtils.await(armed);
+                progress.signalProgress();
+            });
+            waker.start();
+            try {
+                final TaskWaitRegistration armedSignalReg = new TaskWaitRegistration((coord, token) -> {
+                    final boolean ok = progress.register(coord, token, v1);
+                    armed.countDown();
+                    return ok;
+                });
+                armedSignalReg.of(timers, MillisecondClockImpl.INSTANCE, 2_000, null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+                final long wakeNanos = armedSignalReg.takeLocalWakeNanos();
+                final int wokenReason = TaskWait.awaitInPlace(armedSignalReg, wakeNanos);
+                armedSignalReg.close();
+                Assert.assertEquals(FiberWaitCoordinator.REASON_PROGRESS, wokenReason);
+            } finally {
+                waker.join(5_000);
+                signalReg.close();
+            }
+
+            // 3. takeLocalWakeNanos() rejects calling while already armed
+            final long v2 = progress.getVersion();
+            final TaskWaitRegistration armedReg = new TaskWaitRegistration((coord, token) -> progress.register(coord, token, v2));
+            armedReg.of(timers, MillisecondClockImpl.INSTANCE, 50, null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+            armedReg.arm(() -> {
+            });
+            try {
+                armedReg.takeLocalWakeNanos();
+                Assert.fail("expected IllegalStateException when already armed");
+            } catch (IllegalStateException expected) {
+                TestUtils.assertContains(expected.getMessage(), "already armed");
+            } finally {
+                armedReg.close();
+            }
+
+            // 4. Pinned fiber falling back to OS-thread park lazily initializes deadline instead of returning immediately
+            final TestWorkerPool fiberPool = new TestWorkerPool(1, WorkerPoolMode.FIBER_HOST);
+            fiberPool.start(LOG);
+            final FiberRuntime runtime = fiberPool.getFiberRuntime();
+            final CountDownLatch fiberDone = new CountDownLatch(1);
+            final AtomicInteger pinnedReason = new AtomicInteger(-1);
+            final AtomicReference<Throwable> fiberErr = new AtomicReference<>();
+            final AtomicInteger pinnedElapsedMs = new AtomicInteger(-1);
+            try {
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                    @Override
+                    protected boolean runStep() {
+                        try {
+                            final long vf = progress.getVersion();
+                            final TaskWaitRegistration pinnedReg = new TaskWaitRegistration((coord, token) -> progress.register(coord, token, vf));
+                            pinnedReg.of(null, null, 0, null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+                            jdk.internal.vm.Continuation.pin();
+                            try {
+                                final long start = System.nanoTime();
+                                final int r = TaskWait.awaitInPlace(pinnedReg, 20_000_000L);
+                                pinnedElapsedMs.set((int) ((System.nanoTime() - start) / 1_000_000L));
+                                pinnedReason.set(r);
+                            } finally {
+                                jdk.internal.vm.Continuation.unpin();
+                            }
+                            pinnedReg.close();
+                        } catch (Throwable th) {
+                            fiberErr.set(th);
+                        } finally {
+                            fiberDone.countDown();
+                        }
+                        return true;
+                    }
+                }));
+                Assert.assertTrue("pinned fiber task timed out", fiberDone.await(10, TimeUnit.SECONDS));
+                Assert.assertNull(fiberErr.get());
+                Assert.assertEquals(FiberWaitCoordinator.REASON_TIMER, pinnedReason.get());
+                Assert.assertTrue("pinned fiber must honor timeout lazily, elapsed=" + pinnedElapsedMs.get() + "ms", pinnedElapsedMs.get() >= 10);
+            } finally {
+                fiberPool.halt();
+            }
+
+            // 5. Stopped TimerShards: takeLocalWakeNanos() returns 0 leaving timers intact so arm() fires REASON_SHUTDOWN
+            timers.halt();
+            final long v3 = progress.getVersion();
+            final TaskWaitRegistration stoppedReg = new TaskWaitRegistration((coord, token) -> progress.register(coord, token, v3));
+            stoppedReg.of(timers, MillisecondClockImpl.INSTANCE, 50, null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+            Assert.assertEquals(0L, stoppedReg.takeLocalWakeNanos());
+            final int shutdownReason = TaskWait.awaitInPlace(stoppedReg, 0L);
+            stoppedReg.close();
+            Assert.assertEquals(FiberWaitCoordinator.REASON_SHUTDOWN, shutdownReason);
+        } finally {
+            timers.halt();
+        }
+
+        // 6. ProgressWait checks primary & supplemental SuspensionScope cancellation even when progress already changed
+        assertMemoryLeak(() -> {
+            final AsyncQueryProgressState state = new AsyncQueryProgressState();
+            try (ProgressWait wait = new ProgressWait(state)) {
+                wait.of(sqlExecutionContext);
+                final FiberCancellationSignal primary = new FiberCancellationSignal();
+                final FiberCancellationSignal supplemental = new FiberCancellationSignal();
+
+                // Primary cancelled + progress already changed
+                wait.observe();
+                state.signalProgress();
+                primary.cancel();
+                SuspensionScope.enterCancellationSignal(primary, primary.getGeneration());
+                try {
+                    try {
+                        wait.await();
+                        Assert.fail("expected queryCancelled from primary scope signal");
+                    } catch (CairoException expected) {
+                        Assert.assertTrue(expected.isInterruption());
+                    }
+                } finally {
+                    SuspensionScope.enterCancellationSignal(null, CancellationBinding.NO_GENERATION);
+                }
+
+                // Supplemental cancelled + progress already changed
+                wait.observe();
+                state.signalProgress();
+                supplemental.cancel();
+                SuspensionScope.enterSupplementalCancellationSignal(supplemental, supplemental.getGeneration());
+                try {
+                    try {
+                        wait.await();
+                        Assert.fail("expected queryCancelled from supplemental scope signal");
+                    } catch (CairoException expected) {
+                        Assert.assertTrue(expected.isInterruption());
+                    }
+                } finally {
+                    SuspensionScope.enterSupplementalCancellationSignal(null, CancellationBinding.NO_GENERATION);
+                }
+            }
+        });
     }
 
     private static void writeSingleLong(BatchView target, long value) {

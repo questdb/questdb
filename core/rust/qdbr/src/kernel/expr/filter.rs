@@ -44,8 +44,12 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::adaptive::{Adaptive, Traits};
 use crate::kernel::expr::eval::{arg_at, Batch, Evaluator, Memory, SelId, BLENDED_WORK};
+use crate::kernel::expr::input;
+use crate::kernel::expr::keyed;
+use crate::kernel::expr::ops::ranges::{self, BoundSpec, Test};
 use crate::kernel::expr::program::{volatility, Program};
-use crate::kernel::expr::registry::{Op, Scope};
+use crate::kernel::expr::registers;
+use crate::kernel::expr::registry::{Cx, Op, Scope};
 use crate::kernel::expr::rows;
 use crate::kernel::expr::state::Known;
 use crate::kernel::expr::types::SqlType;
@@ -62,6 +66,20 @@ const PROBED_ROWS: usize = 64;
 const FEW: usize = 4;
 /// The conjuncts that a set of them can name, and that change places.
 const MAX_NAMED: usize = u64::BITS as usize;
+/// Maximum range bounds merged into one column range test (stack-allocated, zero heap allocs).
+const MAX_MERGED_GROUP: usize = 8;
+
+/// A single-column range bound that can merge with other bounds on the same column within a
+/// movable segment.
+#[derive(Copy, Clone)]
+struct RangeBound {
+    spec: BoundSpec,
+    column: u32,
+    column_instr: u16,
+    shared_instr: u16,
+    /// Bitmask of conjunct places in the mergeable group (>= 2 bits set), or `0` when ungrouped.
+    group_mask: u64,
+}
 
 /// A conjunct of a filter.
 #[derive(Copy, Clone)]
@@ -77,6 +95,7 @@ pub struct Conjunct {
     pub is_volatile: bool,
     /// The column that alone decides what the conjunct is for a row, and its type.
     pub column: Option<(u32, SqlType)>,
+    bound: Option<RangeBound>,
 }
 
 impl Claim for Conjunct {}
@@ -417,16 +436,20 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
         |at| {
             let instr = program.instr(at as usize)?;
             let Reads { is_volatile, column } = Reads::of(program, at, allocator)?;
+            let traits = Traits {
+                is_movable: index < MAX_NAMED && !is_volatile && !instr.can_fail,
+                is_narrowing: is_volatile || instr.can_fail || instr.work > BLENDED_WORK,
+            };
+            let place = conjuncts.len();
+            let bound = detect_bound(program, place, at, traits)?;
             conjuncts.push(Conjunct {
                 instr: at,
                 index,
-                traits: Traits {
-                    is_movable: index < MAX_NAMED && !is_volatile && !instr.can_fail,
-                    is_narrowing: is_volatile || instr.can_fail || instr.work > BLENDED_WORK,
-                },
+                traits,
                 can_fail: instr.can_fail,
                 is_volatile,
                 column,
+                bound,
             })?;
             for_each_conjunct(
                 program,
@@ -440,7 +463,104 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
             )
         },
     )?;
+    group_bounds(&mut conjuncts);
     Ok(conjuncts)
+}
+
+/// Recognizes a movable single-column range bound whose shared operand is already held.
+fn detect_bound(
+    program: &Program,
+    place: usize,
+    instr_at: u16,
+    traits: Traits,
+) -> KernelResult<Option<RangeBound>> {
+    if place >= MAX_NAMED || !traits.is_movable {
+        return Ok(None);
+    }
+    let instr = program.instr(instr_at as usize)?;
+    if instr.site.is_some() {
+        return Ok(None);
+    }
+    let Op::Kernel(kernel) = instr.op else {
+        return Ok(None);
+    };
+    let Some(spec) = ranges::bound_spec(kernel.run) else {
+        return Ok(None);
+    };
+    if spec.test == Test::NotEqual {
+        return Ok(None);
+    }
+    let args = program.args(instr);
+    if args.len() != 2 {
+        return Ok(None);
+    }
+    let column_instr = args[spec.column];
+    let shared_instr = args[1 - spec.column];
+    let Op::Column { index: column } = program.instr(column_instr as usize)?.op else {
+        return Ok(None);
+    };
+    if !program.instr(shared_instr as usize)?.is_held {
+        return Ok(None);
+    }
+    Ok(Some(RangeBound {
+        spec,
+        column,
+        column_instr,
+        shared_instr,
+        group_mask: 0,
+    }))
+}
+
+/// Groups mergeable bounds on the same column and stored type within each contiguous movable
+/// segment (never crossing an immovable barrier such as a fallible or volatile predicate).
+fn group_bounds(conjuncts: &mut [Conjunct]) {
+    let mut start = 0;
+    while start < conjuncts.len() {
+        if !conjuncts[start].traits.is_movable {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < conjuncts.len() && conjuncts[end].traits.is_movable {
+            end += 1;
+        }
+        for i in start..end {
+            let Some(first) = conjuncts[i].bound else {
+                continue;
+            };
+            if first.group_mask != 0 {
+                continue;
+            }
+            let mut members = [0usize; MAX_MERGED_GROUP];
+            let mut count = 0;
+            for (j, conjunct) in conjuncts.iter().enumerate().take(end).skip(i) {
+                if let Some(other) = conjunct.bound {
+                    if other.group_mask == 0
+                        && other.column == first.column
+                        && other.spec.stored() == first.spec.stored()
+                    {
+                        members[count] = j;
+                        count += 1;
+                        if count == MAX_MERGED_GROUP {
+                            break;
+                        }
+                    }
+                }
+            }
+            if count >= 2 {
+                let mut mask = 0u64;
+                for &m in &members[..count] {
+                    mask |= 1u64 << m;
+                }
+                for &m in &members[..count] {
+                    if let Some(bound) = &mut conjuncts[m].bound {
+                        bound.group_mask = mask;
+                    }
+                }
+            }
+        }
+        start = end;
+    }
 }
 
 /// Writes what conjunct `at` of the program of `batch` is for each of its rows to `target`.
@@ -507,15 +627,21 @@ pub unsafe fn select(
     // a cell with an error makes the conjuncts fail that read it, and each row
     // raises the error of the first of them
     let is_written_order = batch.has_input_errors();
-    let skipped = if proven == 0 {
+    let proven_mask = if proven == 0 {
         0
     } else {
         let places = (0..).zip(conjuncts);
-        places.fold(0, |skipped, (at, conjunct)| {
+        places.fold(0u64, |mask, (at, conjunct)| {
             let is_proven = is_proven(proven, conjunct) as u64;
-            skipped | is_proven.checked_shl(at).unwrap_or(0)
+            mask | is_proven.checked_shl(at).unwrap_or(0)
         })
     };
+    let (merged_leaders, merged_followers) = if is_written_order {
+        (0, 0)
+    } else {
+        active_bound_groups(conjuncts, batch, proven_mask)
+    };
+    let skipped = proven_mask | merged_followers;
     let timed = if is_written_order || rows == 0 {
         None
     } else {
@@ -546,6 +672,10 @@ pub unsafe fn select(
         if is_proven(proven, conjunct) {
             continue;
         }
+        let bit = 1u64.checked_shl(at as u32).unwrap_or(0);
+        if merged_followers & bit != 0 {
+            continue;
+        }
         let instr = conjunct.instr;
         let is_narrowing = conjunct.traits.is_narrowing || batch.is_fallible(instr);
         if !matches!(kept, Kept::All) && is_narrowing {
@@ -560,17 +690,93 @@ pub unsafe fn select(
                     let unreached = timed
                         .filter(|&timed| timed >= place)
                         .and_then(|timed| adaptive.order().get(timed))
-                        .and_then(|&at| conjuncts.get(at as usize));
-                    if let Some(conjunct) = unreached {
+                        .copied()
+                        .and_then(|at| {
+                            let at = at as usize;
+                            conjuncts.get(at).map(|c| (at, c))
+                        });
+                    if let Some((unreached_at, conjunct)) = unreached {
                         let probed = evaluator.head(before, rows, PROBED_ROWS)?;
-                        // SAFETY: forwarded to the caller.
-                        let sample =
-                            unsafe { time(evaluator, conjunct.instr, probed, batch, memory) }?;
+                        let unreached_bit = 1u64.checked_shl(unreached_at as u32).unwrap_or(0);
+                        let members = if merged_leaders & unreached_bit != 0 {
+                            conjunct
+                                .bound
+                                .map(|b| unreached_bit | (b.group_mask & merged_followers))
+                        } else {
+                            None
+                        };
+                        let sample = match members {
+                            Some(members) => {
+                                // SAFETY: forwarded to the caller.
+                                unsafe {
+                                    time_merged(
+                                        conjuncts, members, probed, evaluator, batch, memory,
+                                    )
+                                }?
+                            }
+                            None => {
+                                // SAFETY: forwarded to the caller.
+                                unsafe { time(evaluator, conjunct.instr, probed, batch, memory) }?
+                            }
+                        };
                         adaptive.record(sample.rows, sample.kept, sample.nanos);
                     }
                 }
                 return Ok(0);
             }
+        }
+        if merged_leaders & bit != 0 {
+            let group_mask = conjunct.bound.map_or(0, |b| b.group_mask);
+            let members = bit | (group_mask & merged_followers);
+            let start = (timed == Some(place)).then(Instant::now);
+            // SAFETY: forwarded to the caller.
+            let merged_out =
+                unsafe { evaluate_merged(conjuncts, members, sel, evaluator, batch, memory) }?;
+            match merged_out {
+                Some(out_instr) => {
+                    if let Some(start) = start {
+                        let nanos = start.elapsed().as_nanos() as u64;
+                        sample = Some(Sample {
+                            rows: evaluator.sel(sel, rows)?.len(),
+                            kept: evaluator.count(sel, rows, memory.vector(out_instr)?)?,
+                            nanos,
+                        });
+                    }
+                    merge_into_kept(
+                        evaluator.tier(),
+                        rows,
+                        out_instr,
+                        &mut kept,
+                        &mut merged,
+                        memory,
+                    )?;
+                }
+                None => {
+                    // Fallback when a runtime bound cannot fold (e.g. `DOUBLE >= NaN`).
+                    // SAFETY: forwarded to the caller.
+                    let (member_instrs, member_count) = unsafe {
+                        evaluate_merged_fallback(conjuncts, members, sel, evaluator, batch, memory)
+                    }?;
+                    if let Some(start) = start {
+                        let nanos = start.elapsed().as_nanos() as u64;
+                        let sel_rows = evaluator.sel(sel, rows)?;
+                        let kept_rows =
+                            count_all_true(sel_rows, &member_instrs[..member_count], rows, memory)?;
+                        sample = Some(Sample { rows: sel_rows.len(), kept: kept_rows, nanos });
+                    }
+                    for &member_instr in &member_instrs[..member_count] {
+                        merge_into_kept(
+                            evaluator.tier(),
+                            rows,
+                            member_instr,
+                            &mut kept,
+                            &mut merged,
+                            memory,
+                        )?;
+                    }
+                }
+            }
+            continue;
         }
         if timed == Some(place) {
             // SAFETY: forwarded to the caller.
@@ -579,19 +785,14 @@ pub unsafe fn select(
             // SAFETY: forwarded to the caller.
             unsafe { evaluator.evaluate_on(instr, sel, batch, memory) }?;
         }
-        let [first, second] = &mut merged;
-        let (left, out, to) = match kept {
-            Kept::All => {
-                kept = Kept::Instr(instr);
-                continue;
-            }
-            Kept::Instr(left) => (memory.vector(left)?, first, 0),
-            Kept::Merged(0) => (&*first, second, 1),
-            Kept::Merged(_) => (&*second, first, 0),
-        };
-        let right = memory.vector(instr)?;
-        rows::logic(evaluator.tier(), true, rows, left, right, out)?;
-        kept = Kept::Merged(to);
+        merge_into_kept(
+            evaluator.tier(),
+            rows,
+            instr,
+            &mut kept,
+            &mut merged,
+            memory,
+        )?;
     }
     if let Some(sample) = sample {
         adaptive.record(sample.rows, sample.kept, sample.nanos);
@@ -655,6 +856,225 @@ unsafe fn time(
         kept: evaluator.count(sel, batch.rows, memory.vector(instr)?)?,
         nanos,
     })
+}
+
+/// Computes `(merged_leaders, merged_followers)` bitmasks for the current batch after removing
+/// already-proven conjuncts and any conjunct with a ready dictionary lookup table.
+fn active_bound_groups(conjuncts: &[Conjunct], batch: &Batch, proven_mask: u64) -> (u64, u64) {
+    let mut leaders = 0u64;
+    let mut followers = 0u64;
+    let mut visited = 0u64;
+    for (at, c) in conjuncts.iter().enumerate() {
+        let Some(bound) = c.bound else {
+            continue;
+        };
+        if bound.group_mask == 0 || (visited & (1u64 << at)) != 0 {
+            continue;
+        }
+        visited |= bound.group_mask;
+        let mut active = bound.group_mask & !proven_mask;
+        if let (Some(tables), Some(sites), Some(desc)) = (
+            batch.dict_keyed,
+            batch.program.found_dict_sites(),
+            batch.columns.get(bound.column as usize),
+        ) {
+            if desc.layout == input::layout::DICT {
+                let mut bits = active;
+                while bits != 0 {
+                    let m = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let Some(member) = conjuncts.get(m) {
+                        let has_ready_dict = sites
+                            .of_instr(member.instr)
+                            .and_then(|(index, _)| keyed::dict_ready(tables, index))
+                            .is_some_and(|table| table.matches_desc(desc));
+                        if has_ready_dict {
+                            active &= !(1u64 << m);
+                        }
+                    }
+                }
+            }
+        }
+        if active.count_ones() >= 2 {
+            let leader = active.trailing_zeros();
+            leaders |= 1u64 << leader;
+            followers |= active & !(1u64 << leader);
+        }
+    }
+    (leaders, followers)
+}
+
+/// Counts rows in `sel` where every BOOLEAN instruction in `instrs` holds (`== 1`), measuring
+/// a fallback merged group's own selectivity without mixing in earlier conjuncts from `kept`.
+fn count_all_true(sel: Sel, instrs: &[u16], rows: usize, memory: &Memory) -> KernelResult<usize> {
+    let mut views = [None; MAX_MERGED_GROUP];
+    for (slot, &instr) in views.iter_mut().zip(instrs) {
+        *slot = Some(memory.vector(instr)?.per_row::<u8>(rows)?);
+    }
+    let active = &views[..instrs.len()];
+    let mut count = 0usize;
+    sel.for_each(|row| {
+        if active.iter().all(|v| v.is_some_and(|v| v.at(row) == 1)) {
+            count += 1;
+        }
+    });
+    Ok(count)
+}
+
+/// Merges the BOOLEAN vector of `instr` into `kept`.
+fn merge_into_kept(
+    tier: Tier,
+    rows: usize,
+    instr: u16,
+    kept: &mut Kept,
+    merged: &mut [Vector; 2],
+    memory: &Memory,
+) -> KernelResult<()> {
+    let [first, second] = merged;
+    let (left, out, to) = match *kept {
+        Kept::All => {
+            *kept = Kept::Instr(instr);
+            return Ok(());
+        }
+        Kept::Instr(left) => (memory.vector(left)?, first, 0),
+        Kept::Merged(0) => (&*first, second, 1),
+        Kept::Merged(_) => (&*second, first, 0),
+    };
+    let right = memory.vector(instr)?;
+    rows::logic(tier, true, rows, left, right, out)?;
+    *kept = Kept::Merged(to);
+    Ok(())
+}
+
+/// Evaluates all bounds in `members` (same column and stored type) in one range test, writing
+/// the BOOLEAN result into the pinned register of the highest-numbered member instruction.
+/// Returns `Ok(None)` when a runtime bound cannot fold into a single range (e.g. `DOUBLE >= NaN`).
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+unsafe fn evaluate_merged(
+    conjuncts: &[Conjunct],
+    members: u64,
+    sel: SelId,
+    evaluator: &mut Evaluator,
+    batch: &Batch,
+    memory: &mut Memory,
+) -> KernelResult<Option<u16>> {
+    let mut specs = [None; MAX_MERGED_GROUP];
+    let mut count = 0usize;
+    let mut col_instr = 0u16;
+    let mut out_instr = 0u16;
+    let mut stored = None;
+    let mut bits = members;
+    while bits != 0 {
+        let m = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let c = conjunct(conjuncts, m)?;
+        let bound = c
+            .bound
+            .ok_or_else(|| KernelError::invalid("merged conjunct has no range bound"))?;
+        if count == 0 {
+            col_instr = bound.column_instr;
+            stored = Some(bound.spec.stored());
+        }
+        out_instr = out_instr.max(c.instr);
+        specs[count] = Some((bound.spec, bound.shared_instr));
+        count += 1;
+    }
+    let stored = stored.ok_or_else(|| KernelError::invalid("empty merged bound group"))?;
+    // Load the column once for the whole group; every `shared_instr` is already held.
+    // SAFETY: forwarded to the caller.
+    unsafe { evaluator.evaluate_on(col_instr, sel, batch, memory) }?;
+    let Memory { registers, texts, failures, .. } = memory;
+    let sel_rows = evaluator.sel(sel, batch.rows)?;
+    let cx = Cx {
+        tier: evaluator.tier(),
+        rows: batch.rows,
+        sel: sel_rows,
+        failures,
+        ty: SqlType::BOOLEAN,
+        imms: &[],
+        services: batch.services,
+        texts: Some(texts),
+    };
+    let (before, out) = registers::split_at(&mut registers.vectors, out_instr)?;
+    let column = registers::vector(before, col_instr)?;
+    let first_spec = specs[0]
+        .ok_or_else(|| KernelError::invalid("empty merged bound group"))?
+        .0;
+    let mut bounds_buf = [(first_spec, column); MAX_MERGED_GROUP];
+    for (slot, entry) in bounds_buf.iter_mut().zip(specs[..count].iter()) {
+        let (spec, shared_instr) = entry.ok_or_else(|| KernelError::invalid("missing bound"))?;
+        *slot = (spec, registers::vector(before, shared_instr)?);
+    }
+    out.begin_write();
+    if ranges::test_merged(&cx, column, stored, &bounds_buf[..count], out)? {
+        Ok(Some(out_instr))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Evaluates each conjunct in `members` individually as a fallback when a runtime bound cannot
+/// fold into one range, returning `(member_instrs, member_count)`.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+unsafe fn evaluate_merged_fallback(
+    conjuncts: &[Conjunct],
+    members: u64,
+    sel: SelId,
+    evaluator: &mut Evaluator,
+    batch: &Batch,
+    memory: &mut Memory,
+) -> KernelResult<([u16; MAX_MERGED_GROUP], usize)> {
+    let mut member_instrs = [0u16; MAX_MERGED_GROUP];
+    let mut member_count = 0usize;
+    let mut bits = members;
+    while bits != 0 {
+        let m = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let member_instr = conjunct(conjuncts, m)?.instr;
+        // SAFETY: forwarded to the caller.
+        unsafe { evaluator.evaluate_on(member_instr, sel, batch, memory) }?;
+        member_instrs[member_count] = member_instr;
+        member_count += 1;
+    }
+    Ok((member_instrs, member_count))
+}
+
+/// Times a merged group on `sel`, falling back to evaluating every member individually when a
+/// runtime bound cannot fold.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+unsafe fn time_merged(
+    conjuncts: &[Conjunct],
+    members: u64,
+    sel: SelId,
+    evaluator: &mut Evaluator,
+    batch: &Batch,
+    memory: &mut Memory,
+) -> KernelResult<Sample> {
+    let start = Instant::now();
+    // SAFETY: forwarded to the caller.
+    if let Some(out_instr) =
+        unsafe { evaluate_merged(conjuncts, members, sel, evaluator, batch, memory) }?
+    {
+        let nanos = start.elapsed().as_nanos() as u64;
+        return Ok(Sample {
+            rows: evaluator.sel(sel, batch.rows)?.len(),
+            kept: evaluator.count(sel, batch.rows, memory.vector(out_instr)?)?,
+            nanos,
+        });
+    }
+    // SAFETY: forwarded to the caller.
+    let (member_instrs, member_count) =
+        unsafe { evaluate_merged_fallback(conjuncts, members, sel, evaluator, batch, memory) }?;
+    let nanos = start.elapsed().as_nanos() as u64;
+    let sel_rows = evaluator.sel(sel, batch.rows)?;
+    let kept = count_all_true(sel_rows, &member_instrs[..member_count], batch.rows, memory)?;
+    Ok(Sample { rows: sel_rows.len(), kept, nanos })
 }
 
 /// Whether every operand of the ANDs in `conjunct` is in `proven`.

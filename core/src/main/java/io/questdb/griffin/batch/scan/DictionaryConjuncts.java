@@ -432,7 +432,15 @@ public final class DictionaryConjuncts {
             }
             final long decompressedPages = progress.getDecompressedPageCount();
             final boolean ok = isRfMode
-                    ? resolver.filterByDictionariesRf(frame.getParquetDecoder(), filter, consumedColumns, frame.getParquetRowGroup(), rowLo, rowHi, progress)
+                    ? resolver.filterByDictionariesRf(
+                            frame.getParquetDecoder(),
+                            filter,
+                            consumedColumns,
+                            frame.getParquetRowGroup(),
+                            frame.toRowGroupRow(rowLo),
+                            frame.toRowGroupRow(rowHi),
+                            progress
+                    )
                     : predicate.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress);
             if (!ok) {
                 return false;

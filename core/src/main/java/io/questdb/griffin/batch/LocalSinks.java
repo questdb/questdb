@@ -97,6 +97,11 @@ final class LocalSinks extends SegmentDelivery.Headless {
         driverParts.setQuick(index, CLAIMING);
         synchronized (this) {
             if (++completedParts < partCount) {
+                if (nextPart == partCount) {
+                    driver.park();
+                    waitingDrivers.add(driver);
+                    return Finish.PARKED;
+                }
                 return Finish.CALL_AGAIN;
             }
         }
@@ -112,7 +117,7 @@ final class LocalSinks extends SegmentDelivery.Headless {
             leave(planner);
         }
         beginRound(parts);
-        return Finish.CALL_AGAIN;
+        return parts == 0 ? Finish.DONE : Finish.CALL_AGAIN;
     }
 
     @Override
@@ -210,14 +215,15 @@ final class LocalSinks extends SegmentDelivery.Headless {
     }
 
     /**
-     * Whether a morsel failed whose rows the sink needs. The scheduler forgets the failure of any other.
+     * Whether a morsel failed whose rows the sink needs, or failed with a non-row error (such as OOM or a defect).
+     * The scheduler forgets only row-level failures of unneeded morsels.
      */
     private boolean hasFailed() {
         final int failed = scheduler.getFailedMorsel();
         if (failed < 0) {
             return false;
         }
-        if (sink == null || sink.needsMorsel(failed)) {
+        if (sink == null || !scheduler.isErrorForgettable() || sink.needsMorsel(failed)) {
             return true;
         }
         scheduler.endInput(failed);

@@ -65,6 +65,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     // the outputs of the stages, which the chain writes through unless a driver publishes its batches to leases
     final ObjList<BatchView> outputs;
     final ObjList<BatchView> pendingInputs;
+    // the NativeRun chosen when each pending input arrived at its stage, or null when running apart (lockstep with resumableStages/pendingInputs)
+    final ObjList<@Nullable NativeRun> pendingRuns;
     final IntStack resumableStages = new IntStack();
     public final BatchSource source;
     private final boolean hasLimit;
@@ -130,25 +132,20 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     // the stages that go on after the error of a row in this execution, see BatchOperator#resumeAfterErrors, or null
     // before the first one
     private @Nullable IntHashSet resumingStages;
-    // the first stages, up to this one, whose run waits for an input that is worth it, see nextInput, or 0
-    private int waitingRun;
-    // the source gave a batch while the run waited
+    // the source gave a batch in this execution
     private boolean hasReadBatch;
     // the consumer of the chain keeps its output batches, see BatchPipeline#retainOutput
     private boolean isOutputRetained;
     // the pool of the stage outputs a later stage or the consumer retains, see BatchOperator#retainsInput
     private @Nullable BufferPool outputPool;
-    // the long batches of the source for a first stage that takes them part by part, or null before the first one
-    private @Nullable SlicedInput longInput;
+    // per-stage slicers for long batches (> BATCH_ROW_COUNT) entering stages that do not read long batches, lazily allocated
+    private @Nullable ObjList<@Nullable SlicedInput> longInputs;
     // the rows that the chain put out in the execution
     private long rowsOut;
-    // the stages of a run that failed, which take the rest of the batch of the source one by one, or none
-    private int apartHi;
-    private int apartLo;
     // by stage: the run that starts there, without steps while the execution has none there, or null
     private final ObjList<NativeRun> runs = new ObjList<>(0);
-    // by stage (lo > 0): exclusive end of a deferred NativeRun waiting for rows to reach that stage, or 0
-    private final IntList pendingRuns = new IntList(0);
+    // by stage: exclusive end of the contiguous native stretch starting at this stage (or 0 when not eligible to fuse)
+    private final IntList nativeRunEnds = new IntList(0);
 
     /**
      * The chain of {@code operators} over {@code source}, of which it owns the first {@code ownedCount}, writing
@@ -167,6 +164,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         // see poolRetainedOutputs()
         outputs.setPos(ownsOutputs ? n : 0);
         this.pendingInputs = new ObjList<>(n);
+        this.pendingRuns = new ObjList<>(n);
         this.slicedInputs = new ObjList<>(n);
         int limitStage = -1;
         int multiplyingStage = -1;
@@ -218,8 +216,20 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         return false;
     }
 
-    boolean hasNoStages() {
+    public boolean hasNoStages() {
         return operators.size() == 0;
+    }
+
+    /**
+     * Returns whether {@link #pendingInputs} currently holds {@code target} waiting for a stage to drain it.
+     */
+    public boolean hasPendingInput(BatchView target) {
+        for (int i = 0, n = pendingInputs.size(); i < n; i++) {
+            if (pendingInputs.getQuick(i) == target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int getFrameColumnIndex(int columnIndex) {
@@ -267,6 +277,14 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 slicedInput.readEvidence(sink);
             }
         }
+        if (longInputs != null) {
+            for (int i = 0, n = longInputs.size(); i < n; i++) {
+                final SlicedInput longInput = longInputs.getQuick(i);
+                if (longInput != null) {
+                    longInput.readEvidence(sink);
+                }
+            }
+        }
     }
 
     /**
@@ -304,6 +322,14 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             final SlicedInput slicedInput = slicedInputs.getQuick(i);
             if (slicedInput != null) {
                 slicedInput.open();
+            }
+        }
+        if (longInputs != null) {
+            for (int i = 0, n = longInputs.size(); i < n; i++) {
+                final SlicedInput longInput = longInputs.getQuick(i);
+                if (longInput != null) {
+                    longInput.open();
+                }
             }
         }
         for (int i = 0, n = runs.size(); i < n; i++) {
@@ -355,6 +381,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
      */
     final void beginRuns() {
         assert executionContext != null;
+        nativeRunEnds.clear();
         if (finishStage >= 0 || meter != null || pendingInjection != null
                 || executionContext.getCairoEngine().getBatchTestHooks().isStageRunDeclined()) {
             return;
@@ -366,10 +393,15 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             while (hi < count && operators.getQuick(hi).isNative()) {
                 hi++;
             }
-            if (lo == 0) {
-                waitingRun = hi;
-            } else if (hi - lo > 1) {
-                recordPendingRun(lo, hi, count);
+            if (hi > lo && (lo == 0 || hi - lo > 1)) {
+                if (nativeRunEnds.size() == 0) {
+                    nativeRunEnds.setAll(count, 0);
+                }
+                for (int k = lo; k < hi; k++) {
+                    if (k == 0 || hi - k > 1) {
+                        nativeRunEnds.setQuick(k, hi);
+                    }
+                }
             }
         }
     }
@@ -480,8 +512,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         }
         executionContext = null;
         meter = null;
-        waitingRun = 0;
-        pendingRuns.clear();
+        nativeRunEnds.clear();
         hasReadBatch = false;
         isOpeningOutputs = false;
         openingOperator = null;
@@ -518,7 +549,6 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
      * The next batch of the source, or null at its end.
      */
     final @Nullable BatchView nextInput() {
-        apartLo = apartHi = 0;
         propagatedInput = null;
         final BatchView batch;
         if (meter == null) {
@@ -584,13 +614,14 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             @Nullable BatchView input,
             ObjList<BatchView> stageOutputs,
             int stageCount,
-            boolean isResumed
+            boolean isResumed,
+            @Nullable NativeRun resumedRun
     ) {
         if (input != null && input.getRowError() != null) {
             return passError(input);
         }
         try {
-            return runStages(stage, input, stageOutputs, stageCount, isResumed);
+            return runStages(stage, input, stageOutputs, stageCount, isResumed, resumedRun);
         } catch (QueryPendingException pending) {
             throw pending;
         } catch (RuntimeException e) {
@@ -607,12 +638,18 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             injectPending(stageCount);
             sink.accept(output);
         } catch (QueryPendingException pending) {
-            resumableStages.push(stageCount);
-            pendingInputs.add(output);
+            pushResumable(stageCount, output, null);
             throw pending;
         }
         addOutput(output.getRowCount());
         return true;
+    }
+
+    final void pushResumable(int stage, BatchView input, @Nullable NativeRun run) {
+        resumableStages.push(stage);
+        pendingInputs.add(input);
+        pendingRuns.add(run);
+        assert resumableStages.size() == pendingInputs.size() && pendingInputs.size() == pendingRuns.size();
     }
 
     final void failAndStartDrain(int stage, RuntimeException failure, int stageCount) {
@@ -788,7 +825,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             @Nullable BatchView input,
             ObjList<BatchView> stageOutputs,
             int stageCount,
-            boolean isResumed
+            boolean isResumed,
+            @Nullable NativeRun resumedRun
     ) {
         final boolean isDemandPropagated = stage == 0 && !isResumed && input != null && input == propagatedInput;
         propagatedInput = null;
@@ -799,21 +837,28 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         }
         final long byteLimit = batchByteLimit > 0 ? batchByteLimit : unlimitedBatchBytes;
         boolean isFreshInput = !isResumed;
+        boolean isForcedApart = false;
         while (stage < stageCount) {
             final BatchOperator operator = operators.getQuick(stage);
             final NativeRun run;
             try {
-                run = input != null ? runAt(stage, stageCount, input, isFreshInput) : null;
+                if (input == null || isForcedApart) {
+                    run = null;
+                } else if (isFreshInput) {
+                    run = chooseRun(stage, stageCount, input);
+                } else {
+                    run = resumedRun;
+                }
             } catch (QueryPendingException pending) {
                 if (input != null) {
-                    resumableStages.push(stage);
-                    pendingInputs.add(input);
+                    pushResumable(stage, input, null);
                 }
                 throw pending;
             } catch (RuntimeException e) {
                 failedStage = stage;
                 throw e;
             }
+            isForcedApart = false;
             final int next = run != null ? stage + run.getStageCount() : stage + 1;
             final BatchView output = stageOutputs.getQuick(next - 1);
             final SlicedInput slicedInput = input != null ? slicedInput(stage, next, input, run, byteLimit) : null;
@@ -832,8 +877,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 }
             } catch (QueryPendingException pending) {
                 if (input != null) {
-                    resumableStages.push(stage);
-                    pendingInputs.add(input);
+                    pushResumable(stage, input, run);
                 }
                 throw pending;
             } catch (RuntimeException e) {
@@ -846,12 +890,10 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                     // the stages find the last row that failed one by one, and go on behind it; the consumer drops what came
                     // out before it, once or twice
                     run.leaveBatch();
-                    apartLo = stage;
-                    apartHi = next;
+                    isForcedApart = true;
                     continue;
                 }
-                resumableStages.push(stage);
-                pendingInputs.add(input);
+                pushResumable(stage, input, null);
                 rowError.clear();
                 rowError.setError(e);
                 if (failedRow == null) {
@@ -868,8 +910,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             switch (progress) {
                 case HAVE_MORE_OUTPUT -> {
                     if (input != null) {
-                        resumableStages.push(stage);
-                        pendingInputs.add(input);
+                        pushResumable(stage, input, run);
                     }
                 }
                 case INPUT_DONE, FINISHED -> {
@@ -881,8 +922,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 case NEED_INPUT -> {
                     assert input != null;
                     if (slicedInput != null && slicedInput.next(input)) {
-                        resumableStages.push(stage);
-                        pendingInputs.add(input);
+                        pushResumable(stage, input, run);
                     }
                 }
             }
@@ -892,6 +932,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             input = output;
             stage = next;
             isFreshInput = true;
+            resumedRun = null;
         }
         return input;
     }
@@ -971,6 +1012,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         propagatedInput = null;
         resumableStages.clear();
         pendingInputs.clear();
+        pendingRuns.clear();
         for (int i = 0, n = slicedInputs.size(); i < n; i++) {
             final SlicedInput slicedInput = slicedInputs.getQuick(i);
             if (slicedInput != null) {
@@ -983,8 +1025,13 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 run.leaveBatch();
             }
         }
-        if (longInput != null) {
-            longInput.clear();
+        if (longInputs != null) {
+            for (int i = 0, n = longInputs.size(); i < n; i++) {
+                final SlicedInput longInput = longInputs.getQuick(i);
+                if (longInput != null) {
+                    longInput.clear();
+                }
+            }
         }
     }
 
@@ -1192,38 +1239,44 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     }
 
     /**
-     * Begins the run of the first stages when {@code batch}, the next one of the source, is worth it: the stages take the
-     * only batch of a small table one after another, which costs less than to begin and end a run. Two stages save a call
-     * for each batch from the second on; one is worth a run for a long batch alone. Defers fusing while any stage after
-     * stage 0 still defers opening until non-empty rows reach it.
+     * Chooses once per arriving batch whether {@code stage} executes fused in a {@link NativeRun} or apart.
+     * The returned choice stays pinned to the batch in {@link #pendingRuns} until the batch is completely drained,
+     * so an operator changing {@link BatchOperator#isApart()} mid-batch never restarts an in-progress batch.
      */
-    private void beginWaitingRun(BatchView batch) {
-        final int rowCount = batch.getRowCount();
-        if (rowCount > BatchRuntime.BATCH_ROW_COUNT
-                || waitingRun > 1 && (hasReadBatch || operators.getQuick(0).projectedOutputRows(rowCount) > BatchRuntime.BATCH_ROW_COUNT)) {
-            if (!hasDeferredOpen(1, waitingRun)) {
-                final NativeRun headRun = runs.getQuiet(0);
-                if (headRun == null || headRun.getStepCount() == 0) {
-                    beginRun(0, waitingRun);
-                }
-                if (waitingRun > 2) {
-                    final NativeRun subRun = runs.getQuiet(1);
-                    if (subRun == null || subRun.getStepCount() == 0) {
-                        // for the batches that the first stage takes apart
-                        beginRun(1, waitingRun);
-                    }
-                }
-                for (int i = 1, n = Math.min(waitingRun, pendingRuns.size()); i < n; i++) {
-                    pendingRuns.setQuick(i, 0);
-                }
-                waitingRun = 0;
-            } else if (waitingRun > 2 && (runs.getQuiet(1) == null || runs.getQuiet(1).getStepCount() == 0)) {
-                // Batch is worth a run, but a deferred stage after stage 0 holds back [0, waitingRun);
-                // allow [1, waitingRun) to fuse once non-empty rows actually reach stage 1.
-                recordPendingRun(1, waitingRun, operators.size());
-            }
+    private @Nullable NativeRun chooseRun(int stage, int stageCount, BatchView input) {
+        final int rowCount = input.getRowCount();
+        if (rowCount == 0 || stage >= nativeRunEnds.size() || !NativeRun.supports(input)) {
+            return null;
         }
-        hasReadBatch = true;
+        final int hi = nativeRunEnds.getQuick(stage);
+        if (hi == 0 || hi > stageCount) {
+            return null;
+        }
+        if (stage == 0) {
+            final boolean isWorthRun = rowCount > BatchRuntime.BATCH_ROW_COUNT
+                    || (hi > 1 && (hasReadBatch || operators.getQuick(0).projectedOutputRows(rowCount) > BatchRuntime.BATCH_ROW_COUNT));
+            hasReadBatch = true;
+            if (!isWorthRun) {
+                return null;
+            }
+        } else if (hi - stage <= 1) {
+            return null;
+        }
+        if (isAnyApart(stage, hi)) {
+            return null;
+        }
+        NativeRun run = runs.getQuiet(stage);
+        if (run == null || run.getStepCount() == 0) {
+            if (hasDeferredOpen(stage + 1, hi)) {
+                return null;
+            }
+            beginRun(stage, hi);
+            run = runs.getQuick(stage);
+        }
+        for (int i = stage; i < hi; i++) {
+            operators.getQuick(i).noteFusedRows(rowCount);
+        }
+        return run;
     }
 
     private boolean hasDeferredOpen(int lo, int hi) {
@@ -1244,56 +1297,6 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         return false;
     }
 
-    private void recordPendingRun(int lo, int hi, int count) {
-        if (pendingRuns.size() == 0) {
-            pendingRuns.setAll(count, 0);
-        }
-        pendingRuns.setQuick(lo, hi);
-    }
-
-    /**
-     * The run that starts at {@code stage}, ends before {@code stageCount} and can read {@code input}, or null.
-     */
-    private @Nullable NativeRun runAt(int stage, int stageCount, BatchView input, boolean isFreshInput) {
-        if (isFreshInput && input.getRowCount() > 0) {
-            if (stage == 0 && waitingRun > 0 && waitingRun <= stageCount) {
-                beginWaitingRun(input);
-            } else if (stage < pendingRuns.size()) {
-                final int pendingHi = pendingRuns.getQuick(stage);
-                if (pendingHi > 0 && pendingHi <= stageCount) {
-                    if (!hasDeferredOpen(stage + 1, pendingHi)) {
-                        if (!isAnyApart(stage, pendingHi)) {
-                            final NativeRun existing = runs.getQuiet(stage);
-                            if (existing == null || existing.getStepCount() == 0) {
-                                beginRun(stage, pendingHi);
-                            }
-                            for (int i = stage, n = Math.min(pendingHi, pendingRuns.size()); i < n; i++) {
-                                pendingRuns.setQuick(i, 0);
-                            }
-                        }
-                    } else if (pendingHi - (stage + 1) > 1
-                            && (runs.getQuiet(stage + 1) == null || runs.getQuiet(stage + 1).getStepCount() == 0)) {
-                        recordPendingRun(stage + 1, pendingHi, operators.size());
-                    }
-                }
-            }
-        }
-        final NativeRun run = runs.getQuiet(stage);
-        if (run == null || run.getStepCount() == 0) {
-            return null;
-        }
-        final int runEnd = stage + run.getStageCount();
-        if (runEnd > stageCount || !NativeRun.supports(input) || (stage >= apartLo && stage < apartHi)) {
-            return null;
-        }
-        for (int i = stage; i < runEnd; i++) {
-            if (operators.getQuick(i).isApart()) {
-                return null;
-            }
-        }
-        return run;
-    }
-
     /**
      * The most rows that the stages before {@code next} read at once from {@code slicedInput}: those that the consumer needs
      * where a later stage puts out any number of rows for each, so that they compute no values for rows that it does not
@@ -1310,19 +1313,26 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
      * What gives the stages from {@code stage} to {@code next} their input {@code input} part by part, or null where they read
      * all of it at once: a stage that writes no values, such as a filter that collects the rows of a window for its source,
      * reads the batches of the source as they are. {@code run}: the run of the stages, which takes a long batch, or null.
-     * {@code byteLimit}: the bytes that they may write at once, 0 for any number. The answer is the same for all calls over a
-     * batch, as the stages go on where they stopped in it.
+     * {@code byteLimit}: the bytes that they may write at once, 0 for any number. {@code slicedInput()} slices long
+     * batches (> {@link BatchRuntime#BATCH_ROW_COUNT}) for any stage whose operator does not accept long batches.
      */
     private @Nullable SlicedInput slicedInput(int stage, int next, BatchView input, @Nullable NativeRun run, long byteLimit) {
         final SlicedInput slicedInput = run != null ? run.getSlicedInput() : slicedInputs.getQuick(stage);
         if (slicedInput != null && (byteLimit > 0 || next <= multiplyingStage)) {
             return slicedInput;
         }
-        if (stage > 0 || run != null || input.getRowCount() <= BatchRuntime.BATCH_ROW_COUNT || operators.getQuick(0).readsLongBatches()) {
+        if (run != null || input.getRowCount() <= BatchRuntime.BATCH_ROW_COUNT || operators.getQuick(stage).readsLongBatches()) {
             return null;
         }
+        if (longInputs == null) {
+            longInputs = new ObjList<>(operators.size());
+            longInputs.setPos(operators.size());
+        }
+        SlicedInput longInput = longInputs.getQuick(stage);
         if (longInput == null) {
             longInput = new SlicedInput();
+            longInput.open();
+            longInputs.setQuick(stage, longInput);
         }
         return longInput;
     }

@@ -112,6 +112,12 @@ public interface BatchPredicate extends QuietCloseable, LiveViewWalInput.Scratch
     boolean isWaiting();
 
     /**
+     * Resets per-morsel resume state when the driver leaves its morsel early or at its end.
+     */
+    default void leaveMorsel() {
+    }
+
+    /**
      * Fixes what the predicate reads besides its input for the execution of {@code context}. An open that a wait suspends
      * goes on with the next call.
      */

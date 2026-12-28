@@ -152,6 +152,35 @@ public class OwnerTallyTest {
         assertEmpty();
     }
 
+    @Test
+    public void testZeroByteOwnerMovesTagAndResetsOnClear() {
+        final Owner zero = new Owner(0);
+        Assert.assertFalse(tally.hasZeroCapacity());
+        Assert.assertEquals(0, tally.add(zero, 1));
+        Assert.assertTrue(tally.hasZeroCapacity());
+        Assert.assertEquals(0, tally.getCapacity());
+        // moveTag must still retag zero-byte entries even though capacity is 0
+        Assert.assertEquals(0, tally.moveTag(1, 2));
+        assertFreed(tally.remove(list(zero)), 2, 0);
+        assertEmpty();
+
+        final Owner zeroHeld = new Owner(0);
+        zeroHeld.isHeld = true;
+        Assert.assertEquals(0, tally.add(zeroHeld, 3));
+        Assert.assertEquals(0, tally.moveTag(~3, ~4));
+        assertFreed(tally.remove(list(zeroHeld)), ~4, 0);
+        assertEmpty();
+
+        tally.clear();
+        Assert.assertFalse(tally.hasZeroCapacity());
+        final Owner nonZero = new Owner(16);
+        Assert.assertEquals(16, tally.add(nonZero, 5));
+        Assert.assertFalse(tally.hasZeroCapacity());
+        Assert.assertEquals(16, tally.moveTag(5, 6));
+        assertFreed(tally.remove(list(nonZero)), 6, 16);
+        assertEmpty();
+    }
+
     private static void assertFreed(LongList freed, long... expected) {
         final LongList list = new LongList();
         for (long value : expected) {

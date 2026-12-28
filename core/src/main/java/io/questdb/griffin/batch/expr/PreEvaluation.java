@@ -91,6 +91,8 @@ final class PreEvaluation extends PhysicalOperator<BatchLazyProjection> {
         final int rowColumnCount = rows.getColumnCount();
         final ObjList<Function> functions = new ObjList<>(rowColumnCount + expressions.size());
         final ObjList<MemoizerFunction> memoizers = new ObjList<>();
+        final boolean isOpenWaiting = BatchOpen.canSuspend(expressions);
+        final ObjList<Function> waitingFunctions = isOpenWaiting ? new ObjList<>() : null;
         try {
             final IntList inputIndexes = new IntList(rowColumnCount + expressions.size());
             for (int i = 0; i < rowColumnCount; i++) {
@@ -101,7 +103,7 @@ final class PreEvaluation extends PhysicalOperator<BatchLazyProjection> {
                 final BoundExpression expression = expressions.getQuick(i);
                 final Function function = RekeyedSymbols.wrapDynamic(
                         expression,
-                        instantiator.instantiateBatchExpression(expression, input, rows, context, memoizers)
+                        instantiator.instantiateBatchExpression(expression, input, rows, context, memoizers, waitingFunctions)
                 );
                 functions.add(function);
                 final int type = metadata.getColumnType(rowColumnCount + i);
@@ -115,8 +117,15 @@ final class PreEvaluation extends PhysicalOperator<BatchLazyProjection> {
             }
             final ObjList<BatchLazyProjection.Level> levels = new ObjList<>(1);
             levels.add(new BatchLazyProjection.Level(metadata, functions, inputIndexes, false));
-            final BatchLazyProjection projection = new BatchLazyProjection(levels, new ObjList<>(), new IntList(), memoizers, false,
-                    BatchOpen.canSuspend(expressions));
+            final BatchLazyProjection projection = new BatchLazyProjection(
+                    levels,
+                    new ObjList<>(),
+                    new IntList(),
+                    memoizers,
+                    false,
+                    isOpenWaiting,
+                    waitingFunctions != null && waitingFunctions.size() > 0 ? waitingFunctions : null
+            );
             projection.followDemand();
             return projection;
         } catch (Throwable th) {

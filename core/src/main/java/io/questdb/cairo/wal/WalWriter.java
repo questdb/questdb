@@ -1206,6 +1206,85 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         rowValueIsNotNull.setQuick(columnIndex, lastWrittenRow);
     }
 
+    /**
+     * Begins a direct columnar batch write into the active WAL segment, rolling a pending segment first.
+     * Returns the starting segment row id for the batch.
+     */
+    public long beginBatchColumnarWrite() {
+        throwIfCommitPrepared("begin a columnar write");
+        checkDistressed();
+        if (isInColumnarWrite()) {
+            throw CairoException.nonCritical().put("already in columnar write mode");
+        }
+        assert !rollSegmentOnNextRow || getUncommittedRowCount() == 0;
+        try {
+            if (rollSegmentOnNextRow) {
+                rollSegment();
+                rollSegmentOnNextRow = false;
+            }
+        } catch (Throwable e) {
+            distressed = true;
+            throw e;
+        }
+        return segmentRowCount;
+    }
+
+    /**
+     * Rewinds all WAL column append positions back to {@code startRowId} after a mid-batch failure.
+     */
+    public void cancelBatchColumnarWrite(long startRowId) {
+        cancelColumnarWrite(startRowId);
+    }
+
+    /**
+     * Finalizes a direct columnar batch write, NULL-filling any omitted columns and updating timestamp bounds.
+     */
+    public void finishBatchColumnarWrite(int rowCount, long minTimestamp, long maxTimestamp, boolean isOutOfOrder) {
+        finishColumnarWrite(rowCount, minTimestamp, maxTimestamp, isOutOfOrder);
+    }
+
+    /**
+     * Returns the aux memory for {@code columnIndex} during a direct columnar batch write.
+     */
+    public MemoryMA getColumnarAuxColumn(int columnIndex) {
+        return getAuxColumn(columnIndex);
+    }
+
+    /**
+     * Returns the data memory for {@code columnIndex} during a direct columnar batch write.
+     */
+    public MemoryMA getColumnarDataColumn(int columnIndex) {
+        return getDataColumn(columnIndex);
+    }
+
+    /**
+     * Returns the current WAL segment id so callers can invalidate per-segment symbol caches on rollover.
+     */
+    public int getColumnarSegmentId() {
+        return segmentId;
+    }
+
+    /**
+     * Reports whether this WAL writer can accept a direct columnar batch append.
+     */
+    public boolean isColumnarAppendSupported() {
+        return !distressed && !isCommitPrepared && !isInColumnarWrite();
+    }
+
+    /**
+     * Marks a WAL symbol column as containing a NULL value.
+     */
+    public void markColumnarSymbolNull(int columnIndex) {
+        markSymbolMapNull(columnIndex);
+    }
+
+    /**
+     * Resolves {@code value} into the WAL segment symbol map for {@code columnIndex}.
+     */
+    public int resolveColumnarSymbol(int columnIndex, @Nullable CharSequence value) {
+        return resolveSymbol(columnIndex, value, symbolMapReaders.getQuick(columnIndex));
+    }
+
     @TestOnly
     public void setSymbolMapReader(int columnIndex, SymbolMapReader symbolMapReader) {
         symbolMapReaders.setQuick(columnIndex, symbolMapReader);

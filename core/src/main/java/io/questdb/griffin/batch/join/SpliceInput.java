@@ -72,6 +72,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The rows of a parallel SPLICE JOIN, as the input of the segment above it, whose drivers join disjoint time ranges
@@ -178,6 +179,12 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         this.rightTable = rightTable;
         this.rightBuild = rightBuild;
         this.rightSide = rightSide;
+        if (leftBuild != null) {
+            leftBuild.setBudgetOwner(this);
+        }
+        if (rightBuild != null) {
+            rightBuild.setBudgetOwner(this);
+        }
         this.openRightUpstreamStep = rightBuild != null ? rightBuild::beginOpenUpstream : null;
         this.openRightStreamStep = rightBuild != null ? rightBuild::openForStream : null;
         this.openRightStoredStep = rightBuild != null ? rightBuild::openForStored : null;
@@ -191,6 +198,42 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         this.ranges = new TimeRanges(leftRangeSide, rightRangeSide);
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.getQuick(i).input = this;
+        }
+    }
+
+    /**
+     * Verifies that two {@link SingleDriverStream} instances sharing a {@link SpliceInput} budget owner do not see
+     * each other via {@link QueryBudget#hasOtherDecodeDrivers(Object)}, while an external segment handle does.
+     */
+    @TestOnly
+    static void verifySingleDriverBudgetGroup(MemoryTracker tracker) {
+        final Object spliceOwner = new Object();
+        final QueryBudget budget = tracker.getBudget();
+        final SingleDriverStream left = new SingleDriverStream(null, null);
+        final SingleDriverStream right = new SingleDriverStream(null, null);
+        left.setBudgetOwner(spliceOwner);
+        right.setBudgetOwner(spliceOwner);
+        final QueryBudget.Handle external = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER, new Object());
+        budget.register(left.pages);
+        budget.register(right.pages);
+        try {
+            if (left.budgetOwner != spliceOwner || right.budgetOwner != spliceOwner) {
+                throw new AssertionError("expected shared SpliceInput budget owner");
+            }
+            if (budget.hasOtherDecodeDrivers(left.budgetOwner) || budget.hasOtherDecodeDrivers(right.budgetOwner)) {
+                throw new AssertionError("left and right SingleDriverStreams of the same SpliceInput must not see each other as other decode drivers");
+            }
+            budget.register(external);
+            try {
+                if (!budget.hasOtherDecodeDrivers(left.budgetOwner) || !budget.hasOtherDecodeDrivers(right.budgetOwner)) {
+                    throw new AssertionError("expected external decode driver to be visible to SpliceInput streams");
+                }
+            } finally {
+                budget.unregister(external);
+            }
+        } finally {
+            budget.unregister(right.pages);
+            budget.unregister(left.pages);
         }
     }
 
@@ -796,6 +839,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         private final long storeBytesPerRow;
         private final StoreState storeState;
         private final BatchPipeline streamPipeline;
+        private final @Nullable SingleDriverStream streamSource;
         private final @Nullable SegmentRows upstreamRows;
         private int activeBuildDrivers;
         private SqlExecutionCircuitBreaker circuitBreaker;
@@ -809,6 +853,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
                 @Nullable DriverSegment segment,
                 @Nullable SegmentRows upstreamRows,
                 BatchPipeline streamPipeline,
+                @Nullable SingleDriverStream streamSource,
                 RecordMetadata metadata,
                 SweepSide sweep,
                 IntList keyColumns,
@@ -817,6 +862,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
             this.segment = segment;
             this.upstreamRows = upstreamRows;
             this.streamPipeline = streamPipeline;
+            this.streamSource = streamSource;
             this.metadata = metadata;
             this.rangeSide = new TimeRanges.StoreSide(ColumnType.isTimestampNano(metadata.getColumnType(sweep.timeColumn())));
             this.records = KeptRecords.of(metadata);
@@ -885,7 +931,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
             final SegmentRows rows = segment.getRows();
             final SingleDriverStream source = new SingleDriverStream(rows, segment.getDriver(0).getPipeline());
             final BatchPipeline pipeline = new BatchPipeline(source, new ObjList<>(0));
-            return new SpliceBuild(segment, rows, pipeline, metadata, sweep, keyColumns, memory);
+            return new SpliceBuild(segment, rows, pipeline, source, metadata, sweep, keyColumns, memory);
         }
 
         static SpliceBuild ofSerial(
@@ -895,7 +941,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
                 IntList keyColumns,
                 @Nullable ExecutionMemory memory
         ) {
-            return new SpliceBuild(null, null, pipeline, metadata, sweep, keyColumns, memory);
+            return new SpliceBuild(null, null, pipeline, null, metadata, sweep, keyColumns, memory);
         }
 
         @Override
@@ -1163,6 +1209,12 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
             return reported >= 0 ? reported : streamPipeline.rowBound();
         }
 
+        void setBudgetOwner(Object budgetOwner) {
+            if (streamSource != null) {
+                streamSource.setBudgetOwner(budgetOwner);
+            }
+        }
+
         void stop() {
             if (isSegmentOpen && segment != null) {
                 segment.stop();
@@ -1302,10 +1354,10 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
             public void useOwner() {
             }
         };
-        private final QueryBudget.Handle pages = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER, this);
         private final DriverPipeline pipeline;
         private final SegmentRows rows;
         private @Nullable QueryBudget budget;
+        private Object budgetOwner = this;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private int currentOrdinal;
         private boolean isMorselClaimed;
@@ -1315,6 +1367,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         private boolean isStopped;
         private int maxRows;
         private int nextOrdinal;
+        private QueryBudget.Handle pages = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER, this);
         private int phase;
         private @Nullable MemoryTracker tracker;
 
@@ -1400,13 +1453,37 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
                     pipeline.openMorsel(currentOrdinal);
                     isMorselOpened = true;
                 }
-                admitWindow(source);
-                final BatchView batch = pipeline.next(Long.MAX_VALUE, Long.MAX_VALUE);
+                final BatchView batch;
+                try {
+                    admitWindow(source);
+                    batch = pipeline.next(Long.MAX_VALUE, Long.MAX_VALUE);
+                } catch (QueryPendingException e) {
+                    if (budget != null && e != QueryPendingException.FOR_READ
+                            && (e != QueryPendingException.FOR_OTHERS || budget.hasCapacityWaiters())) {
+                        CairoException.rethrowCleanupFailure(letGoOfPages(source, null));
+                    }
+                    throw e;
+                } catch (Throwable th) {
+                    letGoOfPages(source, th);
+                    throw th;
+                }
                 if (batch != null) {
                     if (batch.getRowError() != null) {
-                        batch.getRowError().throwError();
+                        final Throwable cleanup = letGoOfPages(source, null);
+                        try {
+                            batch.getRowError().throwError();
+                        } catch (Throwable th) {
+                            if (cleanup != null) {
+                                Misc.foldCleanupFailure(th, cleanup);
+                            }
+                            throw th;
+                        }
                     }
                     if (batch.getRowCount() > 0) {
+                        if (pages.getBytes() > 0 && budget != null
+                                && (budget.hasDecodePageWaiters() || budget.hasOtherDecodeDrivers(budgetOwner))) {
+                            CairoException.rethrowCleanupFailure(letGoOfPages(source, null));
+                        }
                         return batch;
                     }
                     continue;
@@ -1493,7 +1570,19 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         @Override
         public void stop() {
             isStopped = true;
-            rows.stop();
+            Throwable failure = letGoOfPages(pipeline.getSource(), null);
+            try {
+                rows.stop();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        void setBudgetOwner(Object budgetOwner) {
+            assert budget == null : "budget owner must be set before beginOpen";
+            this.budgetOwner = budgetOwner;
+            this.pages = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER, budgetOwner);
         }
 
         private void admitWindow(DriverSource source) {
@@ -1526,6 +1615,21 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
                     ? Math.max(1, tracker.getBudget().getBatchShare() / 4)
                     : 0;
             pipeline.setBatchByteLimit(batchLimit);
+        }
+
+        private @Nullable Throwable letGoOfPages(DriverSource source, @Nullable Throwable failure) {
+            try {
+                source.forgetPages();
+                source.freeWarmStorages();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            try {
+                releasePages();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            return failure;
         }
 
         private void releasePages() {
@@ -1586,6 +1690,19 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
             return driver.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+            if (left != null) {
+                left.getPipeline().resetStages();
+                failure = left.releaseCopied(failure);
+            }
+            if (right != null) {
+                right.getPipeline().resetStages();
+                failure = right.releaseCopied(failure);
+            }
+            return failure;
         }
 
         @Override

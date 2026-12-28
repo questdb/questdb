@@ -149,7 +149,7 @@ fn reduce_fallback<T: Value>(
     arrays: &Arrays,
     row: usize,
     null: T,
-    f: impl Fn(&Array) -> KernelResult<T>,
+    f: &impl Fn(&Array) -> KernelResult<T>,
 ) -> KernelResult<T> {
     std::hint::cold_path();
     match arrays.at(row)? {

@@ -327,3 +327,126 @@ fn wide_linked_build_breach_leaves_nothing_behind() {
         case.run(way, &mut rng, tas).map(|_| ())
     });
 }
+
+#[test]
+fn parallel_free_parts_covers_hashed_ordered_and_set_builds_and_renews_cleanly() {
+    let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+    // 1) Hashed multi-partition build (sparse keys force Index::Hashed + 64 partitions),
+    //    2) Ordered build (dense keys with INNER join force Index::Ordered),
+    //    3) KeySet build (dense keys with SEMI join force Index::Set).
+    let cases = [
+        (
+            "hashed",
+            JoinKind::INNER,
+            numbered(SqlType::LONG, (0..ROWS as i64).map(|i| i * 1_000_003)),
+        ),
+        (
+            "ordered",
+            JoinKind::INNER,
+            numbered(SqlType::LONG, 0..ROWS as i64),
+        ),
+        (
+            "set",
+            JoinKind::Semi,
+            numbered(SqlType::LONG, 0..ROWS as i64),
+        ),
+    ];
+
+    for (label, kind, rows) in cases {
+        let case = join_of(kind, SqlType::LONG, vec![], rows);
+        let building = case.build.batch(&case.build.rows, &mut rng);
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let spec = case.spec(allocator).unwrap();
+        let mut build = Build::new(Arc::clone(&spec), ROWS as u64, 0, allocator).unwrap();
+
+        // Before completion, free_parts and part_bytes report 0.
+        assert_eq!(build.free_parts(), 0, "{label}");
+        assert_eq!(build.part_bytes(), 0, "{label}");
+
+        // Collect with 4 drivers and complete all merge rounds.
+        let driver_count = 4usize;
+        let mut drivers: Vec<_> = (0..driver_count)
+            .map(|_| BuildDriver::new(Arc::clone(&spec), allocator).unwrap())
+            .collect();
+        let chunk = ROWS / driver_count;
+        let by = build.partitioning();
+        for (i, driver) in drivers.iter_mut().enumerate() {
+            let from = i * chunk;
+            let len = if i + 1 == driver_count {
+                ROWS - from
+            } else {
+                chunk
+            };
+            let slice = case
+                .build
+                .batch(&case.build.rows[from..from + len], &mut rng);
+            // SAFETY: `slice.descs` stays valid for `push`.
+            assert!(unsafe { driver.push(by, &slice.descs, len, &[0, 0]) }.unwrap());
+            slice.end();
+            build.finish(driver).unwrap();
+        }
+        loop {
+            // SAFETY: no SYMBOL columns; empty dictionaries.
+            let tasks = unsafe { build.next_round(&[0, 0], driver_count) }.unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for task in 0..tasks {
+                build
+                    .merge(&mut drivers[task % driver_count], task)
+                    .unwrap();
+            }
+        }
+
+        let parts = build.free_parts();
+        let bytes_before = build.part_bytes();
+        assert!(parts > driver_count, "{label}: parts={parts}");
+        assert!(bytes_before > 0, "{label}: bytes_before={bytes_before}");
+        // Out-of-range part index must return an error.
+        // SAFETY: `parts` is out of range.
+        assert!(unsafe { build.free_part(parts) }.is_err(), "{label}");
+
+        // Free all parts concurrently across 4 threads.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..driver_count {
+                let build_ref = &build;
+                let next_ref = &next;
+                scope.spawn(move || loop {
+                    let part = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if part >= parts {
+                        break;
+                    }
+                    // SAFETY: all probes ended and each thread takes distinct `part` indices.
+                    unsafe { build_ref.free_part(part) }.unwrap();
+                });
+            }
+        });
+        assert_eq!(build.part_bytes(), 0, "{label}");
+
+        // Idempotent second call on part 0 must succeed.
+        // SAFETY: no concurrent readers.
+        unsafe { build.free_part(0) }.unwrap();
+
+        // Renew after parallel free and run a second build to prove clean reuse.
+        let mut excess = Excess::new(usize::MAX);
+        build.renew(0, &mut excess).unwrap();
+        drivers[0].renew(&mut build, &mut excess);
+        drivers.truncate(1);
+        assert_eq!(build.free_parts(), 0, "{label}");
+        // SAFETY: `building.descs` stays live for `push`.
+        unsafe {
+            assert!(drivers[0]
+                .push(build.partitioning(), &building.descs, 100, &[0, 0])
+                .unwrap());
+            build.finish(&mut drivers[0]).unwrap();
+            while build.next_round(&[0, 0], 1).unwrap() > 0 {}
+        }
+        assert_eq!(build.rows().unwrap(), 100, "{label}");
+
+        drop((drivers, build, spec));
+        building.end();
+        assert_eq!(tas.rss_mem_used(), 0, "{label}");
+    }
+}

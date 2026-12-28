@@ -76,6 +76,7 @@ public final class QueryBudget {
     private boolean isEvicting;
     private boolean isWakeRequested;
     private boolean isWaking;
+    private int unmeasuredDecodeCount;
 
     public QueryBudget(MemoryTracker tracker) {
         this.tracker = tracker;
@@ -189,6 +190,29 @@ public final class QueryBudget {
     }
 
     /**
+     * Whether a waiting driver (currently holding 0 decode pages) could now be admitted for {@code wanted} bytes.
+     */
+    public boolean canAdmitDecodePages(long wanted, boolean isSoleAllowed, boolean isMeasured) {
+        synchronized (lock) {
+            final long limit = tracker.getEffectiveLimit();
+            if (limit == 0 || isSoleAllowed && decodePageBytes == 0) {
+                return true;
+            }
+            final long halfLimit = limit / 2;
+            if (decodePageUnit > halfLimit || decodePageBytes > halfLimit - decodePageUnit) {
+                return false;
+            }
+            final long remaining = halfLimit - decodePageUnit - decodePageBytes;
+            if (isMeasured) {
+                return wanted <= remaining;
+            }
+            return isSoleAllowed
+                    && unmeasuredDecodeCount == 0
+                    && Math.max(wanted, decodePageUnit) <= remaining;
+        }
+    }
+
+    /**
      * Whether {@code driver} may keep the decode pages it holds for its next morsel: while its query has room for the pages
      * of one more decode, the head always may, and others within the share that {@link #reserveDecodePages} admits.
      */
@@ -197,7 +221,7 @@ public final class QueryBudget {
             assert driver.kind == Kind.DECODE_DRIVER && driver.budget == this;
             return tracker.getEffectiveLimit() == 0
                     || tracker.getAvailableBytes() >= decodePageUnit
-                    && (isHead || isWithinDecodeShare(driver.bytes, driver.bytes, isSoleAllowed, true));
+                    && (isHead || isWithinDecodeShare(driver, driver.bytes, driver.bytes, isSoleAllowed, true));
         }
     }
 
@@ -331,6 +355,23 @@ public final class QueryBudget {
     }
 
     /**
+     * Clears the unmeasured state of {@code driver} after a lookup finishes measuring (including when it measured 0
+     * frame bytes) or releases its lookup frames. Returns whether waiters are queued and should be woken.
+     */
+    public boolean markDecodeMeasured(Handle driver) {
+        synchronized (lock) {
+            assert driver.kind == Kind.DECODE_DRIVER && driver.budget == this;
+            if (driver.isUnmeasured) {
+                driver.isUnmeasured = false;
+                unmeasuredDecodeCount--;
+                assert unmeasuredDecodeCount >= 0;
+                return hasWaiters();
+            }
+            return false;
+        }
+    }
+
+    /**
      * Releases {@code bytes} of decode pages held by {@code driver}. Returns whether waiters are queued (caller
      * invokes {@link #wakeCapacityWaiters()} outside its own lock).
      */
@@ -343,6 +384,11 @@ public final class QueryBudget {
             driver.bytes -= bytes;
             decodePageBytes -= bytes;
             assert driver.bytes >= 0 && decodePageBytes >= 0 : "decode pages underflow [bytes=" + driver.bytes + ']';
+            if (driver.bytes == 0 && driver.isUnmeasured) {
+                driver.isUnmeasured = false;
+                unmeasuredDecodeCount--;
+                assert unmeasuredDecodeCount >= 0;
+            }
             return hasWaiters();
         }
     }
@@ -361,6 +407,11 @@ public final class QueryBudget {
                 if (driver.budget == this) {
                     decodePageBytes += wanted - driver.bytes;
                     driver.bytes = wanted;
+                    if (driver.isUnmeasured) {
+                        driver.isUnmeasured = false;
+                        unmeasuredDecodeCount--;
+                        assert unmeasuredDecodeCount >= 0;
+                    }
                 }
                 return true;
             }
@@ -369,12 +420,22 @@ public final class QueryBudget {
                 decodePageUnit = Math.max(decodePageUnit, wanted);
             }
             final long held = driver.bytes;
-            if (wanted > held && !isHead && !isWithinDecodeShare(held, wanted, isSoleAllowed, isMeasured)) {
+            if (wanted > held && !isHead && !isWithinDecodeShare(driver, held, wanted, isSoleAllowed, isMeasured)) {
                 enqueueWaiter(waiter, true);
                 return false;
             }
             decodePageBytes += wanted - held;
             driver.bytes = wanted;
+            if (!isMeasured && wanted > 0) {
+                if (!driver.isUnmeasured) {
+                    driver.isUnmeasured = true;
+                    unmeasuredDecodeCount++;
+                }
+            } else if (driver.isUnmeasured) {
+                driver.isUnmeasured = false;
+                unmeasuredDecodeCount--;
+                assert unmeasuredDecodeCount >= 0;
+            }
             return true;
         }
     }
@@ -412,11 +473,12 @@ public final class QueryBudget {
         synchronized (lock) {
             final int leftHandles = handles.size();
             final int leftWaiters = waiters.size();
-            final boolean isReleased = leftHandles == 0 && gatherAheadBytes == 0 && decodePageBytes == 0;
+            final boolean isReleased = leftHandles == 0 && gatherAheadBytes == 0 && decodePageBytes == 0 && unmeasuredDecodeCount == 0;
             for (int i = 0; i < leftHandles; i++) {
                 final Handle handle = handles.getQuick(i);
                 handle.budget = null;
                 handle.bytes = 0;
+                handle.isUnmeasured = false;
             }
             handles.clear();
             pageEvictors.clear();
@@ -440,6 +502,7 @@ public final class QueryBudget {
             isEvictRequested = false;
             isWaking = false;
             isWakeRequested = false;
+            unmeasuredDecodeCount = 0;
             assert isReleased && leftWaiters == 0 : "budget reset with consumers [handles=" + leftHandles + ", waiters=" + leftWaiters + ']';
         }
     }
@@ -489,7 +552,7 @@ public final class QueryBudget {
                     gatherByteLimit = shareOf(limit, 4, --gatherCount);
                 }
                 case DECODE_DRIVER -> {
-                    assert handle.bytes == 0 : "decode driver released with pages [bytes=" + handle.bytes + ']';
+                    assert handle.bytes == 0 && !handle.isUnmeasured : "decode driver released with pages [bytes=" + handle.bytes + ']';
                 }
                 case PAGE_EVICTOR -> {
                     assert handle.pageEvictor != null;
@@ -501,6 +564,7 @@ public final class QueryBudget {
             }
             handle.budget = null;
             handle.bytes = 0;
+            handle.isUnmeasured = false;
         }
     }
 
@@ -631,13 +695,31 @@ public final class QueryBudget {
     }
 
     /**
-     * Whether {@code wanted} bytes of pages, in place of the {@code held} ones of a driver, fit half the limit beside those
-     * of the others and one more unit, or the driver is alone and may be.
+     * Whether {@code wanted} bytes of pages, in place of the {@code held} ones of {@code driver}, fit half the limit
+     * beside those of the others and one more unit, or the driver is alone and may be. An unmeasured lookup with
+     * {@code isSoleAllowed} is also admitted when no other driver holds an unmeasured reservation and an estimate
+     * bounded by {@code max(wanted, decodePageUnit)} fits inside the same half-limit decode share.
      */
-    private boolean isWithinDecodeShare(long held, long wanted, boolean isSoleAllowed, boolean isMeasured) {
+    private boolean isWithinDecodeShare(Handle driver, long held, long wanted, boolean isSoleAllowed, boolean isMeasured) {
         final long others = decodePageBytes - held;
-        return isSoleAllowed && others == 0
-                || isMeasured && wanted <= tracker.getEffectiveLimit() / 2 - others - decodePageUnit;
+        if (isSoleAllowed && others == 0) {
+            return true;
+        }
+        final long limit = tracker.getEffectiveLimit();
+        final long halfLimit = limit / 2;
+        if (decodePageUnit > halfLimit || others > halfLimit - decodePageUnit) {
+            return false;
+        }
+        final long remaining = halfLimit - decodePageUnit - others;
+        if (isMeasured) {
+            return wanted <= remaining;
+        }
+        if (!isSoleAllowed) {
+            return false;
+        }
+        final int otherUnmeasured = driver.isUnmeasured ? unmeasuredDecodeCount - 1 : unmeasuredDecodeCount;
+        return otherUnmeasured == 0
+                && Math.max(wanted, decodePageUnit) <= remaining;
     }
 
     public enum Kind {
@@ -688,6 +770,7 @@ public final class QueryBudget {
         private final @Nullable PageEvictor pageEvictor;
         private volatile @Nullable QueryBudget budget;
         private volatile long bytes;
+        private boolean isUnmeasured;
         private boolean isWriting;
         private int writers;
 

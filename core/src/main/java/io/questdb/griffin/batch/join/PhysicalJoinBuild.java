@@ -53,6 +53,8 @@ public final class PhysicalJoinBuild extends PhysicalNode<JoinBuild> {
     private final PhysicalPipeline input;
     private final boolean isDefaultMasterBuilt;
     private final boolean isGate;
+    private final boolean isMasterBuildUnfiltered;
+    private final boolean isSlaveBuildUnfiltered;
     private final @Nullable Handle<DriverSegment> segment;
     private final @Nullable Handle<? extends SideChoice> sides;
     private final ObjList<JoinSpec> specs;
@@ -89,12 +91,27 @@ public final class PhysicalJoinBuild extends PhysicalNode<JoinBuild> {
             @Nullable ObjList<RuntimeFilterSpec> runtimeFilters,
             boolean isDefaultMasterBuilt
     ) {
+        this(input, sides, specs, isGate, runtimeFilters, isDefaultMasterBuilt, false, false);
+    }
+
+    public PhysicalJoinBuild(
+            Subplan input,
+            @Nullable Handle<? extends SideChoice> sides,
+            ObjList<JoinSpec> specs,
+            boolean isGate,
+            @Nullable ObjList<RuntimeFilterSpec> runtimeFilters,
+            boolean isDefaultMasterBuilt,
+            boolean isMasterBuildUnfiltered,
+            boolean isSlaveBuildUnfiltered
+    ) {
         this.input = input.pipeline();
         this.segment = input.localBuild() != null ? input.localBuild().getHandle() : null;
         this.sides = sides;
         this.specs = specs;
         this.isDefaultMasterBuilt = isDefaultMasterBuilt;
         this.isGate = isGate;
+        this.isMasterBuildUnfiltered = isMasterBuildUnfiltered;
+        this.isSlaveBuildUnfiltered = isSlaveBuildUnfiltered;
         this.runtimeFilters = runtimeFilters;
         joinNext();
     }
@@ -115,7 +132,7 @@ public final class PhysicalJoinBuild extends PhysicalNode<JoinBuild> {
         final JoinBuild build;
         try {
             build = new JoinBuild(rows, segment != null ? scope.get(segment) : null, sides != null ? scope.get(sides) : null, specs, isGate,
-                    filters, scope.getMemory(), isDefaultMasterBuilt);
+                    filters, scope.getMemory(), isDefaultMasterBuilt, isMasterBuildUnfiltered, isSlaveBuildUnfiltered);
         } catch (Throwable th) {
             Misc.free(rows, th);
             throw th;

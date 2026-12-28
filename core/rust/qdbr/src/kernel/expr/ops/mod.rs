@@ -56,7 +56,7 @@ pub(in crate::kernel::expr) mod pattern;
 #[cfg(test)]
 mod probe;
 mod random;
-mod ranges;
+pub(in crate::kernel::expr) mod ranges;
 pub(crate) mod regex;
 mod round;
 pub(crate) mod sets;

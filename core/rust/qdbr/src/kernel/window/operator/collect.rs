@@ -232,6 +232,30 @@ impl Collected {
         store.map_or(self.rows, |own| own.spread.rows())
     }
 
+    /// Total bulk native memory held by this driver's collected batches, arena, and shared buffers.
+    pub fn allocated_bytes(&self) -> usize {
+        let store_bytes = self.store.as_ref().map_or(0, |own| {
+            own.spread.allocated_bytes() + own.entries.capacity() * size_of::<u64>()
+        });
+        let shared_bytes: usize = self.shared.iter().map(|s| s.allocated_bytes()).sum();
+        store_bytes
+            + self.arena.allocated()
+            + shared_bytes
+            + self.batches.capacity() * size_of::<Batch>()
+    }
+
+    /// Releases all bulk memory held by this driver's collected batches and arenas.
+    pub fn free(&mut self) {
+        let allocator = self.batches.allocator().clone();
+        self.store = None;
+        self.rows = 0;
+        self.batches = AcVec::new_in(allocator.clone());
+        self.arena = Arena::new(allocator.clone());
+        self.shared = AcVec::new_in(allocator.clone());
+        self.failed = FailedCells::new(&allocator);
+        self.errors = CellErrors::new(allocator);
+    }
+
     /// The address of each entry.
     pub fn entries(&self) -> &[u64] {
         self.store.as_ref().map_or(&[], |own| &own.entries)

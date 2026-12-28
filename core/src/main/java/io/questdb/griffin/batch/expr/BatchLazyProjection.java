@@ -78,6 +78,8 @@ final class BatchLazyProjection implements BatchView.DeferredProjection {
     private final IntList predicateLevels;
     private final ObjList<Function> predicates;
     private final Level top;
+    // WaitWalFunction and DeferredScalarPredicate instances to release on morsel exit, null on non-waiting chains
+    private final @Nullable ObjList<Function> waitingFunctions;
     private boolean followsDemand;
     private int initializedPredicates;
     private int nextRow;
@@ -103,12 +105,18 @@ final class BatchLazyProjection implements BatchView.DeferredProjection {
      */
     BatchLazyProjection(ObjList<Level> levels, ObjList<Function> predicates, IntList predicateLevels, ObjList<MemoizerFunction> memoizers,
                         boolean emitOneRow, boolean isOpenWaiting) {
+        this(levels, predicates, predicateLevels, memoizers, emitOneRow, isOpenWaiting, null);
+    }
+
+    BatchLazyProjection(ObjList<Level> levels, ObjList<Function> predicates, IntList predicateLevels, ObjList<MemoizerFunction> memoizers,
+                        boolean emitOneRow, boolean isOpenWaiting, @Nullable ObjList<Function> waitingFunctions) {
         this.outputRows = emitOneRow ? 1 : Integer.MAX_VALUE;
         this.isOpenWaiting = isOpenWaiting;
         this.levels = levels;
         this.predicates = predicates;
         this.predicateLevels = predicateLevels;
         this.memoizers = memoizers;
+        this.waitingFunctions = waitingFunctions;
         Record below = inputRecord;
         Record functionInput = inputRecord;
         for (int i = 0, n = levels.size(); i < n; i++) {
@@ -336,6 +344,28 @@ final class BatchLazyProjection implements BatchView.DeferredProjection {
             initializedPredicates = i + 1;
             predicates.getQuick(i).init(level < 0 ? input : levels.getQuick(level), executionContext);
         }
+    }
+
+    @Override
+    public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        if (waitingFunctions != null) {
+            failure = DeferredScalarPredicate.leaveWaitingFunctions(failure, waitingFunctions);
+        }
+        if (materialization != null) {
+            materialization.clear();
+        }
+        projectedBase = null;
+        projectedRow = -1;
+        inputBase = null;
+        nextRow = 0;
+        nextPredicate = 0;
+        nextColumn = 0;
+        resuming = false;
+        error.clear();
+        for (int i = 0, n = memoizers.size(); i < n; i++) {
+            memoizers.getQuick(i).clearMemo();
+        }
+        return failure;
     }
 
     @Override

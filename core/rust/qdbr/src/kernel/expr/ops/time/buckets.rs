@@ -481,13 +481,17 @@ impl<U: ZoneUnit> WriteStarts<'_, U> {
     }
 
     #[cold]
-    fn each_checked(self, local: impl Fn(i128) -> i64, start: impl Fn(i64) -> i64) {
+    fn each_checked(self) {
+        let zone = self.lines.zone;
         for (at, out) in self.starts.iter_mut().enumerate() {
-            let local_ts = local(self.line + at as i128);
+            let local_ts = self.lines.local_of(self.line + at as i128);
             *out = if local_ts == LONG_NULL {
                 LONG_NULL
             } else {
-                start(local_ts)
+                match zone {
+                    ZoneRef::Fixed(offset) => shift_within_range_scalar(local_ts, -offset),
+                    ZoneRef::Rules(zone) => zone.at(ZoneFn::FirstInstant, local_ts),
+                }
             };
         }
     }
@@ -504,7 +508,7 @@ impl<U: ZoneUnit> SimdTask for WriteStarts<'_, U> {
         let Lines { steps, zone, .. } = *self.lines;
         let padded_last = self.line + self.starts.len().next_multiple_of(LANES) as i128 - 1;
         macro_rules! each_zone {
-            ($in_range:expr, $local_simd:expr, $local_scalar:expr) => {
+            ($in_range:expr, $local_simd:expr) => {
                 if $in_range {
                     match zone {
                         ZoneRef::Fixed(offset) => self.each(
@@ -522,14 +526,7 @@ impl<U: ZoneUnit> SimdTask for WriteStarts<'_, U> {
                         }
                     }
                 } else {
-                    match zone {
-                        ZoneRef::Fixed(offset) => self.each_checked($local_scalar, |local| {
-                            shift_within_range_scalar(local, -offset)
-                        }),
-                        ZoneRef::Rules(zone) => self.each_checked($local_scalar, |local| {
-                            zone.at(ZoneFn::FirstInstant, local)
-                        }),
-                    }
+                    self.each_checked();
                 }
             };
         }
@@ -542,14 +539,7 @@ impl<U: ZoneUnit> SimdTask for WriteStarts<'_, U> {
                 each_zone!(
                     self.line >= min_line && padded_last <= max_line,
                     #[inline(always)]
-                    |line| splat(first) + line * splat(width),
-                    |line| {
-                        if line < min_line || line > max_line {
-                            LONG_NULL
-                        } else {
-                            (first as i128 + line * width as i128) as i64
-                        }
-                    }
+                    |line| splat(first) + line * splat(width)
                 );
             }
             Steps::Months { grid, first } => {
@@ -560,15 +550,7 @@ impl<U: ZoneUnit> SimdTask for WriteStarts<'_, U> {
                     self.line >= min_line && padded_last <= max_line,
                     #[inline(always)]
                     |line| grid
-                        .start::<U>(splat(first) + line.cast::<i32>() * splat(grid.stride())),
-                    |line| {
-                        if line < min_line || line > max_line {
-                            LONG_NULL
-                        } else {
-                            let month = (first as i128 + line * stride) as i32;
-                            first_lane(grid.start::<U>(splat(month)))
-                        }
-                    }
+                        .start::<U>(splat(first) + line.cast::<i32>() * splat(grid.stride()))
                 );
             }
         }

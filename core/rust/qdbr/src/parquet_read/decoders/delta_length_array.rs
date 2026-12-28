@@ -1,7 +1,8 @@
-//! Decoder for Parquet `DELTA_LENGTH_BYTE_ARRAY` encoded VarcharSlice data.
+//! Decoders for Parquet `DELTA_LENGTH_BYTE_ARRAY` encoded data.
 //!
-//! It writes the VarcharSlice aux entries, the length and the address of each value, straight from
-//! the packs of lengths, see [`DeltaPacks`], without a slicer and a column sink between them.
+//! [`DeltaLengthValues`] reads the values of a page from the packs of their lengths, see
+//! [`DeltaPacks`]. [`DeltaLAVarcharSliceDecoder`] writes the VarcharSlice aux entries, the length and
+//! the address of each value, straight from them, without a slicer and a column sink between them.
 
 use crate::kernel::simd::{Isa, Tier};
 use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
@@ -10,8 +11,10 @@ use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::delta_binary_packed::{
     decode_i32_chunk, DeltaPacks, MiniblockIterator, PACK,
 };
+use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
+use std::mem::MaybeUninit;
 
 const AUX_ENTRY_SIZE: usize = 16;
 const MAX_VARCHAR_LENGTH: u32 = (1 << 28) - 1; // 28 bits for length in header
@@ -423,73 +426,85 @@ mod simd_la_avx512 {
     }
 }
 
-/// A VarcharSlice decoder for DELTA_LENGTH_BYTE_ARRAY pages.
+/// The values of a DELTA_LENGTH_BYTE_ARRAY page: their lengths, as deltas, and behind all of these
+/// their bytes. A value has at most `MAX` bytes, one less than a power of 2.
 ///
-/// The decoder keeps a pack it reads some values of as their lengths and their places in the page,
-/// and tests them all as it loads the pack: to read a value or to skip some within the pack costs
-/// an index. The entries of a pack that is read whole go straight to the output, and a pack that no
-/// row reads costs a weighted sum of its deltas.
-pub struct DeltaLAVarcharSliceDecoder<'a> {
-    buffers: &'a mut ColumnChunkBuffers,
-    /// The bytes of the values, behind the lengths of the page.
+/// A pack that only some values are read of is kept as lengths and places in the page, all of them
+/// tested as the pack is loaded: to read a value or to skip some within the pack costs an index.
+pub(crate) struct DeltaLengthValues<'a, const MAX: u32> {
+    /// The encoded values of the page.
     data: &'a [u8],
-    ascii: bool,
     packs: DeltaPacks<'a, u32>,
     tier: Tier,
+    /// The length before those of the pack.
+    before: u32,
     /// The lengths of the values of the pack, or only the last one, which is what the next pack
     /// starts from: before the first pack, the first length of the page, which the page holds
     /// itself.
     lengths: [u32; PACK],
     /// Where the values of the pack start in the data.
     offsets: [usize; PACK],
-    /// Where the values of the next pack start in the data.
+    /// Where the values of the next pack start in the data. Valid once `is_located` is true:
+    /// locating walks all length blocks unless `resume` sets the byte offset directly.
     end: usize,
+    /// Whether `end` (and the initial offset for the first value) has been established.
+    is_located: bool,
     /// The next value of the pack to read, `PACK` behind the last one.
-    value_index: usize,
-    /// The values of the pack before the first one that has no valid length or leaves the page.
-    /// The last pack of a page may hold anything behind the last value of the page.
+    index: usize,
+    /// The values of the pack before the first one that has no valid length, leaves the page or is
+    /// none of the page. The last pack of a page may hold anything behind the last value.
     valid: usize,
+    /// How many values the page has from the first one of the pack on.
+    left: usize,
 }
 
-impl<'a> DeltaLAVarcharSliceDecoder<'a> {
-    pub fn try_new(
-        data: &'a [u8],
-        buffers: &'a mut ColumnChunkBuffers,
-        ascii: bool,
-    ) -> ParquetResult<Self> {
-        Self::try_new_with_tier(data, buffers, ascii, Tier::detect())
-    }
+/// The lengths of up to `BATCH_PACKS` packs.
+type LengthBatch = [MaybeUninit<u32>; BATCH_PACKS * PACK];
 
-    pub(crate) fn try_new_with_tier(
-        data: &'a [u8],
-        buffers: &'a mut ColumnChunkBuffers,
-        ascii: bool,
-        tier: Tier,
-    ) -> ParquetResult<Self> {
+impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
+    const VALID_MAX: () = assert!(
+        (MAX as u64 + 1).is_power_of_two() && MAX <= i32::MAX as u32,
+        "DeltaLengthValues MAX must be one less than a power of two and fit in i32"
+    );
+
+    pub fn try_new(data: &'a [u8], tier: Tier) -> ParquetResult<Self> {
+        let () = Self::VALID_MAX;
         let (miniblocks, first_length): (MiniblockIterator<u32>, _) =
             MiniblockIterator::try_new(data)?;
-        // the bytes of the values start where the lengths end
-        let data_offset = miniblocks.get_end_pointer()? as usize - data.as_ptr() as usize;
-        let has_values = miniblocks.has_values;
         let mut lengths = [0; PACK];
-        lengths[PACK - 1] = first_length;
-        let mut decoder = Self {
-            buffers,
-            data: &data[data_offset..],
-            ascii,
+        // The first value is the last one of a pack of its own. A page without a value (an empty
+        // buffer or a value_count=0 header) starts behind that pack: a request for a value fails for
+        // want of another one, and NULLs need none.
+        let (index, valid) = if miniblocks.has_values {
+            lengths[PACK - 1] = first_length;
+            (PACK - 1, 0)
+        } else {
+            (PACK, PACK)
+        };
+        let left = miniblocks.value_count().saturating_add(PACK - 1).max(PACK);
+        Ok(Self {
+            data,
             packs: DeltaPacks::new(miniblocks),
             tier,
+            before: 0,
             lengths,
             offsets: [0; PACK],
-            end: first_length as usize,
-            // A zero-value page (empty length buffer or a value_count=0 header) has no real first
-            // length: a request for one fails for want of a pack. All-null pages are unaffected:
-            // their definition levels drive only push_nulls.
-            value_index: if has_values { PACK - 1 } else { PACK },
-            valid: PACK,
-        };
-        decoder.valid = decoder.count_valid();
-        Ok(decoder)
+            end: 0,
+            is_located: false,
+            index,
+            valid,
+            left,
+        })
+    }
+
+    /// Finds where the bytes of the first value start.
+    fn locate(&mut self) -> ParquetResult<()> {
+        let start = self.packs.end_offset()?;
+        self.offsets[PACK - 1] = start;
+        self.end = start.saturating_add(self.lengths[PACK - 1] as usize);
+        self.is_located = true;
+        self.valid = self.count_valid();
+        Ok(())
     }
 
     /// The values of the pack before the first invalid one, see [`Self::valid`].
@@ -497,23 +512,34 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
         self.lengths
             .iter()
             .zip(&self.offsets)
+            .take(self.left)
             .take_while(|&(&length, &offset)| {
-                length <= MAX_VARCHAR_LENGTH && offset + length as usize <= self.data.len()
+                length <= MAX
+                    && offset
+                        .checked_add(length as usize)
+                        .is_some_and(|end| end <= self.data.len())
             })
             .count()
     }
 
-    /// The error of the first invalid value of the pack.
+    /// Fails unless the values of the pack before `index` are valid, which [`Self::valid`] denies.
     #[cold]
-    fn invalid(&self) -> ParquetError {
-        match self.lengths.get(self.valid) {
-            Some(&length) if length > MAX_VARCHAR_LENGTH => fmt_err!(
+    fn check(&mut self, index: usize) -> ParquetResult<()> {
+        if !self.is_located {
+            self.locate()?;
+            if index <= self.valid {
+                return Ok(());
+            }
+        }
+        Err(match self.lengths.get(self.valid) {
+            _ if self.valid >= self.left => not_enough_values(),
+            Some(&length) if length > MAX => fmt_err!(
                 Layout,
                 "invalid string length in DELTA_LENGTH_BYTE_ARRAY page: {}",
                 length as i32
             ),
-            _ => fmt_err!(Layout, "string data extends beyond page boundary"),
-        }
+            _ => outside_page(),
+        })
     }
 
     #[inline]
@@ -540,9 +566,11 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
             end = end.saturating_add(length as usize);
             bits |= length;
         }
+        self.before = last;
         self.end = end;
-        self.value_index = 0;
-        self.valid = if bits <= MAX_VARCHAR_LENGTH && end <= self.data.len() {
+        self.index = 0;
+        self.left = self.left.saturating_sub(PACK);
+        self.valid = if bits <= MAX && end <= self.data.len() && self.left >= PACK {
             PACK
         } else {
             self.count_valid()
@@ -550,158 +578,306 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
         Ok(())
     }
 
-    /// Writes the entries of the next `n_packs` full packs using vectorized SIMD prefix sums and
-    /// interleaved aux stores.
+    /// The next `count` values of the pack: their lengths, and where they start in the data.
     #[inline(always)]
-    fn push_packs(&mut self, mut n_packs: usize) -> ParquetResult<()> {
-        let mut len_buf = [0u32; BATCH_PACKS * PACK];
-        let mut last = self.lengths[PACK - 1];
-        while n_packs > 0 {
-            let (data, num_bits, min_delta, take_packs) =
-                self.packs.next_miniblock_chunk(n_packs)?;
-            let pack_bytes = (PACK / 8) * num_bits;
-            let mut done = 0usize;
-            while done < take_packs {
-                let batch = (take_packs - done).min(BATCH_PACKS);
-                let count = batch * PACK;
-                let sub_data = &data[done * pack_bytes..(done + batch) * pack_bytes];
-                // SAFETY: `len_buf` holds `BATCH_PACKS * PACK >= count` `u32` elements.
-                last = unsafe {
-                    decode_i32_chunk(
-                        self.tier,
-                        sub_data,
-                        num_bits,
-                        min_delta as i32,
-                        last as i32,
-                        batch,
-                        len_buf.as_mut_ptr().cast::<i32>(),
-                    ) as u32
-                };
-                let entries = self.entries();
-                let base_ptr = self.data.as_ptr().wrapping_add(self.end);
-                // SAFETY: callers reserve upfront for all `n_packs * PACK` entries.
-                let (batch_sum, bits) = unsafe {
-                    emit_varchar_slice_entries(
-                        self.tier,
-                        &len_buf[..count],
-                        base_ptr,
-                        self.ascii,
-                        entries,
-                    )
-                };
-                let new_end = self
-                    .end
-                    .checked_add(batch_sum as usize)
-                    .filter(|&e| e <= self.data.len());
-                let Some(new_end) = new_end else {
-                    return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
-                };
-                if bits > MAX_VARCHAR_LENGTH {
-                    return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
-                }
-                self.end = new_end;
-                self.lengths[PACK - 1] = last;
-                self.add_entries(count);
-                done += batch;
-            }
-            n_packs -= take_packs;
+    fn take(&mut self, count: usize) -> ParquetResult<(&[u32], &[usize])> {
+        let range = self.index..self.index + count;
+        if range.end > self.valid {
+            self.check(range.end)?;
+        }
+        self.index = range.end;
+        Ok((&self.lengths[range.clone()], &self.offsets[range]))
+    }
+
+    /// The next value together with the remaining page tail starting at it (`len <= tail.len()`).
+    #[inline(always)]
+    pub fn next_tail(&mut self) -> ParquetResult<(&'a [u8], usize)> {
+        if self.index == PACK {
+            self.load_pack()?;
+        }
+        let index = self.index;
+        if index >= self.valid {
+            self.check(index + 1)?;
+        }
+        self.index = index + 1;
+        // SAFETY: the value is one of the pack, and a valid one, so `offset + length <= self.data.len()`.
+        unsafe {
+            let offset = *self.offsets.get_unchecked(index);
+            let length = *self.lengths.get_unchecked(index) as usize;
+            Ok((self.data.get_unchecked(offset..), length))
+        }
+    }
+
+    /// The next value.
+    #[inline(always)]
+    pub fn next(&mut self) -> ParquetResult<&'a [u8]> {
+        let (tail, len) = self.next_tail()?;
+        // SAFETY: `next_tail` guarantees `len <= tail.len()`.
+        Ok(unsafe { tail.get_unchecked(..len) })
+    }
+
+    /// Reads the lengths of the next `count` packs, each of which is read whole, and gives `read`
+    /// those of a few packs at a time and where their values start. It returns the sum and the
+    /// bitwise or of the lengths.
+    #[inline(always)]
+    fn read_packs(
+        &mut self,
+        mut count: usize,
+        mut read: impl FnMut(&[u32], *const u8) -> (u64, u32),
+    ) -> ParquetResult<()> {
+        self.leave(count)?;
+        let mut batch = [const { MaybeUninit::uninit() }; BATCH_PACKS * PACK];
+        while count > 0 {
+            let chunk = self.packs.next_miniblock_chunk(count)?;
+            self.read_chunk(chunk, &mut batch, &mut read)?;
+            count -= chunk.3;
         }
         Ok(())
     }
 
-    /// Skips `count` values behind the pack using SIMD batch decoding and O(1) bit-width-0 fast
-    /// path.
-    fn skip_packs(&mut self, count: usize) -> ParquetResult<()> {
-        self.value_index = PACK;
-        let mut packs_left = count / PACK;
-        let mut len_buf = [0u32; BATCH_PACKS * PACK];
-        let mut last = self.lengths[PACK - 1];
-        while packs_left > 0 {
-            let (data, num_bits, min_delta, take_packs) =
-                self.packs.next_miniblock_chunk(packs_left)?;
-            if num_bits == 0 {
-                let n = (take_packs * PACK) as i128;
-                let step = (min_delta as i32) as i128;
-                let first_term = (last as i128) + step;
-                let last_term = (last as i128) + n * step;
-                let max_len = MAX_VARCHAR_LENGTH as i128;
-                if (0..=max_len).contains(&first_term) && (0..=max_len).contains(&last_term) {
-                    let Some(new_end) = usize::try_from((first_term + last_term) * n / 2)
-                        .ok()
-                        .and_then(|sum| self.end.checked_add(sum))
-                        .filter(|&e| e <= self.data.len())
-                    else {
-                        return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
-                    };
-                    self.end = new_end;
-                    last = last_term as u32;
-                    self.lengths[PACK - 1] = last;
-                    packs_left -= take_packs;
-                    continue;
-                }
+    /// [`Self::read_packs`] for packs that nothing reads.
+    fn skip_packs(&mut self, mut count: usize) -> ParquetResult<()> {
+        self.leave(count)?;
+        let tier = self.tier;
+        let mut batch = [const { MaybeUninit::uninit() }; BATCH_PACKS * PACK];
+        while count > 0 {
+            let chunk = self.packs.next_miniblock_chunk(count)?;
+            if !self.skip_steps(chunk)? {
+                self.read_chunk(chunk, &mut batch, &mut |lengths, _| {
+                    sum_and_or_lengths(tier, lengths)
+                })?;
             }
-            let pack_bytes = (PACK / 8) * num_bits;
-            let mut done = 0usize;
-            while done < take_packs {
-                let batch = (take_packs - done).min(BATCH_PACKS);
-                let n = batch * PACK;
-                let sub_data = &data[done * pack_bytes..(done + batch) * pack_bytes];
-                // SAFETY: `len_buf` holds `BATCH_PACKS * PACK >= n` `u32` elements.
-                last = unsafe {
-                    decode_i32_chunk(
-                        self.tier,
-                        sub_data,
-                        num_bits,
-                        min_delta as i32,
-                        last as i32,
-                        batch,
-                        len_buf.as_mut_ptr().cast::<i32>(),
-                    ) as u32
-                };
-                let (batch_sum, bits) = sum_and_or_lengths(self.tier, &len_buf[..n]);
-                let Some(new_end) = self
-                    .end
-                    .checked_add(batch_sum as usize)
-                    .filter(|&e| e <= self.data.len())
-                else {
-                    return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
-                };
-                if bits > MAX_VARCHAR_LENGTH {
-                    return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
-                }
-                self.end = new_end;
-                self.lengths[PACK - 1] = last;
-                done += batch;
-            }
-            packs_left -= take_packs;
+            count -= chunk.3;
         }
+        Ok(())
+    }
+
+    /// Makes the last one of the next `count` packs the pack, all of whose values are read.
+    #[inline(always)]
+    fn leave(&mut self, count: usize) -> ParquetResult<()> {
+        let values = count * PACK;
+        if values > self.left.saturating_sub(PACK) {
+            return Err(not_enough_values());
+        }
+        self.left -= values;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn read_chunk(
+        &mut self,
+        (data, num_bits, min_delta, packs): (&[u8], usize, u32, usize),
+        batch: &mut LengthBatch,
+        read: &mut impl FnMut(&[u32], *const u8) -> (u64, u32),
+    ) -> ParquetResult<()> {
+        let pack_bytes = PACK / 8 * num_bits;
+        for first in (0..packs).step_by(BATCH_PACKS) {
+            let packs = (packs - first).min(BATCH_PACKS);
+            // SAFETY: the batch has room for as many packs, and the decode writes all their lengths.
+            let (last, lengths) = unsafe {
+                let last = decode_i32_chunk(
+                    self.tier,
+                    &data[first * pack_bytes..(first + packs) * pack_bytes],
+                    num_bits,
+                    min_delta as i32,
+                    self.lengths[PACK - 1] as i32,
+                    packs,
+                    batch.as_mut_ptr().cast::<i32>(),
+                );
+                (last, batch[..packs * PACK].assume_init_ref())
+            };
+            let (sum, bits) = read(lengths, self.data.as_ptr().wrapping_add(self.end));
+            let end = usize::try_from(sum)
+                .ok()
+                .and_then(|sum| self.end.checked_add(sum));
+            let Some(end) = end.filter(|&end| end <= self.data.len() && bits <= MAX) else {
+                return Err(outside_page());
+            };
+            self.end = end;
+            self.lengths[PACK - 1] = last as u32;
+        }
+        Ok(())
+    }
+
+    /// Skips the packs of a chunk whose lengths are all equally far apart, by the sum of them alone.
+    /// Returns whether they are, and fails if any length in the arithmetic progression is invalid.
+    #[inline(always)]
+    fn skip_steps(
+        &mut self,
+        (_, num_bits, min_delta, packs): (&[u8], usize, u32, usize),
+    ) -> ParquetResult<bool> {
+        const { assert!(MAX <= i32::MAX as u32) };
+        if num_bits != 0 {
+            return Ok(false);
+        }
+        let count = (packs * PACK) as i128;
+        let step = (min_delta as i32) as i128;
+        let first = self.lengths[PACK - 1] as i128 + step;
+        let last = self.lengths[PACK - 1] as i128 + count * step;
+        let valid = 0..=MAX as i128;
+        if !valid.contains(&first) || !valid.contains(&last) {
+            return Err(outside_page());
+        }
+        self.end = usize::try_from((first + last) * count / 2)
+            .ok()
+            .and_then(|sum| self.end.checked_add(sum))
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(outside_page)?;
+        self.lengths[PACK - 1] = last as u32;
+        Ok(true)
+    }
+
+    #[inline]
+    pub fn skip(&mut self, count: usize) -> ParquetResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let left = PACK - self.index;
+        self.take(count.min(left))?;
+        if count <= left {
+            return Ok(());
+        }
+        let count = count - left;
+        self.skip_packs(count / PACK)?;
         let rest = count % PACK;
         if rest > 0 {
             self.load_pack()?;
-            self.value_index = rest;
-            if self.value_index > self.valid {
-                return Err(self.invalid());
-            }
+            self.take(rest)?;
         }
+        Ok(())
+    }
+
+    /// How many bytes the values have that are not read yet, or more.
+    pub fn data_size(&mut self) -> ParquetResult<usize> {
+        if !self.is_located {
+            self.locate()?;
+        }
+        let start = self.offsets.get(self.index).copied().unwrap_or(self.end);
+        Ok(self.data.len().saturating_sub(start))
+    }
+
+    /// See [`Pushable::position`].
+    pub fn position(&self, read: usize) -> ValuePosition {
+        if read == 0 {
+            return ValuePosition::default();
+        }
+        if self.index == PACK {
+            return ValuePosition {
+                values: read,
+                offset: self.packs.next_block_offset(),
+                last: self.lengths[PACK - 1] as i64,
+                bytes: self.end,
+            };
+        }
+        ValuePosition {
+            values: read - self.index,
+            offset: self.packs.block_offset(),
+            last: self.before as i64,
+            bytes: self.offsets[0],
+        }
+    }
+
+    /// See [`Pushable::resume`].
+    pub fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        if at.values > 0 {
+            let last = u32::try_from(at.last)
+                .ok()
+                .filter(|&len| len <= MAX)
+                .ok_or_else(|| {
+                    fmt_err!(
+                        Layout,
+                        "invalid string length in DELTA_LENGTH_BYTE_ARRAY page: {}",
+                        at.last
+                    )
+                })?;
+            if at.bytes > self.data.len() {
+                return Err(outside_page());
+            }
+            self.packs.resume(at.values, at.offset)?;
+            self.lengths[PACK - 1] = last;
+            self.end = at.bytes;
+            self.is_located = true;
+            (self.index, self.valid) = (PACK, PACK);
+            self.left = self.left.saturating_sub(at.values - 1).max(PACK);
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+fn not_enough_values() -> ParquetError {
+    fmt_err!(Layout, "not enough values to iterate")
+}
+
+#[cold]
+fn outside_page() -> ParquetError {
+    fmt_err!(Layout, "string data extends beyond page boundary")
+}
+
+/// A VarcharSlice decoder for DELTA_LENGTH_BYTE_ARRAY pages, see [`DeltaLengthValues`]. The entries
+/// of a pack that is read whole go straight to the output, and a pack that no row reads costs a
+/// weighted sum of its deltas.
+pub struct DeltaLAVarcharSliceDecoder<'a> {
+    buffers: &'a mut ColumnChunkBuffers,
+    values: DeltaLengthValues<'a, MAX_VARCHAR_LENGTH>,
+    ascii: bool,
+}
+
+impl<'a> DeltaLAVarcharSliceDecoder<'a> {
+    pub fn try_new(
+        data: &'a [u8],
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+    ) -> ParquetResult<Self> {
+        Self::try_new_with_tier(data, buffers, ascii, Tier::detect())
+    }
+
+    pub(crate) fn try_new_with_tier(
+        data: &'a [u8],
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+        tier: Tier,
+    ) -> ParquetResult<Self> {
+        let values = DeltaLengthValues::try_new(data, tier)?;
+        Ok(Self { buffers, values, ascii })
+    }
+
+    /// Writes the entries of the next `n_packs` full packs using vectorized SIMD prefix sums and
+    /// interleaved aux stores.
+    #[inline(always)]
+    fn push_packs(&mut self, n_packs: usize) -> ParquetResult<()> {
+        let mut entries = self.entries();
+        let (tier, ascii) = (self.values.tier, self.ascii);
+        self.values.read_packs(n_packs, |lengths, bytes| {
+            // SAFETY: the decode paths reserve the entries upfront.
+            unsafe {
+                let sums = emit_varchar_slice_entries(tier, lengths, bytes, ascii, entries);
+                entries = entries.add(lengths.len());
+                sums
+            }
+        })?;
+        self.add_entries(n_packs * PACK);
         Ok(())
     }
 
     /// Writes the entries of the next `count` values of the pack, for which the entries have room.
     #[inline(always)]
     fn write_entries(&mut self, count: usize) -> ParquetResult<()> {
-        let end = self.value_index + count;
-        if end > self.valid {
-            return Err(self.invalid());
-        }
         let entries = self.entries();
-        let lengths = &self.lengths[self.value_index..end];
-        let offsets = &self.offsets[self.value_index..end];
+        let (data, ascii) = (self.values.data.as_ptr(), self.ascii);
+        let (lengths, offsets) = self.values.take(count)?;
         for (i, (&length, &offset)) in lengths.iter().zip(offsets).enumerate() {
+            // the header format of VARCHAR
+            let header = (length << 4) | if ascii || length == 0 { 3 } else { 1 };
+            let value = data.wrapping_add(offset);
             // SAFETY: the decode paths reserve the entries upfront.
-            unsafe { self.write_entry(entries.add(i), length, offset) };
+            unsafe {
+                entries
+                    .add(i)
+                    .write_unaligned([header as u64, value as u64])
+            };
         }
         self.add_entries(count);
-        self.value_index = end;
         Ok(())
     }
 
@@ -711,20 +887,6 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
         let entries = &mut self.buffers.aux_vec;
         // SAFETY: the end of the entries is in or right behind their memory.
         unsafe { entries.as_mut_ptr().add(entries.len()) }.cast()
-    }
-
-    /// Writes the entry of the value of `length` bytes from `offset` of the data on. No one reads it
-    /// where the value does not lie in the data.
-    ///
-    /// # Safety
-    /// The entry is writable.
-    #[inline(always)]
-    unsafe fn write_entry(&self, entry: *mut [u64; 2], length: u32, offset: usize) {
-        // the header format of VARCHAR
-        let header = (length << 4) | if self.ascii || length == 0 { 3 } else { 1 };
-        let value = self.data.as_ptr().wrapping_add(offset);
-        // SAFETY: forwarded to the caller.
-        unsafe { entry.write_unaligned([header as u64, value as u64]) };
     }
 
     /// Adds the `count` entries that were written behind the last one.
@@ -746,8 +908,8 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
 
     #[inline]
     fn push(&mut self) -> ParquetResult<()> {
-        if self.value_index == PACK {
-            self.load_pack()?;
+        if self.values.index == PACK {
+            self.values.load_pack()?;
         }
         self.write_entries(1)
     }
@@ -775,16 +937,16 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
     #[inline(always)]
     fn push_slice(&mut self, mut count: usize) -> ParquetResult<()> {
         while count > 0 {
-            if self.value_index == PACK {
+            if self.values.index == PACK {
                 if count >= PACK {
                     let n_packs = count / PACK;
                     self.push_packs(n_packs)?;
                     count -= n_packs * PACK;
                     continue;
                 }
-                self.load_pack()?;
+                self.values.load_pack()?;
             }
-            let entries = count.min(PACK - self.value_index);
+            let entries = count.min(PACK - self.values.index);
             self.write_entries(entries)?;
             count -= entries;
         }
@@ -793,16 +955,15 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
 
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        let left = PACK - self.value_index;
-        let index = self.value_index + count.min(left);
-        if index > self.valid {
-            return Err(self.invalid());
-        }
-        if count <= left {
-            self.value_index = index;
-            return Ok(());
-        }
-        self.skip_packs(count - left)
+        self.values.skip(count)
+    }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.values.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.values.resume(at)
     }
 }
 
@@ -1626,24 +1787,31 @@ mod tests {
     #[test]
     fn test_push_beyond_encoded_values() {
         // Encode 3 empty strings (length 0). The delta encoding pads the miniblock
-        // to 128 delta slots, all zero. We can consume 1 first_value + 128 padding
-        // values = 129 total before exhausting the single block. The 130th push
-        // triggers load_pack -> next_miniblock() -> None -> error.
+        // to 128 delta slots, all zero, which are no values of the page: a request
+        // for a 4th one fails, however it is made.
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
-        let mut buffers = create_test_buffers(&allocator);
         let data = encode_delta_length_byte_array(&["", "", ""]);
+        type Decoder<'a> = DeltaLAVarcharSliceDecoder<'a>;
+        let requests: [fn(&mut Decoder) -> ParquetResult<()>; 4] = [
+            |decoder| (0..4).try_for_each(|_| decoder.push()),
+            |decoder| decoder.push_slice(4),
+            |decoder| decoder.push_slice(130),
+            |decoder| decoder.skip(130),
+        ];
+        for request in requests {
+            let mut buffers = create_test_buffers(&allocator);
+            let mut decoder = Decoder::try_new(&data, &mut buffers, true).unwrap();
+            decoder.reserve(200).unwrap();
+            let err = request(&mut decoder).unwrap_err();
+            assert!(format!("{err}").contains("not enough values"), "{err}");
 
-        let mut decoder = DeltaLAVarcharSliceDecoder::try_new(&data, &mut buffers, true).unwrap();
-        decoder.reserve(200).unwrap();
-
-        // Consume 129 values: 1 first_value + 128 from 4 packs of 32
-        for _ in 0..129 {
-            decoder.push().unwrap();
+            let mut buffers = create_test_buffers(&allocator);
+            let mut decoder = Decoder::try_new(&data, &mut buffers, true).unwrap();
+            decoder.reserve(3).unwrap();
+            decoder.push_slice(3).unwrap();
+            assert_eq!(3, read_aux_entries(&buffers).len());
         }
-        // 130th push: load_pack finds no more miniblocks
-        let err = decoder.push().err();
-        assert!(err.is_some(), "expected error when miniblocks exhausted");
     }
 
     #[test]
@@ -2099,5 +2267,224 @@ mod tests {
             err.to_string().contains("beyond page boundary"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_skip_packs_zero_bit_width_negative_step_rejected_in_o1() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut buffers = create_test_buffers(&allocator);
+
+        let block_size: u64 = 1u64 << 37;
+        let mut page = Vec::new();
+        encode_uleb128(block_size, &mut page);
+        encode_uleb128(1, &mut page);
+        encode_uleb128(block_size + 1, &mut page);
+        encode_zigzag_leb128(0, &mut page); // first_value = 0
+        encode_zigzag_leb128(-1, &mut page); // min_delta = -1, goes negative immediately
+        page.push(0u8);
+
+        let mut decoder = DeltaLAVarcharSliceDecoder::try_new(&page, &mut buffers, true).unwrap();
+        let err = decoder
+            .skip((block_size + 1) as usize)
+            .expect_err("negative arithmetic progression must be rejected");
+        assert!(err.to_string().contains("beyond page boundary"), "{err}");
+    }
+
+    #[test]
+    fn test_first_value_and_min_delta_wrapping_u32_rejected() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut buffers = create_test_buffers(&allocator);
+
+        // first_value = 2^32 would truncate to 0u32 without i32 range check.
+        let mut page = Vec::new();
+        encode_uleb128(128, &mut page);
+        encode_uleb128(1, &mut page);
+        encode_uleb128(1, &mut page);
+        encode_zigzag_leb128(1i64 << 32, &mut page);
+        assert!(DeltaLAVarcharSliceDecoder::try_new(&page, &mut buffers, true).is_err());
+
+        // min_delta = 2^32 would truncate to 0u32 without i32 range check.
+        let mut page2 = Vec::new();
+        encode_uleb128(128, &mut page2);
+        encode_uleb128(1, &mut page2);
+        encode_uleb128(2, &mut page2);
+        encode_zigzag_leb128(0, &mut page2);
+        encode_zigzag_leb128(1i64 << 32, &mut page2);
+        page2.push(0u8);
+        assert!(DeltaLAVarcharSliceDecoder::try_new(&page2, &mut buffers, true).is_err());
+    }
+
+    #[test]
+    fn test_delta_length_resume_every_position_and_bad_positions() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // Bad ValuePosition bytes past page end and empty page resume.
+        let mut buffers = create_test_buffers(&allocator);
+        let mut empty = DeltaLAVarcharSliceDecoder::try_new(&[], &mut buffers, true).unwrap();
+        assert!(empty
+            .resume(ValuePosition { values: 1, offset: 0, last: 0, bytes: 0 })
+            .is_err());
+        let short = encode_delta_length_byte_array(&["a", "bb"]);
+        let mut dec = DeltaLAVarcharSliceDecoder::try_new(&short, &mut buffers, true).unwrap();
+        assert!(dec
+            .resume(ValuePosition {
+                values: 1,
+                offset: 0,
+                last: 1,
+                bytes: short.len() + 1
+            })
+            .is_err());
+
+        // Resume at every possible value index across block boundaries.
+        for count in [1usize, 2, 32, 33, 34, 128, 129, 130, 260] {
+            let strings: Vec<String> = (0..count)
+                .map(|i| format!("v{i}-{}", "a".repeat(i % 19)))
+                .collect();
+            let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+            let page = encode_delta_length_byte_array(&refs);
+            for read in 0..=count {
+                let mut b1 = create_test_buffers(&allocator);
+                let mut d1 = DeltaLAVarcharSliceDecoder::try_new(&page, &mut b1, true).unwrap();
+                d1.reserve(read).unwrap();
+                d1.skip(read / 2).unwrap();
+                d1.push_slice(read - read / 2).unwrap();
+                let at = d1.position(read);
+                assert!(at.values <= read && read - at.values < PACK);
+
+                let mut b2 = create_test_buffers(&allocator);
+                let mut d2 = DeltaLAVarcharSliceDecoder::try_new(&page, &mut b2, true).unwrap();
+                d2.resume(at).unwrap();
+                let rest = count - read;
+                d2.reserve(rest).unwrap();
+                d2.skip(read - at.values).unwrap();
+                d2.push_slice(rest).unwrap();
+                let actual: Vec<String> = read_aux_entries(&b2)
+                    .iter()
+                    // SAFETY: pointers lie inside `page`.
+                    .map(|&(h, p)| unsafe { read_string_from_aux(h, p) })
+                    .collect();
+                assert_eq!(strings[read..], actual, "read={read} count={count}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_delta_length_resume_validation_is_located_and_skip_zero() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let short = encode_delta_length_byte_array(&["a", "bb", "ccc"]);
+
+        // Negative at.last, at.last > MAX, and non-pack-aligned at.values are rejected.
+        for bad in [
+            ValuePosition { values: 1, offset: 0, last: -1, bytes: 0 },
+            ValuePosition {
+                values: 1,
+                offset: 0,
+                last: (MAX_VARCHAR_LENGTH as i64) + 1,
+                bytes: 0,
+            },
+            ValuePosition { values: 2, offset: 0, last: 1, bytes: 0 },
+        ] {
+            let mut buffers = create_test_buffers(&allocator);
+            let mut dec = DeltaLAVarcharSliceDecoder::try_new(&short, &mut buffers, true).unwrap();
+            assert!(dec.resume(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        // Non-empty value_count == 0 and value_count == 1 headers reject out-of-range resume.
+        let mut zero_hdr = Vec::new();
+        encode_uleb128(128, &mut zero_hdr);
+        encode_uleb128(1, &mut zero_hdr);
+        encode_uleb128(0, &mut zero_hdr);
+        encode_zigzag_leb128(0, &mut zero_hdr);
+        let mut buffers = create_test_buffers(&allocator);
+        let mut dec = DeltaLAVarcharSliceDecoder::try_new(&zero_hdr, &mut buffers, true).unwrap();
+        assert!(dec
+            .resume(ValuePosition { values: 1, offset: 0, last: 0, bytes: 0 })
+            .is_err());
+
+        let one_val = encode_delta_length_byte_array(&["only"]);
+        let mut dec = DeltaLAVarcharSliceDecoder::try_new(&one_val, &mut buffers, true).unwrap();
+        assert!(dec
+            .resume(ValuePosition { values: 129, offset: 0, last: 4, bytes: 0 })
+            .is_err());
+
+        // Construct a 2-block page whose 2nd block is truncated (so locate() would fail):
+        // 1) skip(0) on a fresh decoder must succeed without calling locate().
+        // 2) resume(bytes: 0) sets is_located = true so data_size() returns data.len() without locate().
+        let mut truncated = Vec::new();
+        encode_uleb128(128, &mut truncated);
+        encode_uleb128(1, &mut truncated);
+        encode_uleb128(200, &mut truncated); // claims 2 blocks
+        encode_zigzag_leb128(0, &mut truncated);
+        encode_zigzag_leb128(0, &mut truncated); // block 0: bitwidth 0
+        truncated.push(0);
+        // block 1 is missing -> locate() fails with out-of-bounds
+
+        let mut vals =
+            DeltaLengthValues::<MAX_VARCHAR_LENGTH>::try_new(&truncated, Tier::detect()).unwrap();
+        vals.skip(0).unwrap();
+        assert!(!vals.is_located, "skip(0) must not trigger locate()");
+
+        vals.resume(ValuePosition { values: 1, offset: 0, last: 0, bytes: 0 })
+            .unwrap();
+        assert!(vals.is_located);
+        assert_eq!(vals.data_size().unwrap(), truncated.len());
+    }
+
+    #[test]
+    fn test_delta_length_multi_miniblock_partial_last_block() {
+        // 4 miniblocks of 32 values per block = block_size 128.
+        // 161 values = 1 first_value + 128 deltas (block 0) + 32 deltas (miniblock 0 of block 1).
+        // Trailing 3 empty miniblocks of block 1 have garbage bitwidths [99, 255, 77].
+        let mut page = Vec::new();
+        encode_uleb128(128, &mut page);
+        encode_uleb128(4, &mut page);
+        encode_uleb128(161, &mut page);
+        encode_zigzag_leb128(2, &mut page); // first length = 2
+                                            // Block 0: constant length 2 (min_delta = 0, bitwidths all 0).
+        encode_zigzag_leb128(0, &mut page);
+        page.extend_from_slice(&[0, 0, 0, 0]);
+        // Block 1 (partial): min_delta = 1, miniblock 0 bitwidth 0 (lengths 3, 4, ..., 34),
+        // trailing 3 unused miniblocks carry arbitrary non-zero bitwidths.
+        encode_zigzag_leb128(1, &mut page);
+        page.extend_from_slice(&[0, 99, 255, 77]);
+
+        let expected: Vec<String> = (0..161)
+            .map(|i| {
+                let len = if i <= 128 { 2 } else { 2 + (i - 128) };
+                let ch = (b'a' + (i % 26) as u8) as char;
+                ch.to_string().repeat(len)
+            })
+            .collect();
+        for s in &expected {
+            page.extend_from_slice(s.as_bytes());
+        }
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        for read in [0usize, 1, 33, 128, 129, 130, 160, 161] {
+            let mut b1 = create_test_buffers(&allocator);
+            let mut d1 = DeltaLAVarcharSliceDecoder::try_new(&page, &mut b1, true).unwrap();
+            d1.reserve(read).unwrap();
+            d1.push_slice(read).unwrap();
+            let at = d1.position(read);
+
+            let mut b2 = create_test_buffers(&allocator);
+            let mut d2 = DeltaLAVarcharSliceDecoder::try_new(&page, &mut b2, true).unwrap();
+            d2.resume(at).unwrap();
+            let rest = 161 - read;
+            d2.reserve(rest).unwrap();
+            d2.skip(read - at.values).unwrap();
+            d2.push_slice(rest).unwrap();
+            let actual: Vec<String> = read_aux_entries(&b2)
+                .iter()
+                // SAFETY: pointers lie inside `page`.
+                .map(|&(h, p)| unsafe { read_string_from_aux(h, p) })
+                .collect();
+            assert_eq!(expected[read..], actual, "read={read}");
+        }
     }
 }

@@ -43,11 +43,13 @@ use crate::kernel::expr::input::{
 };
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::view::{copy_bytes, Utf8, View};
+use crate::kernel::lists::pop;
 use crate::kernel::row_store::{Failed, RowBatch};
 use crate::kernel::window::operator::collect::Collected;
 use crate::kernel::window::TASK;
 use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::slice;
@@ -501,11 +503,17 @@ pub(super) struct Batches {
     parts: AcVec<usize>,
     rows: usize,
     /// Has the memory that the batches lead to.
-    collected: AcVec<Collected>,
+    collected: AcVec<UnsafeCell<Collected>>,
 }
 
+// SAFETY: `collected` elements are mutated via `UnsafeCell` only during parallel teardown
+// after all readers have stopped, with distinct driver indices per thread.
+unsafe impl Send for Batches {}
+// SAFETY: as above.
+unsafe impl Sync for Batches {}
+
 impl Batches {
-    pub fn new(collected: AcVec<Collected>) -> KernelResult<Self> {
+    pub fn new(mut collected: AcVec<Collected>) -> KernelResult<Self> {
         let allocator = &collected.allocator().clone();
         let mut list = AcVec::new_in(allocator.clone());
         for (driver, own) in collected.iter().enumerate() {
@@ -532,16 +540,50 @@ impl Batches {
             }
         }
         parts.push(list.len())?;
-        Ok(Self { list, parts, rows, collected })
+        let mut wrapped = AcVec::with_capacity_in(collected.len(), allocator.clone())?;
+        while let Some(own) = pop(&mut collected) {
+            wrapped.push(UnsafeCell::new(own))?;
+        }
+        wrapped.reverse();
+        Ok(Self { list, parts, rows, collected: wrapped })
     }
 
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Number of driver collections backing these batches.
+    pub fn driver_count(&self) -> usize {
+        self.collected.len()
+    }
+
+    /// Total bulk bytes held across all driver collections.
+    pub fn allocated_bytes(&self) -> usize {
+        // SAFETY: `collected` is not mutated concurrently with `allocated_bytes`.
+        self.collected
+            .iter()
+            .map(|own| unsafe { (*own.get()).allocated_bytes() })
+            .sum()
+    }
+
+    /// Frees driver collection `index` once no readers use these batches.
+    ///
+    /// # Safety
+    /// No reader reads the batches, and no two threads free the same `index` concurrently.
+    pub unsafe fn free_driver(&self, index: usize) {
+        if let Some(cell) = self.collected.get(index) {
+            // SAFETY: caller guarantees exclusive access to this driver slot during teardown.
+            unsafe { (*cell.get()).free() };
+        }
+    }
+
     /// See [`WindowExecution::text_bytes`](super::WindowExecution::text_bytes).
     pub fn text_bytes(&self) -> usize {
-        self.collected.iter().map(|own| own.text_bytes).sum()
+        // SAFETY: `collected` is immutable until teardown.
+        self.collected
+            .iter()
+            .map(|own| unsafe { (*own.get()).text_bytes })
+            .sum()
     }
 
     pub fn allocator(&self) -> &QdbAllocator {
@@ -588,7 +630,10 @@ impl Batches {
     /// its row: the address in the row store, or its number in the order of the input.
     pub fn failed(&self, placed: &Placed) -> impl Iterator<Item = (usize, Failed)> + '_ {
         let Batch { start, rows, addresses, .. } = placed.batch;
-        let (first, failed) = (placed.first, &self.collected[placed.driver].failed);
+        // SAFETY: `collected` is immutable during evaluation and reading.
+        let (first, failed) = (placed.first, unsafe {
+            &(*self.collected[placed.driver].get()).failed
+        });
         let cells = failed.of_rows(start as u64..(start + rows) as u64);
         cells.map(move |cell| {
             let row = cell.row as usize - start;
@@ -617,7 +662,8 @@ impl Batches {
             return Ok(unsafe { slice::from_raw_parts(addresses, rows) });
         }
         let numbers = unsafe { slice::from_raw_parts(entries, rows) };
-        let entries = self.collected[placed.driver].entries();
+        // SAFETY: `collected` is immutable while readers read results.
+        let entries = unsafe { (*self.collected[placed.driver].get()).entries() };
         buffer.clear();
         // SAFETY: the driver made the entries that it gave the numbers of.
         let address = |&number: &u32| unsafe { *entries.get_unchecked(number as usize) };
@@ -656,7 +702,11 @@ impl Batches {
         output: &mut RowBatch,
     ) -> KernelResult<bool> {
         let batch = &placed.batch;
-        let failed = self.collected.get(placed.driver).map(|own| &own.failed);
+        // SAFETY: `collected` is immutable while readers read results.
+        let failed = self
+            .collected
+            .get(placed.driver)
+            .map(|own| unsafe { &(*own.get()).failed });
         let has_errors = failed.is_some_and(|failed| {
             !failed.is_empty()
                 && failed

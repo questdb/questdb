@@ -184,9 +184,10 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
             final String denseAnalyze = explain("EXPLAIN ANALYZE " + denseSql, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(denseAnalyze, "exact bitset");
 
+            engine.execute("CREATE TABLE rf_bound_f_many AS (SELECT x id, (x * 13 % 500_000)::LONG k FROM long_sequence(15_000))", context);
             engine.execute("CREATE TABLE rf_bound_many AS (SELECT x did, x * 50 k FROM long_sequence(10_000))", context);
-            final String manySql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM rf_bound_f f JOIN rf_bound_many d ON f.k = d.k";
-            assertRows(manySql, "SELECT f.id, d.did FROM rf_bound_f f JOIN rf_bound_many d ON f.k = d.k", compiler, context);
+            final String manySql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM rf_bound_f_many f JOIN rf_bound_many d ON f.k = d.k";
+            assertRows(manySql, "SELECT f.id, d.did FROM rf_bound_f_many f JOIN rf_bound_many d ON f.k = d.k", compiler, context);
             final String manyAnalyze = explain("EXPLAIN ANALYZE " + manySql, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(manyAnalyze, "10000 keys (exact bitset ");
 

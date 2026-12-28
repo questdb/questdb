@@ -66,7 +66,11 @@ public class DefaultServerConfiguration implements ServerConfiguration {
         this.lineTcpReceiverConfiguration = new DefaultLineTcpReceiverConfiguration(cairoConfiguration);
         this.httpServerConfiguration = new DefaultHttpServerConfiguration(cairoConfiguration);
         this.sharedPoolNetworkConfiguration = new DefaultWorkerPoolConfiguration("shared_network", WorkerPoolMode.FIBER_HOST);
-        this.sharedPoolQueryConfiguration = new DefaultWorkerPoolConfiguration("shared_query", WorkerPoolMode.FIBER_HOST);
+        this.sharedPoolQueryConfiguration = new DefaultWorkerPoolConfiguration(
+                "shared_query",
+                WorkerPoolMode.FIBER_HOST,
+                WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD
+        );
         this.sharedPoolWriteConfiguration = new DefaultWorkerPoolConfiguration("shared_write", WorkerPoolMode.LEGACY);
         this.matViewRefreshPoolConfiguration = new DefaultWorkerPoolConfiguration("mat_view_refresh", WorkerPoolMode.FIBER_HOST);
         this.liveViewRefreshPoolConfiguration = new DefaultWorkerPoolConfiguration("live_view_refresh", WorkerPoolMode.LEGACY);
@@ -180,7 +184,17 @@ public class DefaultServerConfiguration implements ServerConfiguration {
     }
 
     private record DefaultWorkerPoolConfiguration(String name,
-                                                  WorkerPoolMode workerPoolMode) implements WorkerPoolConfiguration {
+                                                  WorkerPoolMode workerPoolMode,
+                                                  long napThreshold) implements WorkerPoolConfiguration {
+
+        private DefaultWorkerPoolConfiguration(String name, WorkerPoolMode workerPoolMode) {
+            this(name, workerPoolMode, WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD);
+        }
+
+        @Override
+        public long getNapThreshold() {
+            return napThreshold;
+        }
 
         @Override
         public String getPoolName() {

@@ -336,7 +336,7 @@ impl Cells {
         order: Order,
         positions: Range<usize>,
         buffer: &mut Buffer,
-        fill: impl FnOnce(&mut [T]) -> KernelResult<()>,
+        mut fill: impl FnMut(&mut [T]) -> KernelResult<()>,
     ) -> KernelResult<()> {
         assert!(positions.end <= order.len() && positions.start <= positions.end);
         if positions.is_empty() {
@@ -559,6 +559,18 @@ impl<T: Copy> Shared<T> {
         // SAFETY: a cell of memory that is not initialised is as good as the memory.
         let cells = unsafe { cells.assume_init() };
         Ok(Self { cells })
+    }
+
+    /// An empty shared buffer owning zero bytes.
+    pub fn empty(allocator: &QdbAllocator) -> Self {
+        let cells: Box<[UnsafeCell<MaybeUninit<T>>; 0], QdbAllocator> =
+            Box::new_in([], allocator.clone());
+        Self { cells }
+    }
+
+    /// Bytes currently allocated for this buffer.
+    pub fn allocated_bytes(&self) -> usize {
+        self.cells.len() * size_of::<T>()
     }
 
     pub fn len(&self) -> usize {

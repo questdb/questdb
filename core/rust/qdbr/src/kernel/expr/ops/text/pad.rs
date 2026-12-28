@@ -188,17 +188,22 @@ fn pad<E: Padded, const LEFT: bool>(
                 None => 0,
             };
             let size = units.len() + fill_size;
-            Ok(store::<E>(arena, size + FILL, |to| {
-                let (text_at, fill_at) = if LEFT {
-                    (fill_size, 0)
-                } else {
-                    (0, units.len())
-                };
-                // the text goes over what the fill has too much
-                repeat(fill_units, &mut to[fill_at..], fill_size);
-                copy_units::<E>(units, &mut to[text_at..][..units.len()]);
-                (size, is_ascii && fill.is_ascii())
-            })?)
+            Ok(store::<E>(
+                arena,
+                size + FILL,
+                #[inline(always)]
+                |to| {
+                    let (text_at, fill_at) = if LEFT {
+                        (fill_size, 0)
+                    } else {
+                        (0, units.len())
+                    };
+                    // the text goes over what the fill has too much
+                    repeat(fill_units, &mut to[fill_at..], fill_size);
+                    copy_units::<E>(units, &mut to[text_at..][..units.len()]);
+                    (size, is_ascii && fill.is_ascii())
+                },
+            )?)
         },
     )
 }

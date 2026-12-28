@@ -203,6 +203,10 @@ final class BatchSegmentPlanner {
         return limit == null || BatchOpen.canSuspend(limit.getLo(), limit.getHi()) ? null : limit;
     }
 
+    private static boolean isCheapNativeFilter(BoundExpression predicate) {
+        return !PhysicalFilter.isByRow(predicate) && !LogicalPlans.hasSubquery(predicate);
+    }
+
     /**
      * Whether the index read of {@code scan} delivers the rows of each key after all rows of the one before. Those of a
      * single key have the order of the table then.
@@ -330,13 +334,15 @@ final class BatchSegmentPlanner {
                     rfConsumedColumns = union.size() < output.getColumnCount() ? union : null;
                 }
             }
+            final boolean isParquetScan = ownedScan.isParquetRead();
+            final boolean isNativeWhereBeforeRf = !isParquetScan && hasCheapNativeScanWhere(scan, driverResidual, consumerTop);
             rfLeaf = state.runtimeFilters != null
                     ? state.runtimeFilters.buildLeafAttachment(
                             leaf,
                             scanMetadata,
                             scan != null ? scan.getSourceColumnIndexes() : null,
-                            ownedScan.isParquetRead(),
-                            batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate,
+                            isParquetScan,
+                            !isNativeWhereBeforeRf && batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate,
                             rfConsumedColumns
                     )
                     : null;
@@ -362,13 +368,14 @@ final class BatchSegmentPlanner {
             if (gate != null) {
                 rows.addGate(gate).show(generator.explainer.explainFilter(gate, output));
             }
-            final boolean hasLateRf = rfLeaf != null && rfLeaf.lateOperator() != null;
-            if (hasLateRf) {
-                rows.getStages().add(rfLeaf.lateOperator());
+            final PhysicalOperator<?> lateRf = rfLeaf != null ? rfLeaf.lateOperator() : null;
+            final boolean hasEarlyLateRf = lateRf != null && !isNativeWhereBeforeRf;
+            if (hasEarlyLateRf) {
+                rows.getStages().add(lateRf);
             }
             rfLeaf = null;
-            final PhysicalFilter.DriverReads stageFilterReads = hasLateRf ? PhysicalFilter.DriverReads.NONE : filterReads;
-            metadata = addScanStages(rows, scan, output, driverResidual, consumerTop, stageFilterReads);
+            final PhysicalFilter.DriverReads stageFilterReads = hasEarlyLateRf ? PhysicalFilter.DriverReads.NONE : filterReads;
+            metadata = addScanStages(rows, scan, output, driverResidual, consumerTop, stageFilterReads, isNativeWhereBeforeRf ? lateRf : null);
             rows.setRows(metadata, segmentOutput);
             rows.setPlan(boundary);
             if (consumerResidual == null && !fetchIndexRows) {
@@ -728,34 +735,70 @@ final class BatchSegmentPlanner {
         return scan == null && top < state.chain.size() - 1 && state.chain.getLast() instanceof FilterPlan filter ? filter.getPredicate() : residual;
     }
 
+    private boolean hasCheapNativeScanWhere(@Nullable ScanPlan scan, @Nullable BoundExpression driverResidual, int top) {
+        if (driverResidual != null) {
+            return isCheapNativeFilter(driverResidual);
+        }
+        final int first = state.chain.size() - 1;
+        if (first > top && state.chain.getQuick(first) instanceof FilterPlan filter
+                && !isScanResidual(filter, scan) && !isGate(filter.getAlgorithm())) {
+            return isCheapNativeFilter(filter.getPredicate());
+        }
+        return false;
+    }
+
     /**
      * Adds to {@code rows}, those of a scan, the filters and projections that its drivers run: that of {@code residual},
      * then the stages of the chain above {@code top}. {@code filterReads}: what a filter right over the scan asks of it.
      * Returns the metadata of the rows.
      */
     private RecordMetadata addScanStages(DriverRows rows, @Nullable ScanPlan scan, OutputSchema output, @Nullable BoundExpression residual, int top,
-                                         PhysicalFilter.DriverReads filterReads) throws SqlException {
+                                         PhysicalFilter.DriverReads filterReads, @Nullable PhysicalOperator<?> deferredLateRf) throws SqlException {
         final ObjList<PhysicalOperator<?>> stages = rows.getStages();
         RecordMetadata metadata = rows.metadata();
-        if (residual != null) {
-            addFilter(residual, null, output, metadata, stages, filterReads);
-        }
-        for (int i = state.chain.size() - 1; i > top; i--) {
-            final LogicalPlan stage = state.chain.getQuick(i);
-            if (stage instanceof FilterPlan filter && !isScanResidual(filter, scan)) {
-                if (isGate(filter.getAlgorithm())) {
-                    generator.lowering.explain(filter, null, rows.addGate(filter.getPredicate()));
-                } else {
-                    addFilter(filter.getPredicate(), filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
-                    generator.lowering.explain(filter, null, stages.getLast());
-                }
-            } else {
-                metadata = generator.lowering.lowerDriverStage(stage, scan, metadata, stages);
+        boolean isDeferredRfPending = deferredLateRf != null;
+        try {
+            if (residual != null) {
+                addFilter(residual, null, output, metadata, stages, filterReads);
             }
-            rows.setRows(metadata, stage.getOutput());
-            generator.attachLevel4RuntimeFilters(rows, stage);
+            for (int i = state.chain.size() - 1; i > top; i--) {
+                final LogicalPlan stage = state.chain.getQuick(i);
+                if (stage instanceof FilterPlan filter && !isScanResidual(filter, scan)) {
+                    if (isGate(filter.getAlgorithm())) {
+                        if (isDeferredRfPending) {
+                            stages.add(deferredLateRf);
+                            isDeferredRfPending = false;
+                        }
+                        generator.lowering.explain(filter, null, rows.addGate(filter.getPredicate()));
+                    } else {
+                        if (isDeferredRfPending && !isCheapNativeFilter(filter.getPredicate())) {
+                            stages.add(deferredLateRf);
+                            isDeferredRfPending = false;
+                        }
+                        addFilter(filter.getPredicate(), filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
+                        generator.lowering.explain(filter, null, stages.getLast());
+                    }
+                } else {
+                    if (isDeferredRfPending) {
+                        stages.add(deferredLateRf);
+                        isDeferredRfPending = false;
+                    }
+                    metadata = generator.lowering.lowerDriverStage(stage, scan, metadata, stages);
+                }
+                rows.setRows(metadata, stage.getOutput());
+                generator.attachLevel4RuntimeFilters(rows, stage);
+            }
+            if (isDeferredRfPending) {
+                stages.add(deferredLateRf);
+                isDeferredRfPending = false;
+            }
+            return metadata;
+        } catch (Throwable th) {
+            if (isDeferredRfPending) {
+                Misc.free(deferredLateRf, th);
+            }
+            throw th;
         }
-        return metadata;
     }
 
     /**

@@ -188,7 +188,15 @@ final class BatchJoinPlanner {
                 drivenFilter != null && generator.segments.isConsumerDemanded(drivenFilter, state.demandBase, state.chain.size()));
         final int top = state.chain.size() - 1;
         final boolean isCounted = isCounted(join, base, top);
-        final BuildRowNumbers numbers = BuildRowNumbers.of(join, state.chain, base, top, generator.expressionRewriter, state.observedDrivingPlans);
+        final BuildRowNumbers numbers = BuildRowNumbers.of(
+                join,
+                state.chain,
+                base,
+                top,
+                generator.expressionRewriter,
+                state.observedDrivingPlans,
+                state.runtimeFilters != null ? state.runtimeFilters.getCatalog() : null
+        );
         PlanRows joined = null;
         boolean hasMemoryFallback = false;
         final boolean isLimited = generator.deliveries.of(join).isLimited();

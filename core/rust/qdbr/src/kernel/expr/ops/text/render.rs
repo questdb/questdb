@@ -167,16 +167,21 @@ fn bar(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
                 0
             };
             let blocks = whole as usize + (eighths > 0) as usize;
-            Ok(store::<Utf8>(arena, blocks * BLOCK, |to| {
-                for (index, to) in to.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-                    // from U+2588, a full block, down to U+258F, an eighth
-                    *to = [0xE2, 0x96, 0x88];
-                    if index == whole as usize {
-                        to[2] += 8 - eighths as u8;
+            Ok(store::<Utf8>(
+                arena,
+                blocks * BLOCK,
+                #[inline(always)]
+                |to| {
+                    for (index, to) in to.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+                        // from U+2588, a full block, down to U+258F, an eighth
+                        *to = [0xE2, 0x96, 0x88];
+                        if index == whole as usize {
+                            to[2] += 8 - eighths as u8;
+                        }
                     }
-                }
-                (blocks * BLOCK, blocks == 0)
-            })?)
+                    (blocks * BLOCK, blocks == 0)
+                },
+            )?)
         },
     )
 }
@@ -205,25 +210,30 @@ fn hex_dump(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
             let lines = bytes.len().div_ceil(LINE_BYTES);
             // the last line has no end
             let len = (lines * 9 + bytes.len() * 3).saturating_sub(1);
-            Ok(store::<Utf16>(arena, len, |to| {
-                let lines = bytes.chunks(LINE_BYTES).zip(to.chunks_mut(LINE_UNITS));
-                for (index, (bytes, to)) in lines.enumerate() {
-                    let offset = ((index * LINE_BYTES) as u32).to_be_bytes();
-                    let (start, digits) = to.split_at_mut(8);
-                    for (to, byte) in start.as_chunks_mut::<2>().0.iter_mut().zip(offset) {
-                        *to = hex_units(byte);
+            Ok(store::<Utf16>(
+                arena,
+                len,
+                #[inline(always)]
+                |to| {
+                    let lines = bytes.chunks(LINE_BYTES).zip(to.chunks_mut(LINE_UNITS));
+                    for (index, (bytes, to)) in lines.enumerate() {
+                        let offset = ((index * LINE_BYTES) as u32).to_be_bytes();
+                        let (start, digits) = to.split_at_mut(8);
+                        for (to, byte) in start.as_chunks_mut::<2>().0.iter_mut().zip(offset) {
+                            *to = hex_units(byte);
+                        }
+                        let shown = digits.as_chunks_mut::<3>().0;
+                        for (to, &byte) in shown.iter_mut().zip(bytes) {
+                            let [high, low] = hex_units(byte);
+                            *to = [Utf16::of_ascii(b' '), high, low];
+                        }
+                        if let Some(end) = digits.get_mut(3 * LINE_BYTES) {
+                            *end = Utf16::of_ascii(b'\n');
+                        }
                     }
-                    let shown = digits.as_chunks_mut::<3>().0;
-                    for (to, &byte) in shown.iter_mut().zip(bytes) {
-                        let [high, low] = hex_units(byte);
-                        *to = [Utf16::of_ascii(b' '), high, low];
-                    }
-                    if let Some(end) = digits.get_mut(3 * LINE_BYTES) {
-                        *end = Utf16::of_ascii(b'\n');
-                    }
-                }
-                (len, true)
-            })?)
+                    (len, true)
+                },
+            )?)
         },
     )
 }

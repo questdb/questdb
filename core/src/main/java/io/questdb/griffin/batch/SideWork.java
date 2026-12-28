@@ -35,10 +35,11 @@ import org.jetbrains.annotations.Nullable;
  * return with saved state, the work runs with this as its task wait sink, so its wait arms a wake of the consumer
  * instead of suspending it, and the consumer goes on with the rest. The last work left runs as it would alone.
  */
-abstract class SideWork implements TaskWait.Sink {
+abstract class SideWork implements HeldWork.Held, TaskWait.Sink {
     private final Runnable wake = this::wake;
     private @Nullable TaskWait armed;
     private boolean hasOtherWork;
+    private boolean isHeld;
     // whether the consumer of the work runs a driver, see isInDriver()
     private boolean isInDriver;
     private boolean isWaiting;
@@ -68,17 +69,19 @@ abstract class SideWork implements TaskWait.Sink {
         pending = wait;
     }
 
-    /**
-     * Whether the work waits, and its wake has not signalled the consumer yet.
-     */
-    final boolean isWaiting() {
-        return isWaiting && !isWoken;
+    @Override
+    public final @Nullable Throwable letGo(@Nullable Throwable failure) {
+        return closeWait(failure);
     }
 
     /**
      * Closes and clears any armed or pending task wait, folding cleanup failures into {@code failure}.
      */
     final @Nullable Throwable closeWait(@Nullable Throwable failure) {
+        if (isHeld) {
+            isHeld = false;
+            HeldWork.unhold(this);
+        }
         isWaiting = isWoken = false;
         final TaskWait armedWait = armed;
         armed = null;
@@ -89,6 +92,13 @@ abstract class SideWork implements TaskWait.Sink {
             failure = Misc.freeBestEffort(failure, pendingWait);
         }
         return failure;
+    }
+
+    /**
+     * Whether the work waits, and its wake has not signalled the consumer yet.
+     */
+    final boolean isWaiting() {
+        return isWaiting && !isWoken;
     }
 
     /**
@@ -119,6 +129,7 @@ abstract class SideWork implements TaskWait.Sink {
                 closeWait(th);
                 throw th;
             }
+            isHeld = HeldWork.hold(this);
             return false;
         } catch (Throwable th) {
             closeWait(th);

@@ -342,6 +342,25 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         return token;
     }
 
+    /**
+     * Carries the active cooperative slice across a dispatch preemption that incremented
+     * {@link #mountVersion} without charging time spent suspended off-carrier against the slice.
+     * If a full slice had already elapsed before preemption, starts a fresh slice at
+     * {@code resumedAt} so dispatch preemption never triggers an immediate duplicate yield.
+     */
+    public void carrySliceAcrossPreemption(long previousMountVersion, long beforePoll, long resumedAt, long sliceNanos) {
+        if (sliceMountVersion == previousMountVersion) {
+            sliceMountVersion = mountVersion;
+            final long suspended = resumedAt - beforePoll;
+            if (suspended > 0) {
+                sliceStart += suspended;
+            }
+            if (resumedAt - sliceStart >= sliceNanos) {
+                sliceStart = resumedAt;
+            }
+        }
+    }
+
     @Override
     public boolean fireWait(long token, int reason) {
         while (true) {

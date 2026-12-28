@@ -149,7 +149,7 @@ public final class SampleBySpec {
         final SampleByGrid grid = newGrid(plan, timestampType, scope);
         try {
             return new SampleByBuckets(grid, timestampIndex, timestampType, plan.isLinearFill(), !plan.isFillNone() || plan.isFillInput(), isGridWaiting(plan),
-                    first != null ? scope.shared(first, FirstObservation::new) : null);
+                    first != null ? scope.shared(first, FirstObservation::new) : null, scope.getMemory());
         } catch (Throwable th) {
             Misc.free(grid, th);
             throw th;

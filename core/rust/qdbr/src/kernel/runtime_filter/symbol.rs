@@ -338,6 +338,17 @@ impl SymbolFilterCache {
             .clear();
     }
 
+    pub fn clear_and_free(&mut self) {
+        self.build_name = None;
+        self.build_count = 0;
+        let allocator = self.build_seen.allocator().clone();
+        self.build_seen = AcVec::new_in(allocator.clone());
+        *self
+            .probe_caches
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = AcVec::new_in(allocator);
+    }
+
     /// Captures the build dictionary's stable identity and (when unique, non-shared, and
     /// `count <= SAME_DICT_MAX_SYMBOLS`) an owned copy of its `seen` bitset. OOM-safe.
     pub fn capture_build_seen(&mut self, build_symbols: &Symbols, seen: &[u64]) {

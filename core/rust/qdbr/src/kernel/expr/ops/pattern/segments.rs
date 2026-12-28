@@ -39,6 +39,7 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::pattern::search::{Needle, SearchEncoding};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8};
+use crate::kernel::simd::Simd as Isa;
 
 /// What a wildcard of one character steps over.
 pub trait Steps<E: Encoding>: 'static {
@@ -190,12 +191,17 @@ impl<E: SearchEncoding> Segment<E> {
 
     /// The end of the segment in `text` when it matches from `at` on.
     #[inline(always)]
-    fn match_from<S: Steps<E>>(&self, text: &[E::Unit], mut at: usize) -> Option<usize> {
+    fn match_from<S: Steps<E>, T: Isa>(
+        &self,
+        simd: T,
+        text: &[E::Unit],
+        mut at: usize,
+    ) -> Option<usize> {
         for piece in self.pieces.iter() {
             at = match piece {
                 Piece::Literal { needle, has_half } => {
                     let end = at + needle.len();
-                    if !needle.is_at(text, at) || *has_half && !is_whole::<E>(text, at, end) {
+                    if !needle.is_at(simd, text, at) || *has_half && !is_whole::<E>(text, at, end) {
                         return None;
                     }
                     end
@@ -214,12 +220,19 @@ impl<E: SearchEncoding> Segment<E> {
 
     /// The start of the segment in `text` when it matches up to `at`.
     #[inline(always)]
-    fn match_to<S: Steps<E>>(&self, text: &[E::Unit], mut at: usize) -> Option<usize> {
+    fn match_to<S: Steps<E>, T: Isa>(
+        &self,
+        simd: T,
+        text: &[E::Unit],
+        mut at: usize,
+    ) -> Option<usize> {
         for piece in self.pieces.iter().rev() {
             at = match piece {
                 Piece::Literal { needle, has_half } => {
                     let start = at.checked_sub(needle.len())?;
-                    if !needle.is_at(text, start) || *has_half && !is_whole::<E>(text, start, at) {
+                    if !needle.is_at(simd, text, start)
+                        || *has_half && !is_whole::<E>(text, start, at)
+                    {
                         return None;
                     }
                     start
@@ -237,15 +250,20 @@ impl<E: SearchEncoding> Segment<E> {
         Some(at)
     }
 
-    /// The end of the leftmost match in `text` from `from` on.
+    /// The end of the leftmost match in `text` from `from` on, using the active SIMD tier.
     #[inline(always)]
-    fn find<S: Steps<E>>(&self, text: &[E::Unit], from: usize) -> Option<usize> {
+    fn find_with<S: Steps<E>, T: Isa>(
+        &self,
+        simd: T,
+        text: &[E::Unit],
+        from: usize,
+    ) -> Option<usize> {
         let Some((needle, before)) = self.key.and_then(|(at, before)| match self.pieces.get(at) {
             Some(Piece::Literal { needle, .. }) => Some((needle, before)),
             _ => None,
         }) else {
             for at in from..=text.len() {
-                if let Some(end) = self.match_from::<S>(text, at) {
+                if let Some(end) = self.match_from::<S, T>(simd, text, at) {
                     return Some(end);
                 }
             }
@@ -253,8 +271,8 @@ impl<E: SearchEncoding> Segment<E> {
         };
         let mut from = from + before;
         loop {
-            let found = needle.find(text, from)?;
-            if let Some(end) = self.match_from::<S>(text, found - before) {
+            let found = needle.find_with(simd, text, from)?;
+            if let Some(end) = self.match_from::<S, T>(simd, text, found - before) {
                 return Some(end);
             }
             from = found + 1;
@@ -348,26 +366,56 @@ impl<E: SearchEncoding> Segments<E> {
         }
     }
 
-    /// Whether `text` matches the pattern.
+    /// Whether `text` matches the pattern, using the active SIMD tier.
     #[inline(always)]
-    pub fn is_match<S: Steps<E>>(&self, text: &[E::Unit]) -> bool {
-        self.try_match::<S>(text).is_some()
+    pub fn is_match_with<S: Steps<E>, T: Isa>(&self, simd: T, text: &[E::Unit]) -> bool {
+        self.try_match_with::<S, T>(simd, text).is_some()
     }
 
-    /// [`Segments::is_match`], `Some` when it is true.
+    /// [`Segments::is_match_with`], `Some` when it is true.
     #[inline(always)]
-    fn try_match<S: Steps<E>>(&self, text: &[E::Unit]) -> Option<()> {
-        let mut at = self.first.match_from::<S>(text, 0)?;
+    fn try_match_with<S: Steps<E>, T: Isa>(&self, simd: T, text: &[E::Unit]) -> Option<()> {
+        let mut at = self.first.match_from::<S, T>(simd, text, 0)?;
         let Some(last) = &self.last else {
             return (at == text.len()).then_some(());
         };
-        let end = last.match_to::<S>(text, text.len())?;
+        let end = last.match_to::<S, T>(simd, text, text.len())?;
         let text = text.get(..end)?;
         for segment in self.middle.iter() {
-            at = segment.find::<S>(text, S::forward(text, at, segment.gap)?)?;
+            at = segment.find_with::<S, T>(simd, text, S::forward(text, at, segment.gap)?)?;
         }
         (at <= end).then_some(())?;
         S::forward(text, at, last.gap).map(|_| ())
+    }
+
+    /// Whether `text` matches the pattern.
+    #[cfg(test)]
+    pub fn is_match<S: Steps<E>>(&self, text: &[E::Unit]) -> bool {
+        use crate::kernel::simd::{dispatch, SimdTask, Tier};
+
+        struct IsMatch<'a, E: SearchEncoding, S> {
+            segments: &'a Segments<E>,
+            text: &'a [E::Unit],
+            steps: std::marker::PhantomData<S>,
+        }
+
+        impl<E: SearchEncoding, S: Steps<E>> SimdTask for IsMatch<'_, E, S> {
+            type Output = bool;
+
+            #[inline(always)]
+            fn run<T: Isa>(self, simd: T) -> bool {
+                self.segments.is_match_with::<S, T>(simd, self.text)
+            }
+        }
+
+        dispatch(
+            Tier::detect(),
+            IsMatch::<E, S> {
+                segments: self,
+                text,
+                steps: std::marker::PhantomData,
+            },
+        )
     }
 }
 

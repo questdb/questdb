@@ -207,17 +207,32 @@ pub fn sort_run<E: Entry>(
 
 /// Whether the keys of `run` are [`KeyOrder::Rising`].
 pub fn is_rising<E: Entry>(tier: Tier, run: &[E]) -> bool {
-    all_pairs(tier, run, |a, b| a.is_at_most(b))
+    all_pairs(
+        tier,
+        run,
+        #[inline(always)]
+        |a, b| a.is_at_most(b),
+    )
 }
 
 /// Whether the keys of `run` are [`KeyOrder::Falling`].
 pub fn is_falling<E: Entry>(tier: Tier, run: &[E]) -> bool {
-    all_pairs(tier, run, |a, b| !a.is_at_most(b))
+    all_pairs(
+        tier,
+        run,
+        #[inline(always)]
+        |a, b| !a.is_at_most(b),
+    )
 }
 
 /// Whether no key of `run` is above the one before.
 pub fn never_rises<E: Entry>(tier: Tier, run: &[E]) -> bool {
-    all_pairs(tier, run, |a, b| b.is_at_most(a))
+    all_pairs(
+        tier,
+        run,
+        #[inline(always)]
+        |a, b| b.is_at_most(a),
+    )
 }
 
 /// Sorts a run whose keys only rise or only fall, and tells whether they do.
@@ -244,15 +259,16 @@ fn sort_ordered<E: Entry>(tier: Tier, run: &mut [E]) -> bool {
     true
 }
 
-/// A loop that [`dispatch`] compiles for each tier, short enough for the compiler to
-/// put its body there.
+/// A loop that [`dispatch`] compiles for each tier. Pass an `#[inline(always)]` `FnMut`
+/// closure (never `FnOnce`, whose `call_once` shim lacks the attribute and drops back to
+/// baseline SSE2 on x86-64); closures that consume captures should implement [`SimdTask`].
 pub struct Loop<F>(pub F);
 
-impl<T, F: FnOnce() -> T> SimdTask for Loop<F> {
+impl<T, F: FnMut() -> T> SimdTask for Loop<F> {
     type Output = T;
 
     #[inline(always)]
-    fn run<S: Simd>(self, _simd: S) -> T {
+    fn run<S: Simd>(mut self, _simd: S) -> T {
         (self.0)()
     }
 }
@@ -262,9 +278,18 @@ impl<T, F: FnOnce() -> T> SimdTask for Loop<F> {
 #[inline(always)]
 fn all_pairs<E: Entry>(tier: Tier, run: &[E], test: impl Fn(&E, &E) -> bool) -> bool {
     let next = run.get(1..).unwrap_or(&[]);
-    let holds = || {
-        let mut blocks = run.chunks(PAIR_BLOCK).zip(next.chunks(PAIR_BLOCK));
-        blocks.all(|(a, b)| a.iter().zip(b).fold(true, |all, (a, b)| all & test(a, b)))
+    let holds = #[inline(always)]
+    || {
+        for (a, b) in run.chunks(PAIR_BLOCK).zip(next.chunks(PAIR_BLOCK)) {
+            let mut is_ok = true;
+            for (a, b) in a.iter().zip(b) {
+                is_ok &= test(a, b);
+            }
+            if !is_ok {
+                return false;
+            }
+        }
+        true
     };
     dispatch(tier, Loop(holds))
 }
@@ -273,10 +298,14 @@ fn all_pairs<E: Entry>(tier: Tier, run: &[E], test: impl Fn(&E, &E) -> bool) -> 
 /// holds, by the bit of the first of the two.
 #[inline(always)]
 pub fn pairs<E: Entry>(tier: Tier, entries: &[E], test: impl Fn(&E, &E) -> bool) -> u64 {
-    let pairs = entries.iter().zip(entries.get(1..).unwrap_or(&[]));
-    let bits = || {
-        let pairs = pairs.take(PAIR_BLOCK).enumerate();
-        pairs.fold(0, |bits, (at, (a, b))| bits | (test(a, b) as u64) << at)
+    let bits = #[inline(always)]
+    || {
+        let len = entries.len().saturating_sub(1).min(PAIR_BLOCK);
+        let mut mask = 0u64;
+        for at in 0..len {
+            mask |= (test(&entries[at], &entries[at + 1]) as u64) << at;
+        }
+        mask
     };
     dispatch(tier, Loop(bits))
 }
@@ -290,7 +319,12 @@ fn merge_stretches<E: Entry>(tier: Tier, run: &mut [E], other: &mut [E], room: &
     let mut stretches: [&[E]; MAX_STRETCHES] = [&[]; MAX_STRETCHES];
     let (mut count, mut from) = (0, 0);
     for block in (0..run.len()).step_by(PAIR_BLOCK) {
-        let mut falls = pairs(tier, &run[block..], |a, b| !a.is_at_most(b));
+        let mut falls = pairs(
+            tier,
+            &run[block..],
+            #[inline(always)]
+            |a, b| !a.is_at_most(b),
+        );
         if count + falls.count_ones() as usize >= max {
             return false;
         }
@@ -395,11 +429,15 @@ fn sort_range<E: Entry>(
 /// The bits in which the words `word` of `entries` differ.
 fn differing_bits<E: Entry>(tier: Tier, entries: &[E], word: usize) -> u64 {
     let first = entries[0].word(word);
-    let differing = || {
+    let differing = #[inline(always)]
+    || {
         // checked here, the word needs no check in the loop, which would keep it scalar
         assert!(word < E::WORDS);
-        let words = entries.iter().map(|entry| entry.word(word));
-        words.fold(0, |bits, word| bits | (word ^ first))
+        let mut bits = 0u64;
+        for entry in entries {
+            bits |= entry.word(word) ^ first;
+        }
+        bits
     };
     dispatch(tier, Loop(differing))
 }
@@ -445,7 +483,8 @@ fn sort_by_bits<E: Entry>(
     }
     let digit = Digit::of(wanted.div_ceil(passes));
     let low = top.saturating_sub(passes * digit.bits()).max(bottom);
-    let bits = |entry: &E| entry.word(word) >> low;
+    let bits = #[inline(always)]
+    move |entry: &E| entry.word(word) >> low;
     let is_other = radix(tier, entries, other, bits, digit, passes);
     (is_other, if low == bottom { 0 } else { low })
 }
@@ -478,6 +517,23 @@ impl Digit {
     }
 }
 
+struct Radix<'a, T, F, const P: usize, const PARTS: usize> {
+    from: &'a mut [T],
+    to: &'a mut [T],
+    bits: F,
+}
+
+impl<T: Copy, F: Fn(&T) -> u64, const P: usize, const PARTS: usize> SimdTask
+    for Radix<'_, T, F, P, PARTS>
+{
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        passes_of::<T, P, PARTS>(self.from, self.to, self.bits)
+    }
+}
+
 /// Sorts `from` by the lowest `passes` digits of what `bits` makes of an item, into
 /// itself or into `to`, of the same size: returns whether into `to`. There are at most
 /// [`MAX_PASSES`] passes, each of which keeps the order of equal items.
@@ -490,15 +546,15 @@ pub fn radix<T: Copy>(
     passes: u32,
 ) -> bool {
     match (passes, digit) {
-        (1, Digit::Six) => dispatch(tier, Loop(|| passes_of::<T, 1, 64>(from, to, bits))),
-        (1, Digit::Eight) => dispatch(tier, Loop(|| passes_of::<T, 1, 256>(from, to, bits))),
-        (1, Digit::Ten) => dispatch(tier, Loop(|| passes_of::<T, 1, 1024>(from, to, bits))),
-        (2, Digit::Six) => dispatch(tier, Loop(|| passes_of::<T, 2, 64>(from, to, bits))),
-        (2, Digit::Eight) => dispatch(tier, Loop(|| passes_of::<T, 2, 256>(from, to, bits))),
-        (2, Digit::Ten) => dispatch(tier, Loop(|| passes_of::<T, 2, 1024>(from, to, bits))),
-        (_, Digit::Six) => dispatch(tier, Loop(|| passes_of::<T, 3, 64>(from, to, bits))),
-        (_, Digit::Eight) => dispatch(tier, Loop(|| passes_of::<T, 3, 256>(from, to, bits))),
-        (_, Digit::Ten) => dispatch(tier, Loop(|| passes_of::<T, 3, 1024>(from, to, bits))),
+        (1, Digit::Six) => dispatch(tier, Radix::<T, _, 1, 64> { from, to, bits }),
+        (1, Digit::Eight) => dispatch(tier, Radix::<T, _, 1, 256> { from, to, bits }),
+        (1, Digit::Ten) => dispatch(tier, Radix::<T, _, 1, 1024> { from, to, bits }),
+        (2, Digit::Six) => dispatch(tier, Radix::<T, _, 2, 64> { from, to, bits }),
+        (2, Digit::Eight) => dispatch(tier, Radix::<T, _, 2, 256> { from, to, bits }),
+        (2, Digit::Ten) => dispatch(tier, Radix::<T, _, 2, 1024> { from, to, bits }),
+        (_, Digit::Six) => dispatch(tier, Radix::<T, _, 3, 64> { from, to, bits }),
+        (_, Digit::Eight) => dispatch(tier, Radix::<T, _, 3, 256> { from, to, bits }),
+        (_, Digit::Ten) => dispatch(tier, Radix::<T, _, 3, 1024> { from, to, bits }),
     }
 }
 
@@ -510,7 +566,8 @@ fn passes_of<'a, T: Copy, const P: usize, const PARTS: usize>(
     bits: impl Fn(&T) -> u64,
 ) -> bool {
     assert!(from.len() == to.len() && !from.is_empty() && from.len() < u32::MAX as usize);
-    let part = |bits: u64, pass: usize| (bits >> (pass as u32 * PARTS.ilog2())) as usize % PARTS;
+    let part = #[inline(always)]
+    |bits: u64, shift: u32| (bits >> shift) as usize % PARTS;
     let mut counts = [[0u32; PARTS]; P];
     let mut counts_b = [[0u32; PARTS]; P];
     let (pairs, rest) = from.as_chunks::<2>();
@@ -518,14 +575,16 @@ fn passes_of<'a, T: Copy, const P: usize, const PARTS: usize>(
         let bits_a = bits(a);
         let bits_b = bits(b);
         for pass in 0..P {
-            counts[pass][part(bits_a, pass)] += 1;
-            counts_b[pass][part(bits_b, pass)] += 1;
+            let shift = pass as u32 * PARTS.ilog2();
+            counts[pass][part(bits_a, shift)] += 1;
+            counts_b[pass][part(bits_b, shift)] += 1;
         }
     }
     for item in rest {
         let bits = bits(item);
-        for pass in 0..P {
-            counts[pass][part(bits, pass)] += 1;
+        for (pass, count) in counts.iter_mut().enumerate() {
+            let shift = pass as u32 * PARTS.ilog2();
+            count[part(bits, shift)] += 1;
         }
     }
     for pass in 0..P {
@@ -535,18 +594,20 @@ fn passes_of<'a, T: Copy, const P: usize, const PARTS: usize>(
     }
     let mut is_other = false;
     for (pass, starts) in counts.iter_mut().enumerate() {
-        if starts[part(bits(&from[0]), pass)] as usize == from.len() {
+        let shift = pass as u32 * PARTS.ilog2();
+        if starts[part(bits(&from[0]), shift)] as usize == from.len() {
             continue;
         }
         let mut start = 0;
         for count in starts.iter_mut() {
             start += replace(count, start);
         }
+        let to_ptr = to.as_mut_ptr();
         for item in from.iter() {
-            let next = &mut starts[part(bits(item), pass)];
+            let next = &mut starts[part(bits(item), shift)];
             // SAFETY: the starts of the parts and their sizes, which this loop adds one
             // by one, sum up to at most the size of `from`, which is that of `to`.
-            unsafe { *to.get_unchecked_mut(*next as usize) = *item };
+            unsafe { *to_ptr.add(*next as usize) = *item };
             *next += 1;
         }
         swap(&mut from, &mut to);

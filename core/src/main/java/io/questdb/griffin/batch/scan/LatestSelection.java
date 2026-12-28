@@ -221,6 +221,25 @@ final class LatestSelection extends RowSelection {
     }
 
     /**
+     * Resets per-morsel candidate predicate and active key-read state when a driver leaves its morsel early.
+     */
+    @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        if (predicate != null) {
+            try {
+                predicate.leaveMorsel();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        failure = Misc.freeBestEffort(failure, cursor);
+        cursor = null;
+        reader = null;
+        keys = null;
+        heapKeys = null;
+        return releaseCandidates(failure);
+    }
+
+    /**
      * Prepares the read for the execution of {@code executionContext}.
      */
     void open(SqlExecutionContext executionContext) {

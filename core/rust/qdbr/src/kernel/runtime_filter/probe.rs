@@ -879,36 +879,6 @@ impl SimdTask for ProbeSingleI64ScalarTask<'_> {
     }
 }
 
-struct ProbeScalarVectorTask<'a> {
-    data: &'a FilterData,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    vec: &'a crate::kernel::expr::vector::Vector,
-    probe_symbols: Option<Symbols>,
-    pass_null: bool,
-    utf8_buf: &'a mut AcVec<u8>,
-}
-
-impl SimdTask for ProbeScalarVectorTask<'_> {
-    type Output = KernelResult<bool>;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> KernelResult<bool> {
-        // SAFETY: caller guarantees valid vector and symbol descriptor.
-        unsafe {
-            probe_scalar_vector_value(
-                self.data,
-                self.filter_ty,
-                self.probe_ty,
-                self.vec,
-                self.probe_symbols,
-                self.pass_null,
-                self.utf8_buf,
-            )
-        }
-    }
-}
-
 macro_rules! def_slice_task {
     ($name:ident, $val:ty, $func:ident) => {
         struct $name<'a, 'o> {
@@ -1240,9 +1210,9 @@ unsafe fn probe_single_key(
 
     // Constant / scalar column fast path: test 1 value -> emit all or only errored rows.
     if vec.is_scalar() {
-        let passes = dispatch(
-            tier,
-            ProbeScalarVectorTask {
+        // SAFETY: caller guarantees valid vector and symbol descriptor.
+        let passes = unsafe {
+            probe_scalar_vector_value(
                 data,
                 filter_ty,
                 probe_ty,
@@ -1250,8 +1220,8 @@ unsafe fn probe_single_key(
                 probe_symbols,
                 pass_null,
                 utf8_buf,
-            },
-        )?;
+            )
+        }?;
         if passes {
             return emit_all(active_count, input_selection, out_selection);
         }

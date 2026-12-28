@@ -350,9 +350,18 @@ impl Writer {
         let rest = buckets.get(first..).unwrap_or_default();
         let own = data.keys.get(first..).unwrap_or_default();
         let lines = starts.split_last().map_or(&[][..], |(_, lines)| lines);
-        let taken = self
-            .picks
-            .find(lines, keys, spec.is_data_first, lasting, (rest, own))?;
+        let fixed_width = match (keys.len, lines.first(), lines.last()) {
+            (1, Some(&first), Some(&last)) => grid.buckets.fixed_width(first, last),
+            _ => None,
+        };
+        let taken = self.picks.find(
+            lines,
+            keys,
+            spec.is_data_first,
+            lasting,
+            fixed_width,
+            (rest, own),
+        )?;
         let rows = &(first..first + taken);
         let count = lines.len() * keys.len as usize;
         if spec.has_ways {

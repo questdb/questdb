@@ -269,7 +269,10 @@ pub fn each_run<R: Row>(
     let (columns, sel) = &neighbours::<R>(columns, sel);
     if let (Sel::All(rows), Some(values)) = (sel, R::dense(columns)) {
         let values = values.get(..*rows).unwrap_or_default();
-        return values.chunks(RUN).try_for_each(f);
+        for chunk in values.chunks(RUN) {
+            f(chunk)?;
+        }
+        return Ok(());
     }
     let mut run = [const { MaybeUninit::uninit() }; RUN];
     for from in (0..sel.len()).step_by(RUN) {

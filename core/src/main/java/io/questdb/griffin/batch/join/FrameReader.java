@@ -46,6 +46,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
@@ -89,6 +90,8 @@ public final class FrameReader implements TimeSlave {
     private final FrameTable table;
     // cached address of description during an execution
     private long address;
+    // the TableRows reading through this reader, used to verify no pending stage holds freed frames
+    private @Nullable TableRows attachedRows;
     // whether this reader has been closed so close() is idempotent
     private boolean isClosed;
     // whether the decoded frames of the reader are under its driver's frame pages until it releases them, see capFrames()
@@ -306,6 +309,18 @@ public final class FrameReader implements TimeSlave {
         return table.getFrameBytes();
     }
 
+    RecordMetadata getMetadata() {
+        return table.getMetadata();
+    }
+
+    boolean isLimited() {
+        return isLimited;
+    }
+
+    void setAttachedRows(TableRows rows) {
+        attachedRows = rows;
+    }
+
     /**
      * The owner of the pages of the table on which the values of column {@code column} of the open frame lie, which stay
      * mapped, or null when they lie elsewhere.
@@ -393,6 +408,8 @@ public final class FrameReader implements TimeSlave {
      * next step opens the frames it reads again.
      */
     public void releaseFrames() {
+        assert attachedRows == null || !attachedRows.hasPendingFrameBatch()
+                : "releasing decoded Parquet frames while a stage still holds raw frame columns";
         source.viewPool().releaseDecodedFrameBuffers();
         isHoldingFrames = false;
         isReleased = true;

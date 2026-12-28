@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarCursorPredicate;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.table.WaitWalFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -63,6 +64,32 @@ public final class DeferredScalarPredicate extends BooleanFunction implements Un
     public DeferredScalarPredicate(ScalarCursorPredicate predicate, BoundExpression expression, @Nullable ExpressionPlanData.ScalarResults results) {
         this.predicate = predicate;
         this.read = results != null ? results.shareRead(expression) : new SharedRead();
+    }
+
+    /**
+     * Closes pending {@link WaitWalFunction} waits before releasing {@link DeferredScalarPredicate} {@link SharedWork}
+     * claims when a driver leaves a morsel early, folding any cleanup failures into {@code failure}.
+     */
+    static @Nullable Throwable leaveWaitingFunctions(@Nullable Throwable failure, ObjList<Function> waitingFunctions) {
+        for (int i = 0, n = waitingFunctions.size(); i < n; i++) {
+            if (waitingFunctions.getQuick(i) instanceof WaitWalFunction wait) {
+                try {
+                    wait.closePending();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+        }
+        for (int i = 0, n = waitingFunctions.size(); i < n; i++) {
+            if (waitingFunctions.getQuick(i) instanceof DeferredScalarPredicate scalar) {
+                try {
+                    scalar.leaveMorsel();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+        }
+        return failure;
     }
 
     @Override
@@ -113,6 +140,13 @@ public final class DeferredScalarPredicate extends BooleanFunction implements Un
         return false;
     }
 
+    /**
+     * Releases any pending WAL wait and {@link SharedWork} worker role this driver holds when leaving a morsel early.
+     */
+    public void leaveMorsel() {
+        read.leave(this);
+    }
+
     @Override
     public void offerStateTo(Function that) {
         // the predicates of the drivers share the read
@@ -155,6 +189,11 @@ public final class DeferredScalarPredicate extends BooleanFunction implements Un
             readCount = 0;
             work.reset();
             return cleanupFailure;
+        }
+
+        private void leave(DeferredScalarPredicate caller) {
+            work.leave(caller.user);
+            caller.user.close();
         }
 
         /** Reads the sub-queries for {@code caller} unless they are read, or waits for the driver that reads them. */

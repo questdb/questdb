@@ -37,8 +37,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::key_columns::{hash_rows, KeyForm};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::{copy_row, RowBuffer, RowRun};
-use crate::kernel::simd::{dispatch, Tier, CHUNK};
-use crate::kernel::sort::run::Loop;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 
 /// The bytes of rows that a partition should have: the second-level cache of a core
 /// holds them with an index over them.
@@ -198,6 +197,11 @@ impl Spread {
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Total memory currently held by this spread's row buffers.
+    pub fn allocated_bytes(&self) -> usize {
+        self.parts.iter().map(RowBuffer::allocated_bytes).sum()
     }
 
     /// Moves everything out, for a task that splits the rows.
@@ -383,10 +387,17 @@ impl Spread {
                         let run: &RowRun = run;
                         let (parts, rest) = own.split_at(run.rows);
                         own = rest;
-                        let moved = &mut moved;
                         // SAFETY: `count_parts` validated every partition index and exact row count.
-                        let task = || unsafe { move_rows(run, stride, parts, &mut next, moved) };
-                        dispatch(tier, Loop(task))?;
+                        dispatch(
+                            tier,
+                            MoveRows {
+                                run,
+                                stride,
+                                parts,
+                                next: &mut next,
+                                moved: &mut moved,
+                            },
+                        )?;
                     }
                     self.parts = parts;
                     return Ok(());
@@ -505,6 +516,26 @@ fn count_parts(
     Ok(())
 }
 
+/// Moves a run of rows into per-partition buffers, compiled for the active SIMD tier.
+struct MoveRows<'a, F> {
+    run: &'a RowRun,
+    stride: usize,
+    parts: &'a [u16],
+    next: &'a mut [u64],
+    moved: &'a mut F,
+}
+
+impl<F: FnMut(u64, u64) -> KernelResult<()>> SimdTask for MoveRows<'_, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> KernelResult<()> {
+        // SAFETY: `Spread::split_by` constructs `MoveRows` only after `prepare_counted`
+        // validated every partition index and allocated exact room for every run's rows.
+        unsafe { move_rows(self.run, self.stride, self.parts, self.next, self.moved) }
+    }
+}
+
 /// Moves each row of `run` to the address that its partition in `parts` has in `next`, and that
 /// one behind the row.
 ///
@@ -516,7 +547,7 @@ unsafe fn move_rows(
     stride: usize,
     parts: &[u16],
     next: &mut [u64],
-    moved: impl FnMut(u64, u64) -> KernelResult<()>,
+    moved: &mut impl FnMut(u64, u64) -> KernelResult<()>,
 ) -> KernelResult<()> {
     /// Rows of `SIZE` bytes, in a loop that knows their size.
     ///
@@ -527,7 +558,7 @@ unsafe fn move_rows(
         mut from: u64,
         parts: &[u16],
         next: &mut [u64],
-        mut moved: impl FnMut(u64, u64) -> KernelResult<()>,
+        moved: &mut impl FnMut(u64, u64) -> KernelResult<()>,
     ) -> KernelResult<()> {
         for &part in parts {
             // SAFETY: forwarded to the caller.
@@ -554,7 +585,6 @@ unsafe fn move_rows(
             40 => each::<40>(from, parts, next, moved),
             48 => each::<48>(from, parts, next, moved),
             _ => {
-                let mut moved = moved;
                 for (at, &part) in parts.iter().enumerate() {
                     let from = from + (at * stride) as u64;
                     let next = next.get_unchecked_mut(part as usize);

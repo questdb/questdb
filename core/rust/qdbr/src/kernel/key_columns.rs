@@ -624,6 +624,13 @@ impl KeyReader {
         Ok(reader)
     }
 
+    /// Fixed bytes owned by a renewed boxed [`KeyReader`] that dropping it releases.
+    pub fn base_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.readers.capacity() * size_of::<ColumnReader>()
+            + self.translations.capacity() * size_of::<Translation>()
+    }
+
     /// Reads the keys of `rows` rows, at most [`BATCH_ROWS`], and returns the error of
     /// the first row whose key failed. `own` has the index of each key column in
     /// `columns`.

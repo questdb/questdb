@@ -54,7 +54,7 @@ use crate::kernel::group::stream::StreamSpec;
 use crate::kernel::group::table::{merge_states, GroupRun, Groups, Merging, StoredGroups};
 use crate::kernel::key_columns::has_same_key;
 use crate::kernel::key_spec::KeySpec;
-use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::lists::{pop, renew_room, Excess, Renew};
 use crate::kernel::row_store::RowArray;
 use crate::kernel::simd::Tier;
 use crate::kernel::BATCH_ROWS;
@@ -77,11 +77,66 @@ struct Former {
 /// join.
 const TABLE_GROUPS: usize = BATCH_ROWS;
 
+/// The widest bucket key stored inline in a [`Piece`] without heap allocation.
+pub(super) const INLINE_KEY_BYTES: usize = 16;
+/// The widest single-group aggregate state stored inline in a [`Piece`] without heap allocation.
+pub(super) const INLINE_STATE_BYTES: usize = 64;
+/// Maximum recycled [`RowArray`] buffers retained per kind in an [`Exchange`].
+const MAX_SPARE_ARRAYS: usize = 4;
+
+/// Inline 16-byte-aligned byte buffer for small boundary bucket keys and single-group states.
+#[repr(align(16))]
+pub(super) struct InlineBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> InlineBytes<N> {
+    pub const fn zeroed() -> Self {
+        Self([0; N])
+    }
+
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+
+    #[inline(always)]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+}
+
+/// The key of a boundary bucket, stored inline when small to avoid per-morsel heap allocations.
+pub(super) enum BucketKey {
+    Inline(InlineBytes<INLINE_KEY_BYTES>),
+    Heap(Box<RowArray, QdbAllocator>),
+}
+
+impl BucketKey {
+    #[inline(always)]
+    pub fn row(&self) -> u64 {
+        match self {
+            BucketKey::Inline(bytes) => bytes.as_ptr() as u64,
+            BucketKey::Heap(rows) => rows.row(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn row_mut(&mut self) -> u64 {
+        match self {
+            BucketKey::Inline(bytes) => bytes.as_mut_ptr() as u64,
+            BucketKey::Heap(rows) => rows.row(0),
+        }
+    }
+}
+
 /// The groups of a [`Piece`].
-#[allow(clippy::large_enum_variant)] // few pieces are there at once
-enum Held {
-    Rows(StoredGroups),
-    Table(Groups),
+pub(super) enum Held {
+    /// A single keyless bucket state stored inline without heap allocation.
+    Single {
+        state: InlineBytes<INLINE_STATE_BYTES>,
+        size: usize,
+    },
+    Rows(Box<StoredGroups, QdbAllocator>),
+    Table(Box<Groups, QdbAllocator>),
     /// A bucket whose update or merge failed with a query error. It holds no groups and only
     /// carries `Piece::bucket` so earlier morsels with a different bucket still close and emit.
     Failed,
@@ -90,9 +145,25 @@ enum Held {
 impl Held {
     fn run(&self) -> GroupRun {
         match self {
+            Held::Single { state, size } => GroupRun {
+                rows: 1,
+                keys: 0,
+                key_stride: 0,
+                states: state.as_ptr() as u64,
+                state_stride: *size,
+            },
             Held::Rows(rows) => rows.run(),
             Held::Table(table) => table.run(),
             Held::Failed => GroupRun::EMPTY,
+        }
+    }
+
+    fn states_mut(&mut self) -> u64 {
+        match self {
+            Held::Single { state, .. } => state.as_mut_ptr() as u64,
+            Held::Rows(rows) => rows.states.row(0),
+            Held::Table(table) => table.states().row(0),
+            Held::Failed => 0,
         }
     }
 }
@@ -100,7 +171,7 @@ impl Held {
 /// The groups of a bucket in one or more morsels.
 pub(super) struct Piece {
     /// The key of the bucket.
-    pub bucket: RowArray,
+    pub bucket: BucketKey,
     groups: Held,
     memory: AcVec<Arc<Memory, QdbAllocator>>,
 }
@@ -114,7 +185,7 @@ impl Piece {
         matches!(self.groups, Held::Failed)
     }
 
-    fn failed(bucket: RowArray, memory: AcVec<Arc<Memory, QdbAllocator>>) -> Self {
+    fn failed(bucket: BucketKey, memory: AcVec<Arc<Memory, QdbAllocator>>) -> Self {
         Self { bucket, groups: Held::Failed, memory }
     }
 }
@@ -257,24 +328,40 @@ impl StreamGrouping {
             let right_edge = right.right;
             let (piece, right_boundary) = match (left.piece, right.piece) {
                 (Some(left), Some(right)) if left.is_failed() || right.is_failed() => {
-                    let failed = if left.is_failed() { left } else { right };
+                    let (failed, dropped) = if left.is_failed() {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    exchange.recycle_piece(dropped);
                     (Some(Piece::failed(failed.bucket, failed.memory)), None)
                 }
                 (Some(left), Some(right)) => {
                     let Piece { bucket, groups, memory: left_memory } = left;
+                    let right_run = right.groups();
                     // SAFETY: the pieces are complete, this is the only use of their states, and
                     // what they point at stays with the result.
-                    match unsafe { exchange.merge_groups(&spec.groups, groups, &right.groups()) } {
+                    let merged = unsafe { exchange.merge_groups(&spec.groups, groups, &right_run) };
+                    let Piece {
+                        bucket: right_bucket,
+                        groups: right_groups,
+                        memory: right_memory,
+                    } = right;
+                    exchange.recycle_held(right_groups);
+                    drop(right_bucket);
+                    match merged {
                         Ok(groups) => {
                             let memory =
-                                exchange.merge_memory(&spec.groups, left_memory, right.memory)?;
+                                exchange.merge_memory(&spec.groups, left_memory, right_memory)?;
                             (Some(Piece { bucket, groups, memory }), right_edge)
                         }
                         Err(error) if error.is_query() => {
                             if query_error.is_none() {
                                 query_error = Some(error);
                             }
-                            complete[2] = None;
+                            if let Some(dropped) = complete[2].take() {
+                                exchange.recycle_piece(dropped);
+                            }
                             (Some(Piece::failed(bucket, left_memory)), None)
                         }
                         Err(error) => return Err(error),
@@ -322,7 +409,7 @@ fn heaps_of_groups(spec: &GroupSpec, allocator: &QdbAllocator) -> KernelResult<A
 }
 
 fn is_same_bucket(key: &KeySpec, a: &Piece, b: &Piece) -> KernelResult<bool> {
-    let (a, b) = (a.bucket.row(0) as *const u8, b.bucket.row(0) as *const u8);
+    let (a, b) = (a.bucket.row() as *const u8, b.bucket.row() as *const u8);
     // SAFETY: both are keys of buckets, whose texts the pieces keep.
     unsafe { has_same_key(&key.shape, &key.layout, a, b) }
 }
@@ -334,8 +421,8 @@ fn is_bucket_before(key: &KeySpec, a: &Piece, b: &Piece) -> KernelResult<bool> {
     }
     // SAFETY: both rows follow `key.layout`, whose field 0 is an `i64` timestamp at `field.offset`.
     let (a, b) = unsafe {
-        let a = (a.bucket.row(0) as *const u8).add(field.offset) as *const i64;
-        let b = (b.bucket.row(0) as *const u8).add(field.offset) as *const i64;
+        let a = (a.bucket.row() as *const u8).add(field.offset) as *const i64;
+        let b = (b.bucket.row() as *const u8).add(field.offset) as *const i64;
         (a.read_unaligned(), b.read_unaligned())
     };
     Ok(a < b)
@@ -350,9 +437,27 @@ pub(super) struct Exchange {
     /// The heaps before, oldest first, which groups of the morsel and pieces may point at.
     former: AcVec<Former>,
     /// What a piece that joins another one needs, and the table for the next ones.
-    merging: Option<Merging>,
-    table: Option<Groups>,
+    merging: Option<Box<Merging, QdbAllocator>>,
+    table: Option<Box<Groups, QdbAllocator>>,
+    /// Recycled key and state arrays from completed or merged boundary pieces.
+    spare_keys: AcVec<RowArray>,
+    spare_states: AcVec<RowArray>,
     tier: Tier,
+}
+
+fn renew_spares(spares: &mut AcVec<RowArray>, excess: &mut Excess) {
+    while spares.last_mut().is_some_and(|own| {
+        own.renew(excess);
+        own.capacity() == 0
+    }) {
+        pop(spares);
+    }
+    for own in spares.iter_mut() {
+        own.clear();
+    }
+    if spares.is_empty() {
+        renew_room(spares, excess);
+    }
 }
 
 impl Renew for Exchange {
@@ -360,9 +465,20 @@ impl Renew for Exchange {
         self.heaps.iter_mut().for_each(|own| own.renew(excess));
         self.first = 0;
         self.former.renew(excess);
-        // only the morsels of long buckets need them
-        self.merging = None;
-        self.table = None;
+        if let Some(merging) = &mut self.merging {
+            merging.renew(excess);
+            if excess.takes(size_of::<Merging>()) {
+                self.merging = None;
+            }
+        }
+        if let Some(table) = &mut self.table {
+            table.renew(excess);
+            if excess.takes(size_of::<Groups>()) {
+                self.table = None;
+            }
+        }
+        renew_spares(&mut self.spare_keys, excess);
+        renew_spares(&mut self.spare_states, excess);
     }
 }
 
@@ -374,8 +490,37 @@ impl Exchange {
             former: AcVec::new_in(allocator.clone()),
             merging: None,
             table: None,
+            spare_keys: AcVec::new_in(allocator.clone()),
+            spare_states: AcVec::new_in(allocator.clone()),
             tier,
         })
+    }
+
+    /// Takes a recycled key array of `stride`, or makes an empty one.
+    pub fn take_keys(&mut self, stride: usize) -> KernelResult<RowArray> {
+        take_spare(&mut self.spare_keys, stride, self.former.allocator())
+    }
+
+    /// Takes a recycled state array of `stride`, or makes an empty one.
+    pub fn take_states(&mut self, stride: usize) -> KernelResult<RowArray> {
+        take_spare(&mut self.spare_states, stride, self.former.allocator())
+    }
+
+    /// Returns any reusable buffers owned by `piece` back to this driver's spare pools.
+    pub fn recycle_piece(&mut self, piece: Piece) {
+        self.recycle_held(piece.groups);
+    }
+
+    fn recycle_held(&mut self, groups: Held) {
+        if let Held::Rows(stored) = groups {
+            self.recycle_stored(*stored);
+        }
+    }
+
+    fn recycle_stored(&mut self, stored: StoredGroups) {
+        let allocator = self.former.allocator();
+        recycle_spare(&mut self.spare_keys, stored.keys, allocator);
+        recycle_spare(&mut self.spare_states, stored.states, allocator);
     }
 
     /// Drops what the groups of the last morsel point at.
@@ -420,9 +565,9 @@ impl Exchange {
     /// group `first` of the morsel on, which it had when the heaps became new.
     pub fn piece(
         &mut self,
-        bucket: RowArray,
+        bucket: BucketKey,
         first: usize,
-        groups: StoredGroups,
+        groups: Held,
         texts: Arena,
     ) -> KernelResult<Piece> {
         let allocator = self.former.allocator();
@@ -436,12 +581,11 @@ impl Exchange {
             };
             memory.push(Arc::try_new_in(texts, allocator.clone())?)?;
         }
-        let groups = Held::Rows(groups);
         Ok(Piece { bucket, groups, memory })
     }
 
     /// Makes a failed marker for `bucket`, whose key texts live in `texts`.
-    pub fn failed_piece(&self, bucket: RowArray, texts: Arena) -> KernelResult<Piece> {
+    pub fn failed_piece(&self, bucket: BucketKey, texts: Arena) -> KernelResult<Piece> {
         let allocator = self.former.allocator();
         let mut memory = AcVec::new_in(allocator.clone());
         if texts.taken() > 0 {
@@ -481,42 +625,60 @@ impl Exchange {
     unsafe fn merge_groups(
         &mut self,
         spec: &GroupSpec,
-        left: Held,
+        mut left: Held,
         right: &GroupRun,
     ) -> KernelResult<Held> {
         if spec.keys.is_none() {
-            let (into, from) = (left.run().states, right.states);
+            let (into, from) = (left.states_mut(), right.states);
             // SAFETY: both have the only group of a bucket; the rest is up to the caller.
             unsafe { merge_states(spec, &[into], &[from], &mut self.heaps) }?;
             return Ok(left);
         }
         let allocator = self.former.allocator();
-        let work = match &mut self.merging {
-            Some(work) => work,
-            none => none.insert(Merging::new(spec, allocator)),
-        };
+        if self.merging.is_none() {
+            let work = Merging::new(spec, allocator);
+            self.merging = Some(Box::try_new_in(work, allocator.clone())?);
+        }
         let mut table = match left {
             Held::Table(table) => table,
             Held::Rows(rows) => {
                 let mut table = match self.table.take() {
                     Some(table) => table,
-                    None => Groups::new(spec, self.tier, allocator)?,
+                    None => Box::try_new_in(
+                        Groups::new(spec, self.tier, allocator)?,
+                        allocator.clone(),
+                    )?,
                 };
+                let work = self
+                    .merging
+                    .as_deref_mut()
+                    .ok_or_else(|| KernelError::invalid("missing merge workspace"))?;
                 // SAFETY: forwarded to the caller, here and below.
                 unsafe { table.merge(spec, &rows.run(), false, work, &mut self.heaps) }?;
+                let StoredGroups { keys, states } = *rows;
+                let allocator = self.former.allocator();
+                recycle_spare(&mut self.spare_keys, keys, allocator);
+                recycle_spare(&mut self.spare_states, states, allocator);
                 table
             }
-            Held::Failed => {
+            Held::Single { .. } | Held::Failed => {
                 return Err(KernelError::invalid(
-                    "cannot merge a failed stream group piece",
+                    "cannot merge a failed or keyless stream group piece with keys",
                 ));
             }
         };
+        let work = self
+            .merging
+            .as_deref_mut()
+            .ok_or_else(|| KernelError::invalid("missing merge workspace"))?;
         unsafe { table.merge(spec, right, false, work, &mut self.heaps) }?;
         if table.len() < TABLE_GROUPS {
-            let rows = table.take()?;
+            let keys = self.take_keys(spec.key_size())?;
+            let states = self.take_states(spec.state_size)?;
+            let rows = table.take_with(keys, states)?;
             self.table = Some(table);
-            Ok(Held::Rows(rows))
+            let allocator = self.former.allocator().clone();
+            Ok(Held::Rows(Box::try_new_in(rows, allocator)?))
         } else {
             Ok(Held::Table(table))
         }
@@ -534,5 +696,26 @@ impl Exchange {
             _texts: Arena::new(allocator.clone()),
         };
         Ok(Some(Arc::try_new_in(memory, allocator)?))
+    }
+}
+
+fn take_spare(
+    spares: &mut AcVec<RowArray>,
+    stride: usize,
+    allocator: &QdbAllocator,
+) -> KernelResult<RowArray> {
+    while let Some(mut array) = pop(spares) {
+        if array.stride() == stride && array.shares_accounts(allocator) {
+            array.clear();
+            return Ok(array);
+        }
+    }
+    RowArray::new(stride, allocator)
+}
+
+fn recycle_spare(spares: &mut AcVec<RowArray>, mut array: RowArray, allocator: &QdbAllocator) {
+    if spares.len() < MAX_SPARE_ARRAYS && array.capacity() > 0 && array.shares_accounts(allocator) {
+        array.clear();
+        let _ = spares.push(array);
     }
 }

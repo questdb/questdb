@@ -41,6 +41,7 @@ import org.jetbrains.annotations.Nullable;
  * other readers.
  */
 abstract class SharedInput<R extends SharedRows> implements SegmentInput {
+    final HeldWork.Held producerHold = this::yieldProducer;
     final R rows;
     private final IntList columnIndexes;
     // the columns of the input that are SYMBOLs
@@ -175,6 +176,10 @@ abstract class SharedInput<R extends SharedRows> implements SegmentInput {
      */
     final void markComplete() {
         isComplete = true;
+    }
+
+    private @Nullable Throwable yieldProducer(@Nullable Throwable failure) {
+        return rows.yieldProducer(this, failure);
     }
 
     /**

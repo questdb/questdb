@@ -69,6 +69,7 @@ use crate::kernel::partition::Partitioning;
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{Block, RowRun};
 use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier, CHUNK};
+use std::cell::UnsafeCell;
 use std::hint::select_unpredictable;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -212,14 +213,22 @@ impl PlacePartitions {
 /// The keys of a table, a bit for the place of each.
 pub struct KeySet {
     places: Places,
-    bits: Block,
+    bits: UnsafeCell<Block>,
 }
+
+// SAFETY: `bits` is mutated via `UnsafeCell` only during teardown after all probes end.
+unsafe impl Send for KeySet {}
+// SAFETY: as above.
+unsafe impl Sync for KeySet {}
 
 impl KeySet {
     /// The set without a key.
     pub fn empty(allocator: &QdbAllocator) -> Self {
         let places = Places::new(&KeyRange::EMPTY, 0);
-        Self { places, bits: Block::empty(allocator) }
+        Self {
+            places,
+            bits: UnsafeCell::new(Block::empty(allocator)),
+        }
     }
 
     /// The bytes that a set takes.
@@ -228,12 +237,22 @@ impl KeySet {
     }
 
     pub fn new(places: Places, allocator: &QdbAllocator) -> KernelResult<Self> {
-        let bits = Block::zeroed(Self::bytes(places) as usize, allocator)?;
+        let bits = UnsafeCell::new(Block::zeroed(Self::bytes(places) as usize, allocator)?);
         Ok(Self { places, bits })
     }
 
     pub fn size(&self) -> usize {
-        self.bits.size()
+        // SAFETY: `bits` is immutable until teardown.
+        unsafe { (*self.bits.get()).size() }
+    }
+
+    /// Frees the bitset block once no probes read this set.
+    ///
+    /// # Safety
+    /// No other thread reads or mutates this set concurrently.
+    pub unsafe fn free_memory(&self, allocator: &QdbAllocator) {
+        // SAFETY: caller guarantees exclusive access during teardown.
+        unsafe { *self.bits.get() = Block::empty(allocator) };
     }
 
     /// Adds the keys of `run`, and sets `has_repeats` when one was there before. With
@@ -250,7 +269,7 @@ impl KeySet {
         needs_unique: bool,
         has_repeats: &AtomicBool,
     ) {
-        let is_far = self.bits.size() > FAR_BYTES;
+        let is_far = self.size() > FAR_BYTES;
         let mut places = [0; CHUNK];
         for first in (0..run.rows).step_by(CHUNK) {
             if needs_unique && has_repeats.load(Ordering::Relaxed) {
@@ -289,7 +308,8 @@ impl KeySet {
 
     #[inline(always)]
     fn word(&self, at: u64) -> *mut u64 {
-        (self.bits.ptr() as *mut u64).wrapping_add(at as usize)
+        // SAFETY: `bits` is immutable during mark/search.
+        (unsafe { (*self.bits.get()).ptr() } as *mut u64).wrapping_add(at as usize)
     }
 
     /// Sets `bits` in the word `at`, and returns whether one of them was set.
@@ -325,7 +345,7 @@ enum Numbers {
     Places,
     /// By the keys before them: for each 64 places the bits of those with a key, and the
     /// rows of the keys in the words before, see [`Word`].
-    Ranks(Block),
+    Ranks(UnsafeCell<Block>),
 }
 
 /// The bits of 64 places, and the number of the first key among them.
@@ -340,13 +360,18 @@ pub struct Ordered {
     /// number of the row plus one, or 0 without a row. By rank it is what the number of the row
     /// is larger by, 0 where each key has one row, and only a table with a key that has
     /// several has entries.
-    entries: OnceLock<Block>,
-    block: Block,
+    entries: UnsafeCell<OnceLock<Block>>,
+    block: UnsafeCell<Block>,
     /// The rows that it has room for, and those that the build kept.
     rows: usize,
     kept: usize,
     stride: usize,
 }
+
+// SAFETY: `UnsafeCell` fields are mutated exclusively during teardown after all probes finish.
+unsafe impl Send for Ordered {}
+// SAFETY: as above.
+unsafe impl Sync for Ordered {}
 
 impl Ordered {
     /// The bytes that the index of `rows` rows takes, but for the entries by rank, which are
@@ -393,14 +418,17 @@ impl Ordered {
             (Numbers::Places, shift)
         } else {
             // no two partitions share a word
-            (Numbers::Ranks(index), shift.max(u64::BITS.trailing_zeros()))
+            (
+                Numbers::Ranks(UnsafeCell::new(index)),
+                shift.max(u64::BITS.trailing_zeros()),
+            )
         };
         Ok(Self {
             places,
             partitions: PlacePartitions { places, shift },
             numbers,
-            entries,
-            block: Block::new((rows + 1) * stride, allocator)?,
+            entries: UnsafeCell::new(entries),
+            block: UnsafeCell::new(Block::new((rows + 1) * stride, allocator)?),
             rows,
             kept: 0,
             stride,
@@ -421,17 +449,36 @@ impl Ordered {
     }
 
     pub fn size(&self) -> usize {
-        let ranks = match &self.numbers {
-            Numbers::Places => 0,
-            Numbers::Ranks(words) => words.size(),
-        };
-        ranks + self.entries.get().map_or(0, Block::size) + self.block.size()
+        // SAFETY: fields are immutable until teardown.
+        unsafe {
+            let ranks = match &self.numbers {
+                Numbers::Places => 0,
+                Numbers::Ranks(words) => (*words.get()).size(),
+            };
+            ranks + (*self.entries.get()).get().map_or(0, Block::size) + (*self.block.get()).size()
+        }
+    }
+
+    /// Frees the row block, rank words, and entries once no probes read this index.
+    ///
+    /// # Safety
+    /// No other thread reads or mutates this index concurrently.
+    pub unsafe fn free_memory(&self, allocator: &QdbAllocator) {
+        // SAFETY: caller guarantees exclusive access during teardown.
+        unsafe {
+            if let Numbers::Ranks(words) = &self.numbers {
+                *words.get() = Block::empty(allocator);
+            }
+            (*self.entries.get()).take();
+            *self.block.get() = Block::empty(allocator);
+        }
     }
 
     /// The address of the row `number`.
     #[inline(always)]
     pub fn row(&self, number: usize) -> u64 {
-        self.block.ptr() as u64 + (number * self.stride) as u64
+        // SAFETY: `block` is immutable while build/probe reads row addresses.
+        unsafe { (*self.block.get()).ptr() as u64 + (number * self.stride) as u64 }
     }
 
     /// Ends the build, which kept `rows` rows. `needs_entries` tells whether some key has
@@ -439,12 +486,13 @@ impl Ordered {
     pub fn end(&mut self, rows: usize, needs_entries: bool) {
         self.kept = rows;
         if !needs_entries {
-            self.entries.take();
+            self.entries.get_mut().take();
         }
     }
 
     fn entries(&self) -> *mut u32 {
-        let entries = self.entries.get();
+        // SAFETY: `entries` is only mutated via `OnceLock::set` during build or `free_memory` at teardown.
+        let entries = unsafe { (*self.entries.get()).get() };
         entries.map_or(std::ptr::null_mut(), |entries| entries.ptr() as *mut u32)
     }
 
@@ -464,7 +512,10 @@ impl Ordered {
                 search(tier, places, words, lookup, is_large, found)
             }
             (Numbers::Ranks(words_of), is_direct) => {
-                let ranks = Ranks { words: words_of.ptr() as *mut Word };
+                // SAFETY: `words_of` is immutable during search.
+                let ranks = Ranks {
+                    words: unsafe { (*words_of.get()).ptr() } as *mut Word,
+                };
                 if is_direct {
                     let lookup = AtRank { ranks, before, stride };
                     search(tier, places, words, lookup, is_large, found)
@@ -600,7 +651,12 @@ impl Ordered {
                 let entries = PlaceEntries(self.entries());
                 Numbering::Places(entries, self.partitions.places(partition))
             }
-            Numbers::Ranks(words) => Numbering::Ranks(Ranks { words: words.ptr() as *mut Word }),
+            Numbers::Ranks(words) => {
+                // SAFETY: `words` is immutable during build.
+                Numbering::Ranks(Ranks {
+                    words: unsafe { (*words.get()).ptr() } as *mut Word,
+                })
+            }
         }
     }
 
@@ -654,11 +710,13 @@ impl Ordered {
         ranks: Ranks,
         allocator: &QdbAllocator,
     ) -> KernelResult<RankEntries> {
-        if self.entries.get().is_none() {
+        // SAFETY: `OnceLock` handles concurrent initialization during build; teardown has not started.
+        let entries = unsafe { &*self.entries.get() };
+        if entries.get().is_none() {
             // one more than the rows is that of a word without a key
             let size = (self.rows + 1) * size_of::<u32>();
             // another thread may have been faster
-            let _ = self.entries.set(Block::zeroed(size, allocator)?);
+            let _ = entries.set(Block::zeroed(size, allocator)?);
         }
         Ok(RankEntries { ranks, entries: self.entries() })
     }

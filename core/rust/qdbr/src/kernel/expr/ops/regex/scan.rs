@@ -134,8 +134,12 @@ impl<const INVERTED: bool> Test for Lookup<INVERTED> {
     fn test<S: Isa, const N: usize>(self, simd: S, bytes: Simd<u8, N>) -> Mask<i8, N> {
         /// The bit of each high half. The bytes that are not ASCII have none.
         const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
-        let look_up = |table: [u8; 16], halves: Simd<u8, N>| {
-            let tables = Simd::from_array(std::array::from_fn(|lane| table[lane % 16]));
+        let look_up = #[inline(always)]
+        |table: [u8; 16], halves: Simd<u8, N>| {
+            let tables = Simd::from_array(std::array::from_fn(
+                #[inline(always)]
+                |lane| table[lane % 16],
+            ));
             simd.shuffle_lanes(tables, halves.resize(0)).resize::<N>(0)
         };
         let row = look_up(self.0 .0, bytes & Simd::splat(0x0F));
@@ -368,11 +372,12 @@ fn places<S: Isa, T: Text, const N: usize>(
         let block = unsafe { text.block::<N>(len - N) };
         simd.places(test.test(simd, block)) >> (N - (len - at))
     } else {
-        let pieces = 0..count.div_ceil(16);
-        pieces.fold(0, |places, piece| {
+        let mut mask = 0u64;
+        for piece in 0..count.div_ceil(16) {
             let units = text.padded(at + piece * 16);
-            places | simd.places(test.test(simd, units)) << (piece * 16)
-        })
+            mask |= simd.places(test.test(simd, units)) << (piece * 16);
+        }
+        mask
     };
     places & u64::MAX >> (64 - count)
 }

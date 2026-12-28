@@ -819,7 +819,8 @@ impl PeerKey {
                     }
                     States::Each(states, offset) => {
                         for ((first, word), states) in words.zip(states[..rows].chunks(64)) {
-                            let differs = |(&state, row)| {
+                            let differs = #[inline(always)]
+                            |(&state, row)| {
                                 let last = (state as usize + offset) as *mut T;
                                 let value = self.cells.read::<T>(row);
                                 !is_same(last.replace(value), value)

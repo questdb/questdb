@@ -948,14 +948,17 @@ pub fn rank_symbols<E: Entry>(tier: Tier, keys: &SortKeys, entries: &mut [E]) {
             let mask = !((u32::MAX as u64) << shift);
             dispatch(
                 tier,
-                Loop(|| {
-                    for entry in entries.iter_mut() {
-                        let low = entry.word_mut(word);
-                        let sym = (*low >> shift) as u32;
-                        let rank = direction.word(rank(ranks, sym));
-                        *low = (*low & mask) | (rank << shift);
-                    }
-                }),
+                Loop(
+                    #[inline(always)]
+                    || {
+                        for entry in entries.iter_mut() {
+                            let low = entry.word_mut(word);
+                            let sym = (*low >> shift) as u32;
+                            let rank = direction.word(rank(ranks, sym));
+                            *low = (*low & mask) | (rank << shift);
+                        }
+                    },
+                ),
             );
         } else {
             assert!(word + 1 < E::WORDS);
@@ -965,17 +968,21 @@ pub fn rank_symbols<E: Entry>(tier: Tier, keys: &SortKeys, entries: &mut [E]) {
             let hi_mask = u64::MAX >> hi_shift;
             dispatch(
                 tier,
-                Loop(|| {
-                    for entry in entries.iter_mut() {
-                        let sym = (entry.word(word) << hi_shift | entry.word(word + 1) >> lo_shift)
-                            as u32;
-                        let rank = direction.word(rank(ranks, sym));
-                        let low = entry.word_mut(word);
-                        *low = (*low & lo_mask) | (rank >> hi_shift);
-                        let high = entry.word_mut(word + 1);
-                        *high = (*high & hi_mask) | (rank << lo_shift);
-                    }
-                }),
+                Loop(
+                    #[inline(always)]
+                    || {
+                        for entry in entries.iter_mut() {
+                            let sym = (entry.word(word) << hi_shift
+                                | entry.word(word + 1) >> lo_shift)
+                                as u32;
+                            let rank = direction.word(rank(ranks, sym));
+                            let low = entry.word_mut(word);
+                            *low = (*low & lo_mask) | (rank >> hi_shift);
+                            let high = entry.word_mut(word + 1);
+                            *high = (*high & hi_mask) | (rank << lo_shift);
+                        }
+                    },
+                ),
             );
         }
     }

@@ -38,7 +38,12 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.kernel.NativeRuntimeFilters;
+import io.questdb.griffin.batch.plan.RuntimeFilterSpec;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.function.Function;
@@ -218,6 +223,52 @@ public final class JoinTestHooks {
         final NativeSweep sweep = new NativeSweep(leftSide, rightSide, JoinKeyColumns.NONE, null);
         sweep.close();
         sweep.close();
+    }
+
+    @TestOnly
+    public static void verifyRuntimeFilterTerminalGuards() {
+        final RuntimeFilter rf1 = new RuntimeFilter(RuntimeFilterSpec.forTesting("rf#guard1", ColumnType.INT), null);
+        final RuntimeFilter rf2 = new RuntimeFilter(RuntimeFilterSpec.forTesting("rf#guard2", ColumnType.INT), null);
+        final StringSink stats = new StringSink();
+        try {
+            if (!rf1.bypassForCycle()) {
+                throw new AssertionError("expected bypassForCycle() to transition from unbuilt");
+            }
+            rf1.markEmpty();
+            stats.clear();
+            rf1.formatBuildStats(stats);
+            if (rf1.getState() != NativeRuntimeFilters.STATE_BYPASSED
+                    || !stats.toString().contains("bypassed: dependency cycle")) {
+                throw new AssertionError("markEmpty() overwrote CYCLE bypassed filter: " + stats);
+            }
+            if (rf1.markBypassedIfUnbuilt(RuntimeFilter.BypassReason.STOPPED)) {
+                throw new AssertionError("markBypassedIfUnbuilt() overwrote CYCLE bypassed filter");
+            }
+            stats.clear();
+            rf1.formatBuildStats(stats);
+            if (!stats.toString().contains("bypassed: dependency cycle")) {
+                throw new AssertionError("bypass reason changed from CYCLE: " + stats);
+            }
+
+            rf2.markEmpty();
+            if (rf2.getState() != NativeRuntimeFilters.STATE_EMPTY) {
+                throw new AssertionError("expected STATE_EMPTY");
+            }
+            if (rf2.bypassForCycle() || rf2.markBypassedIfUnbuilt(RuntimeFilter.BypassReason.EMPTY_PROBE)) {
+                throw new AssertionError("bypass overwrote STATE_EMPTY filter");
+            }
+            if (rf2.getState() != NativeRuntimeFilters.STATE_EMPTY) {
+                throw new AssertionError("state changed from STATE_EMPTY");
+            }
+        } finally {
+            Misc.free(rf2);
+            Misc.free(rf1);
+        }
+    }
+
+    @TestOnly
+    public static void verifySpliceSingleDriverBudgetGroup(MemoryTracker tracker) {
+        SpliceInput.verifySingleDriverBudgetGroup(tracker);
     }
 
     private static TimeRight allColumnsTimeRight(RecordMetadata meta) throws SqlException {

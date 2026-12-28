@@ -314,29 +314,48 @@ where
         }
         Ok(())
     }
-}
-
-impl<T: Total> Results<DecimalMean<T>> for Finished<T>
-where
-    DecimalMean<T>: Value,
-{
-    unsafe fn write(
+    /// Finishes `means` into `out` and scatters the results to `cells`.
+    /// Kept out of [`Results::write`] so `fill` compiles inside the caller's SIMD tier while
+    /// this non-vectorized finalization stays shared across all folds.
+    ///
+    /// # Safety
+    /// As for [`Results::write`].
+    unsafe fn finish_and_scatter(
         &self,
         cells: Cells,
         order: Order,
         positions: Range<usize>,
-        buffer: &mut Buffer,
-        fill: impl FnOnce(&mut [DecimalMean<T>]) -> KernelResult<()>,
+        means: &[DecimalMean<T>],
+        out: &mut [u64],
     ) -> KernelResult<()> {
         let (first, rows) = (positions.start, positions.len());
-        let (means, out) = buffer.of_two(rows, (rows * self.width).div_ceil(8))?;
-        fill(means)?;
         self.finish(means, out, order, |at| first + at..first + at + 1)?;
         with_width!(self.width, V => {
             // SAFETY: forwarded to the caller.
             unsafe { cells.scatter::<V>(order, positions, values_in(out, rows)) }
         });
         Ok(())
+    }
+}
+
+impl<T: Total> Results<DecimalMean<T>> for Finished<T>
+where
+    DecimalMean<T>: Value,
+{
+    #[inline(always)]
+    unsafe fn write(
+        &self,
+        cells: Cells,
+        order: Order,
+        positions: Range<usize>,
+        buffer: &mut Buffer,
+        mut fill: impl FnMut(&mut [DecimalMean<T>]) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        let rows = positions.len();
+        let (means, out) = buffer.of_two(rows, (rows * self.width).div_ceil(8))?;
+        fill(means)?;
+        // SAFETY: forwarded to the caller.
+        unsafe { self.finish_and_scatter(cells, order, positions, means, out) }
     }
 
     unsafe fn write_runs(

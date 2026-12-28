@@ -349,9 +349,9 @@ impl Histogram {
                 let task = Loop(
                     #[inline(always)]
                     || {
-                        into.iter_mut()
-                            .zip(from)
-                            .for_each(|(into, from)| *into += from)
+                        for (into, from) in into.iter_mut().zip(from) {
+                            *into += from;
+                        }
                     },
                 );
                 dispatch(tier, task);

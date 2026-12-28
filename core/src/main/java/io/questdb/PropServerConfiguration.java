@@ -2694,7 +2694,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             final int sharedWorkerCount = getInt(properties, env, PropertyKey.SHARED_WORKER_COUNT, Math.max(2, cpuAvailable - cpuSpare));
             final boolean sharedWorkerHaltOnError = getBoolean(properties, env, PropertyKey.SHARED_WORKER_HALT_ON_ERROR, false);
             final long sharedWorkerYieldThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_YIELD_THRESHOLD, 10);
-            final long sharedWorkerNapThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_NAP_THRESHOLD, 7_000);
+            final long sharedWorkerNapThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_NAP_THRESHOLD, WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD);
+            final boolean isSharedNapThresholdExplicit = isPropertyExplicitlySet(properties, env, PropertyKey.SHARED_WORKER_NAP_THRESHOLD);
             final long sharedWorkerSleepThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_SLEEP_THRESHOLD, 10_000);
             final long sharedWorkerSleepTimeout = getMillis(properties, env, PropertyKey.SHARED_WORKER_SLEEP_TIMEOUT, 10);
 
@@ -2790,6 +2791,12 @@ public class PropServerConfiguration implements ServerConfiguration {
                     PropertyKey.SHARED_QUERY_WORKER_FIBER_ENABLED,
                     true
             );
+            if (sharedWorkerPoolQueryConfiguration.workerPoolMode == WorkerPoolMode.FIBER_HOST
+                    && !isSharedNapThresholdExplicit) {
+                // Fiber-host query workers receive explicit wakeups via WorkerWakeController, so
+                // park promptly when idle unless the user explicitly configured shared.worker.nap.threshold.
+                sharedWorkerPoolQueryConfiguration.sharedWorkerNapThreshold = WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD;
+            }
             configureFiberPools(properties, env);
             this.queryCacheEventQueueCapacity = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_QUERY_CACHE_EVENT_QUEUE_CAPACITY, 4));
             this.queryContinuationWakeIntervalMillis = Math.max(1, getMillis(properties, env, PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL, 1_000));

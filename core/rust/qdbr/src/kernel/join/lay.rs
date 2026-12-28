@@ -207,7 +207,8 @@ pub unsafe fn lay(
             Index::Hashed(index) => layout.lay_hashed::<W>(index, partition, scratch)?,
             Index::Ordered(index) => {
                 let runs = &scratch.runs;
-                let lay = || layout.lay_ordered::<W>(index, partition, first, runs, &allocator);
+                let lay = #[inline(always)]
+                || layout.lay_ordered::<W>(index, partition, first, runs, &allocator);
                 dispatch(tier, Loop(lay))?
             }
             Index::Set(_) => return Err(KernelError::invalid("rows for a table without any")),
@@ -388,17 +389,22 @@ impl Layout<'_> {
         let mut left = hashes;
         // SAFETY: the entries are the task's own, and as many rows as an entry counted take
         // room from it.
-        let fill = || unsafe {
-            self.move_rows(runs, |_, targets| {
-                let hashes;
-                (left, hashes) = left.split_at(left.len() - targets.len());
-                for (&hash, target) in hashes.iter().zip(targets).rev() {
-                    let entry = slots.entry(slots.of(hash));
-                    let at = (*entry - step) | tag_of(hash) as u64;
-                    *entry = at;
-                    *target = address_of(at);
-                }
-            })
+        let fill = #[inline(always)]
+        || unsafe {
+            self.move_rows(
+                runs,
+                #[inline(always)]
+                |_, targets| {
+                    let hashes;
+                    (left, hashes) = left.split_at(left.len() - targets.len());
+                    for (&hash, target) in hashes.iter().zip(targets).rev() {
+                        let entry = slots.entry(slots.of(hash));
+                        let at = (*entry - step) | tag_of(hash) as u64;
+                        *entry = at;
+                        *target = address_of(at);
+                    }
+                },
+            )
         };
         dispatch(tier, Loop(fill))
     }
@@ -422,8 +428,9 @@ impl Layout<'_> {
                 let targets = targets.get_mut(..len).unwrap_or_default();
                 place(from, targets);
                 if self.is_far {
-                    let ask = |&target: &u64| prefetch_read(target as *const u8);
-                    targets.iter().for_each(ask);
+                    for &target in targets.iter() {
+                        prefetch_read(target as *const u8);
+                    }
                 }
                 // SAFETY: forwarded to the caller.
                 unsafe { copy_rows(from, targets, self.stride) };
@@ -493,12 +500,16 @@ impl Layout<'_> {
         let mut own = [0; CHUNK];
         // SAFETY: forwarded to the caller, in this block.
         unsafe {
-            self.move_rows(runs, |from, targets| {
-                places.of_rows::<W>(from, stride, targets.len(), &mut own);
-                for (target, &place) in targets.iter_mut().zip(&own) {
-                    *target = before.wrapping_add(ranks.count_to(place).0 * stride as u64);
-                }
-            })
+            self.move_rows(
+                runs,
+                #[inline(always)]
+                |from, targets| {
+                    places.of_rows::<W>(from, stride, targets.len(), &mut own);
+                    for (target, &place) in targets.iter_mut().zip(&own) {
+                        *target = before.wrapping_add(ranks.count_to(place).0 * stride as u64);
+                    }
+                },
+            )
         }
     }
 
@@ -550,15 +561,19 @@ impl Layout<'_> {
                 *entry -= key.rows as u32;
                 key.start = start + (entry.read().wrapping_add(base) as usize * stride) as u64;
             }
-            self.move_rows(runs, |from, targets| {
-                places.of_rows::<W>(from, stride, targets.len(), &mut own);
-                for (target, &place) in targets.iter_mut().zip(&own).rev() {
-                    let (entry, base) = entries.entry(entries.number(place));
-                    let at = *entry - 1;
-                    *entry = at;
-                    *target = start + (at.wrapping_add(base) as usize * stride) as u64;
-                }
-            })?;
+            self.move_rows(
+                runs,
+                #[inline(always)]
+                |from, targets| {
+                    places.of_rows::<W>(from, stride, targets.len(), &mut own);
+                    for (target, &place) in targets.iter_mut().zip(&own).rev() {
+                        let (entry, base) = entries.entry(entries.number(place));
+                        let at = *entry - 1;
+                        *entry = at;
+                        *target = start + (at.wrapping_add(base) as usize * stride) as u64;
+                    }
+                },
+            )?;
             self.needs_entries = is_moved || most > 1;
             match self.fold.filter(|_| most > 1) {
                 None => self.has_repeats |= most > 1,

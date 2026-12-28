@@ -1417,6 +1417,236 @@ public class FiberAffinitySchedulingTest {
     }
 
     @Test
+    public void testGlobalProbeTurnBudgetSkipsNoOpGlobalTasksUnderLocalLoad() throws Exception {
+        // Dead or no-op global tasks consume virtually zero CPU time and must not forfeit the
+        // global queue's 1 ms turn budget to the local queue; once a global task uses the budget,
+        // the worker hands control back to the local queue. Retry up to 4 rounds so a single OS
+        // scheduling pause >= 1 ms during the no-op batch cannot flake CI.
+        TestUtils.assertMemoryLeak(() -> {
+            final int noOpGlobalCount = 4;
+            final String expected = "ggggGL";
+            String lastObserved = "";
+            for (int attempt = 0; attempt < 4; attempt++) {
+                final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-global-turn-budget-" + attempt, 1));
+                final FiberRuntime runtime = pool.getFiberRuntime();
+                final StringBuffer order = new StringBuffer();
+                final CountDownLatch done = new CountDownLatch(noOpGlobalCount + 2);
+                final CountDownLatch localStarted = new CountDownLatch(1);
+                final CountDownLatch injected = new CountDownLatch(1);
+                final AtomicBoolean isLaunchPending = new AtomicBoolean(true);
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+                final FiberTask localTask = new FiberTask() {
+                    private int runs;
+
+                    @Override
+                    protected void onDone() {
+                        done.countDown();
+                    }
+
+                    @Override
+                    protected void onError(Throwable th) {
+                        error.compareAndSet(null, th);
+                        done.countDown();
+                    }
+
+                    @Override
+                    protected void onParked() {
+                        runtime.launch(this);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        if (runs++ == 0) {
+                            localStarted.countDown();
+                            await(injected);
+                        } else {
+                            order.append('L');
+                        }
+                        runForOneProbe();
+                        return runs >= 2;
+                    }
+                };
+                pool.assign(0, workerContext -> {
+                    if (isLaunchPending.compareAndSet(true, false)) {
+                        runtime.launch(localTask);
+                    }
+                    return false;
+                });
+                pool.start();
+                try {
+                    Assert.assertTrue(localStarted.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                    for (int i = 0; i < noOpGlobalCount; i++) {
+                        Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                            @Override
+                            protected void onDone() {
+                                done.countDown();
+                            }
+
+                            @Override
+                            protected boolean runStep() {
+                                order.append('g');
+                                return true;
+                            }
+                        }));
+                    }
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            order.append('G');
+                            runForOneProbe();
+                            return true;
+                        }
+                    }));
+                    injected.countDown();
+                    Assert.assertTrue(done.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                    rethrow(error);
+                    Assert.assertEquals(noOpGlobalCount + 1, runtime.getGlobalSelectionCount());
+                    lastObserved = order.toString();
+                    if (expected.equals(lastObserved)) {
+                        return;
+                    }
+                } finally {
+                    injected.countDown();
+                    pool.halt();
+                }
+            }
+            Assert.assertEquals(expected, lastObserved);
+        });
+    }
+
+    @Test
+    public void testGlobalProbeTurnBudgetResetsAfterExpiredGlobalTurn() throws Exception {
+        // A global task selected via fallback (empty local queue) that runs for >= 1 ms exhausts the
+        // global turn budget and must reset globalRunNanos to 0 so the next fallback global task
+        // followed by no-op global tasks starts with a fresh 1 ms turn budget instead of forfeiting
+        // immediately to newly queued local work.
+        TestUtils.assertMemoryLeak(() -> {
+            final int noOpGlobalCount = 4;
+            final String expected = "ggggGL";
+            String lastObserved = "";
+            for (int attempt = 0; attempt < 4; attempt++) {
+                final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-global-turn-reset-" + attempt, 1));
+                final FiberRuntime runtime = pool.getFiberRuntime();
+                final StringBuffer order = new StringBuffer();
+                final CountDownLatch g0Started = new CountDownLatch(1);
+                final CountDownLatch globalBatchQueued = new CountDownLatch(1);
+                final CountDownLatch done = new CountDownLatch(noOpGlobalCount + 3);
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+                final FiberTask localTask = new FiberTask() {
+                    @Override
+                    protected void onDone() {
+                        done.countDown();
+                    }
+
+                    @Override
+                    protected void onError(Throwable th) {
+                        error.compareAndSet(null, th);
+                        done.countDown();
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        order.append('L');
+                        return true;
+                    }
+                };
+                pool.start();
+                try {
+                    // Launch G0 onto the empty worker; it runs via fallback global selection and exhausts 1 ms.
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            error.compareAndSet(null, th);
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            g0Started.countDown();
+                            await(globalBatchQueued);
+                            runForOneProbe();
+                            return true;
+                        }
+                    }));
+                    Assert.assertTrue(g0Started.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+
+                    // Queue a fast global starter that launches localTask onto the local queue, followed by
+                    // no-op global tasks and one full global task. Without resetting globalRunNanos when G0's
+                    // budget expired, the starter inherits G0's stale >= 1 ms total and hands the worker to
+                    // localTask before running the remaining global tasks.
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            error.compareAndSet(null, th);
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            order.append('g');
+                            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(localTask));
+                            return true;
+                        }
+                    }));
+                    for (int i = 1; i < noOpGlobalCount; i++) {
+                        Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                            @Override
+                            protected void onDone() {
+                                done.countDown();
+                            }
+
+                            @Override
+                            protected boolean runStep() {
+                                order.append('g');
+                                return true;
+                            }
+                        }));
+                    }
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            order.append('G');
+                            runForOneProbe();
+                            return true;
+                        }
+                    }));
+                    globalBatchQueued.countDown();
+                    Assert.assertTrue(done.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                    rethrow(error);
+                    lastObserved = order.toString();
+                    if (expected.equals(lastObserved)) {
+                        return;
+                    }
+                } finally {
+                    globalBatchQueued.countDown();
+                    pool.halt();
+                }
+            }
+            Assert.assertEquals(expected, lastObserved);
+        });
+    }
+
+    @Test
     public void testBusyWorkerWithEmptyLocalQueueServicesExternalPublication() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-busy-job-global-check", 1));

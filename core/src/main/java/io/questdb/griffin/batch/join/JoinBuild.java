@@ -35,6 +35,7 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.KeptRecords;
 import io.questdb.griffin.batch.NativeBatch;
+import io.questdb.griffin.batch.ParallelFree;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.SegmentPreparation;
 import io.questdb.griffin.batch.SharedOpen;
@@ -53,6 +54,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeJoins;
+import io.questdb.griffin.batch.kernel.NativeRuntimeFilters;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.std.IntList;
@@ -87,6 +89,9 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     private final boolean isDefaultMasterBuilt;
     // no row passes the step before an empty build, see PhysicalJoinBuild
     private final boolean isGate;
+    // whether the master or slave build input is a raw unfiltered full table scan (used for RF Bloom cost check)
+    private final boolean isMasterBuildUnfiltered;
+    private final boolean isSlaveBuildUnfiltered;
     // that of the build and its first driver in the kernel, or null where they end with the execution
     private final @Nullable ExecutionMemory memory;
     // of each specification, see JoinSpec#createNative
@@ -109,10 +114,13 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     private SqlExecutionCircuitBreaker circuitBreaker;
     // the specification of the execution
     private int current;
+    // execution context of the open run, cleared on release
+    private @Nullable SqlExecutionContext executionContext;
     // the rows that the build in the kernel expects
     private long expectedRows;
     private boolean hasDictionaries;
     private volatile boolean hasRows;
+    private boolean hasSetRfHints;
     private boolean isComplete;
     // whether the memory has the build
     private boolean isKept;
@@ -124,6 +132,8 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     private @Nullable Runnable passableListener;
     // the known row count of the probing side in this execution, or -1 when unknown
     private final AtomicLong probeInputSize = new AtomicLong(-1);
+    // an upper bound on probe rows in this execution (valid even when probe has filters), or -1 when unknown
+    private final AtomicLong probeRowBound = new AtomicLong(-1);
     // the build in the kernel, 0 until an execution makes it
     private volatile long rows;
     // key count written to symbolMaps for this execution, or 0 when none apply
@@ -149,10 +159,18 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
 
     JoinBuild(BatchPipeline input, @Nullable DriverSegment segment, @Nullable PhysicalJoinBuild.SideChoice sides, ObjList<JoinSpec> specs, boolean isGate,
               @Nullable ObjList<RuntimeFilter> runtimeFilters, @Nullable ExecutionMemory memory, boolean isDefaultMasterBuilt) {
+        this(input, segment, sides, specs, isGate, runtimeFilters, memory, isDefaultMasterBuilt, false, false);
+    }
+
+    JoinBuild(BatchPipeline input, @Nullable DriverSegment segment, @Nullable PhysicalJoinBuild.SideChoice sides, ObjList<JoinSpec> specs, boolean isGate,
+              @Nullable ObjList<RuntimeFilter> runtimeFilters, @Nullable ExecutionMemory memory, boolean isDefaultMasterBuilt,
+              boolean isMasterBuildUnfiltered, boolean isSlaveBuildUnfiltered) {
         assert specs.size() == (sides != null ? 2 : 1);
         this.input = input;
         this.isDefaultMasterBuilt = isDefaultMasterBuilt;
         this.isGate = isGate;
+        this.isMasterBuildUnfiltered = isMasterBuildUnfiltered;
+        this.isSlaveBuildUnfiltered = isSlaveBuildUnfiltered;
         this.runtimeFilters = runtimeFilters;
         this.memory = memory;
         this.dictionaries = new KeptBlock(memory);
@@ -213,6 +231,21 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
             }
             symbolMapCount = describeSymbolMaps(address);
             hasDictionaries = true;
+        }
+        if (!hasSetRfHints && runtimeFilters != null) {
+            final long bound = probeRowBound.get();
+            final boolean isUnfiltered = getSpec().isMasterBuilt() ? isMasterBuildUnfiltered : isSlaveBuildUnfiltered;
+            for (int i = 0, n = runtimeFilters.size(); i < n; i++) {
+                final RuntimeFilter rf = runtimeFilters.getQuick(i);
+                if (rf.isUnbuilt()) {
+                    int flags = isUnfiltered ? NativeRuntimeFilters.BUILD_HINT_UNFILTERED : 0;
+                    if (rf.getSpec().hasPruningConsumer()) {
+                        flags |= NativeRuntimeFilters.BUILD_HINT_HAS_PRUNING;
+                    }
+                    rf.setBuildHints(bound, flags);
+                }
+            }
+            hasSetRfHints = true;
         }
         final int activeDrivers = segment != null ? Math.max(1, segment.getActiveDriverCount()) : 1;
         return taskCount = NativeJoins.nextRound(
@@ -387,10 +420,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         input.stop();
         if (!isComplete && runtimeFilters != null) {
             for (int i = 0, n = runtimeFilters.size(); i < n; i++) {
-                final RuntimeFilter rf = runtimeFilters.getQuick(i);
-                if (rf.isUnbuilt()) {
-                    rf.markBypassed(RuntimeFilter.BypassReason.STOPPED);
-                }
+                runtimeFilters.getQuick(i).markBypassedIfUnbuilt(RuntimeFilter.BypassReason.STOPPED);
             }
         }
     }
@@ -449,12 +479,15 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
 
     private void openRows(BatchOpen open) throws SqlException {
         final SqlExecutionContext executionContext = open.getExecutionContext();
+        this.executionContext = executionContext;
         analysis = PlanAnalysis.of(executionContext);
         circuitBreaker = executionContext.getCircuitBreaker();
         mergeObserver = executionContext.getCairoEngine().getBatchTestHooks().getMergeObserver();
         hasDictionaries = false;
+        hasSetRfHints = false;
         symbolMapCount = 0;
         probeInputSize.set(-1);
+        probeRowBound.set(-1);
         hasRows = false;
         isComplete = false;
         isRowNumbersDropped = false;
@@ -462,7 +495,19 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         open.then(openDriversStep);
     }
 
+    private int countActiveDriverHandles(int fromIndex) {
+        int count = 0;
+        for (int i = fromIndex, n = drivers.size(); i < n; i++) {
+            if (drivers.getQuick(i).handle != 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     private @Nullable Throwable releaseRows(@Nullable Throwable failure) {
+        final SqlExecutionContext context = executionContext;
+        executionContext = null;
         // the drivers of the segment stop first
         failure = input.release(failure);
         for (int i = 0, n = drivers.size(); i < n; i++) {
@@ -471,12 +516,30 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         if (keepsRecords()) {
             failure = records.getQuick(current).release(failure);
         }
+        final long handle = rows;
+        if (handle != 0) {
+            try {
+                final int parts = Math.toIntExact(NativeJoins.freePartCount(handle));
+                if (parts > 1 && NativeJoins.partBytes(handle) >= ParallelFree.MIN_BYTES) {
+                    failure = ParallelFree.runBestEffort(context, parts, part -> NativeJoins.freePart(handle, part), failure);
+                }
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
         if (memory != null && failure == null) {
-            // the first driver collects few rows alone
-            for (int i = drivers.size() - 1; i > 0; i--) {
-                drivers.getQuick(i).destroy();
+            // the first driver collects few rows alone; after completion drivers 1..N are empty shells
+            if (!isComplete && countActiveDriverHandles(1) > 1) {
+                failure = ParallelFree.runBestEffort(context, drivers.size() - 1, i -> drivers.getQuick(i + 1).destroy(), failure);
+            } else {
+                for (int i = drivers.size() - 1; i > 0; i--) {
+                    drivers.getQuick(i).destroy();
+                }
             }
         } else {
+            if (!isComplete && countActiveDriverHandles(0) > 1) {
+                failure = ParallelFree.runBestEffort(context, drivers.size(), i -> drivers.getQuick(i).destroy(), failure);
+            }
             // the objects may have stopped half way
             destroy();
         }
@@ -623,10 +686,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     void bypassRuntimeFilters(RuntimeFilter.BypassReason reason) {
         if (runtimeFilters != null) {
             for (int i = 0, n = runtimeFilters.size(); i < n; i++) {
-                final RuntimeFilter rf = runtimeFilters.getQuick(i);
-                if (rf.isUnbuilt()) {
-                    rf.markBypassed(reason);
-                }
+                runtimeFilters.getQuick(i).markBypassedIfUnbuilt(reason);
             }
         }
     }
@@ -835,6 +895,20 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         long current = probeInputSize.get();
         while (inputSize > current && !probeInputSize.compareAndSet(current, inputSize)) {
             current = probeInputSize.get();
+        }
+    }
+
+    /**
+     * Notes an upper bound on probe rows before the build combines, so runtime filters skip Bloom construction when
+     * the build side is at least as large as the probe side.
+     */
+    void noteProbeRowBound(long bound) {
+        if (bound < 0) {
+            return;
+        }
+        long current = probeRowBound.get();
+        while (bound > current && !probeRowBound.compareAndSet(current, bound)) {
+            current = probeRowBound.get();
         }
     }
 

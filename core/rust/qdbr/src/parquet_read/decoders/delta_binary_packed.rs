@@ -18,6 +18,7 @@ use crate::parquet_read::column_sink::Pushable;
 use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::simd_unpack::{LaneShuffle, NarrowPlan, WidePlan};
 use crate::parquet_read::decoders::unpack::{unpack32, unpack64};
+use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
 
 #[derive(Debug, Default)]
@@ -27,6 +28,8 @@ pub(crate) struct Miniblock<'a> {
 }
 
 pub(crate) struct MiniblockIterator<'a, U> {
+    /// The encoded values of the page, and those from the current block on.
+    data: &'a [u8],
     page_data: &'a [u8],
     miniblocks_per_block: usize,
     // Number of blocks remaining to be read
@@ -60,7 +63,8 @@ where
     U: Default + WrappingAdd + Copy + 'static,
     i64: AsPrimitive<U>,
 {
-    pub fn try_new(page_data: &'a [u8]) -> ParquetResult<(Self, U)> {
+    pub fn try_new(data: &'a [u8]) -> ParquetResult<(Self, U)> {
+        let page_data = data;
         if page_data.is_empty() {
             // A DELTA_BINARY_PACKED page with no non-null values can be written
             // as an empty values buffer (no header at all). QuestDB's current
@@ -75,6 +79,7 @@ where
             // "not enough values to iterate" rather than silently decoding the
             // phantom first value as 0.
             let iterator = Self {
+                data,
                 page_data,
                 miniblocks_per_block: 0,
                 blocks_remaining: 0,
@@ -137,9 +142,22 @@ where
         let page_data = &page_data[offset..];
         let (value_count, offset) = uleb128::decode(page_data)
             .map_err(|_| fmt_err!(Layout, "failed to decode value count"))?;
+        let _: usize = value_count
+            .try_into()
+            .map_err(|_| fmt_err!(Layout, "delta binary packed value count overflow"))?;
         let page_data = &page_data[offset..];
         let (first_value, offset) = zigzag_leb128::decode(page_data)
             .map_err(|_| fmt_err!(Layout, "failed to decode first value"))?;
+        if TypeId::of::<U>() == TypeId::of::<u32>()
+            && value_count > 0
+            && i32::try_from(first_value).is_err()
+        {
+            return Err(fmt_err!(
+                Layout,
+                "invalid string length in DELTA_LENGTH_BYTE_ARRAY page: {}",
+                first_value
+            ));
+        }
         let page_data = &page_data[offset..];
 
         let blocks_remaining = if value_count > 1 {
@@ -153,6 +171,7 @@ where
         };
 
         let mut s = Self {
+            data,
             page_data,
             miniblocks_per_block,
             blocks_remaining,
@@ -290,6 +309,42 @@ where
         Ok(end.as_ptr())
     }
 
+    /// How many values the header of the page declares.
+    pub(crate) fn value_count(&self) -> usize {
+        self.value_count as usize
+    }
+
+    /// Where the current block starts in the encoded values.
+    fn block_offset(&self) -> usize {
+        self.data.len() - self.page_data.len()
+    }
+
+    /// Total number of blocks declared by the header (`0` when `value_count <= 1`).
+    fn total_blocks(&self) -> ParquetResult<u64> {
+        if self.value_count <= 1 {
+            return Ok(0);
+        }
+        let block_size = (self.miniblocks_per_block as u64)
+            .checked_mul(self.miniblock_size as u64)
+            .ok_or_else(|| fmt_err!(Layout, "delta binary packed block size overflow"))?;
+        if block_size == 0 {
+            return Ok(0);
+        }
+        Ok((self.value_count - 1).div_ceil(block_size))
+    }
+
+    /// Goes to block `block`, which starts at `offset` (`block == total_blocks` lands at the end).
+    fn go_to_block(&mut self, block: usize, offset: usize) -> ParquetResult<()> {
+        let outside = || fmt_err!(Layout, "delta binary packed block offset out of bounds");
+        let total_blocks = self.total_blocks()?;
+        self.blocks_remaining = total_blocks.checked_sub(block as u64).ok_or_else(outside)?;
+        self.page_data = self.data.get(offset..).ok_or_else(outside)?;
+        // the end of the page, if it has no such block
+        self.miniblock_index = self.miniblocks_per_block;
+        self.miniblock_offset = 0;
+        self.advance_block(0)
+    }
+
     #[inline]
     pub fn advance_block(&mut self, offset: usize) -> ParquetResult<()> {
         if self.blocks_remaining == 0 {
@@ -302,6 +357,13 @@ where
             .ok_or_else(|| fmt_err!(Layout, "delta binary packed block offset out of bounds"))?;
         let (min_delta, offset) = zigzag_leb128::decode(self.page_data)
             .map_err(|_| fmt_err!(Layout, "failed to decode min delta"))?;
+        if TypeId::of::<U>() == TypeId::of::<u32>() && i32::try_from(min_delta).is_err() {
+            return Err(fmt_err!(
+                Layout,
+                "delta binary packed min delta {} exceeds 32-bit range",
+                min_delta
+            ));
+        }
         self.min_delta = min_delta.as_();
         self.block_bitwidths_offset = offset;
         self.miniblock_offset = offset
@@ -390,6 +452,66 @@ where
             miniblock: Miniblock::default(),
             pack_index,
         }
+    }
+
+    /// Where the encoded values of the page end.
+    pub(crate) fn end_offset(&self) -> ParquetResult<usize> {
+        let end = self.miniblocks.get_end_pointer()?;
+        Ok(end as usize - self.miniblocks.data.as_ptr() as usize)
+    }
+
+    /// Where the block of the last pack starts in the encoded values.
+    pub(crate) fn block_offset(&self) -> usize {
+        self.miniblocks.block_offset()
+    }
+
+    /// Where the block of the next pack starts in the encoded values.
+    pub(crate) fn next_block_offset(&self) -> usize {
+        let miniblocks = &self.miniblocks;
+        let is_end = miniblocks.miniblock_index == miniblocks.miniblocks_per_block
+            && self.pack_index == miniblocks.miniblock_size / PACK;
+        miniblocks.block_offset()
+            + if is_end {
+                miniblocks.miniblock_offset
+            } else {
+                0
+            }
+    }
+
+    /// Goes from the first pack of the page to the one behind `values` values, which are at least
+    /// one, and whole packs behind the first one. The block of that pack starts at `offset`.
+    pub(crate) fn resume(&mut self, values: usize, offset: usize) -> ParquetResult<()> {
+        if values == 0 {
+            return Ok(());
+        }
+        let miniblocks = &mut self.miniblocks;
+        if !miniblocks.has_values || values > miniblocks.value_count() {
+            return Err(fmt_err!(Layout, "not enough values to iterate"));
+        }
+        if !(values - 1).is_multiple_of(PACK) {
+            return Err(fmt_err!(
+                Layout,
+                "delta binary packed resume position {} is not pack-aligned",
+                values
+            ));
+        }
+        let packs_per_mb = miniblocks.miniblock_size / PACK;
+        let block_packs = miniblocks
+            .miniblocks_per_block
+            .checked_mul(packs_per_mb)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| fmt_err!(Layout, "not enough values to iterate"))?;
+        let mut packs = (values - 1) / PACK;
+        self.pack_index = packs_per_mb;
+        if packs >= block_packs {
+            miniblocks.go_to_block(packs / block_packs, offset)?;
+            packs %= block_packs;
+        }
+        while packs > 0 {
+            let (.., passed) = self.next_miniblock_chunk(packs)?;
+            packs -= passed;
+        }
+        Ok(())
     }
 
     /// Unpacks the next pack to `deltas`, each less the smallest delta of its block, which it
@@ -2928,6 +3050,8 @@ where
     /// The values of the pack, or only the last one, which is what the next pack starts from: before
     /// the first pack, the first value of the page, which the page holds itself.
     values: [U; PACK],
+    /// The value before those of the pack.
+    before: U,
     /// The next value of the pack to read, `PACK` behind the last one.
     value_index: usize,
 }
@@ -2935,7 +3059,7 @@ where
 impl<'a, T, U> DeltaBinaryPackedDecoder<'a, T, U>
 where
     T: Copy + Debug + 'static,
-    U: AsPrimitive<T> + Default + WrappingAdd + Copy + 'static,
+    U: AsPrimitive<T> + Into<i64> + Default + WrappingAdd + Copy + 'static,
     i64: AsPrimitive<U>,
 {
     pub fn try_new(
@@ -2971,11 +3095,13 @@ where
             packs: DeltaPacks::new(miniblocks),
             tier,
             values,
+            before: first_value,
         })
     }
 
     #[inline]
     fn load_pack(&mut self) -> ParquetResult<()> {
+        self.before = self.values[PACK - 1];
         if TypeId::of::<U>() == TypeId::of::<i32>() {
             let last = unsafe { *(&self.values[PACK - 1] as *const U as *const i32) };
             let (data, num_bits, min_delta_u, _) = self.packs.next_miniblock_chunk(1)?;
@@ -3152,7 +3278,7 @@ where
 impl<'a, T, U> Pushable for DeltaBinaryPackedDecoder<'a, T, U>
 where
     T: Copy + Debug + 'static,
-    U: AsPrimitive<T> + Default + WrappingAdd + Copy + 'static,
+    U: AsPrimitive<T> + Into<i64> + Default + WrappingAdd + Copy + 'static,
     i64: AsPrimitive<U>,
 {
     #[inline]
@@ -3253,6 +3379,29 @@ where
         }
         self.skip_packs(count - left)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        if read == 0 {
+            return ValuePosition::default();
+        }
+        let (values, offset, last) = if self.value_index == PACK {
+            let last = self.values[PACK - 1];
+            (read, self.packs.next_block_offset(), last)
+        } else {
+            let values = read - self.value_index;
+            (values, self.packs.block_offset(), self.before)
+        };
+        ValuePosition { values, offset, last: last.into(), bytes: 0 }
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        if at.values > 0 {
+            self.packs.resume(at.values, at.offset)?;
+            self.values[PACK - 1] = at.last.as_();
+            self.value_index = PACK;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3267,6 +3416,7 @@ mod tests {
     use crate::parquet_read::decoders::delta_binary_packed::{
         DeltaBinaryPackedDecoder, MiniblockIterator,
     };
+    use crate::parquet_read::page::ValuePosition;
     use crate::parquet_read::ColumnChunkBuffers;
 
     fn create_buffers(allocator: &crate::allocator::QdbAllocator) -> ColumnChunkBuffers {
@@ -4174,6 +4324,168 @@ mod tests {
         let mut buffers = create_buffers(&allocator);
         let result = DeltaBinaryPackedDecoder::<i64, i64>::try_new(&data, &mut buffers, i64::MIN);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_decode_resumes_where_another_one_stood() {
+        // INT values on both sides of 0, and as many as fill some blocks, or all but one value
+        for count in [1i64, 2, 33, 34, 129, 130, 385, 400] {
+            let values: Vec<i64> = (0..count).map(|i| (i % 7 - 3) * 100_003 - 5 * i).collect();
+            let page = encode_delta_binary_packed(&values);
+            let tas = TestAllocatorState::new();
+            for read in 0..=values.len() {
+                let mut buffers = create_buffers(&tas.allocator());
+                let mut decoder =
+                    DeltaBinaryPackedDecoder::<i32, i32>::try_new(&page, &mut buffers, i32::MIN)
+                        .unwrap();
+                decoder.reserve(read).unwrap();
+                decoder.skip(read / 2).unwrap();
+                decoder.push_slice(read - read / 2).unwrap();
+                let at = decoder.position(read);
+                // no more than a pack is read again
+                assert!(
+                    at.values <= read && read - at.values < super::PACK,
+                    "{at:?} of {read}"
+                );
+
+                let mut buffers = create_buffers(&tas.allocator());
+                let mut decoder =
+                    DeltaBinaryPackedDecoder::<i32, i32>::try_new(&page, &mut buffers, i32::MIN)
+                        .unwrap();
+                decoder.resume(at).unwrap();
+                let rest = values.len() - read;
+                decoder.reserve(rest).unwrap();
+                decoder.skip(read - at.values).unwrap();
+                decoder.push_slice(rest).unwrap();
+                let expected: Vec<i32> = values[read..].iter().map(|&v| v as i32).collect();
+                assert_eq!(expected, read_i32(&buffers, rest), "{read} of {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_rejects_empty_page_and_out_of_bounds_block_offset() {
+        let tas = TestAllocatorState::new();
+        let mut buffers = create_buffers(&tas.allocator());
+        let mut empty =
+            DeltaBinaryPackedDecoder::<i32, i32>::try_new(&[], &mut buffers, i32::MIN).unwrap();
+        let err = empty
+            .resume(ValuePosition { values: 1, offset: 0, last: 0, bytes: 0 })
+            .unwrap_err();
+        assert!(err.to_string().contains("not enough values"), "{err}");
+
+        let values: Vec<i64> = (0..200).collect();
+        let page = encode_delta_binary_packed(&values);
+        let mut buffers = create_buffers(&tas.allocator());
+        let mut decoder =
+            DeltaBinaryPackedDecoder::<i64, i64>::try_new(&page, &mut buffers, i64::MIN).unwrap();
+        let err = decoder
+            .resume(ValuePosition {
+                values: 129,
+                offset: page.len() + 10,
+                last: 0,
+                bytes: 0,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("out of bounds"), "{err}");
+
+        // Non-pack-aligned resume position must be rejected.
+        let mut buffers = create_buffers(&tas.allocator());
+        let mut decoder =
+            DeltaBinaryPackedDecoder::<i64, i64>::try_new(&page, &mut buffers, i64::MIN).unwrap();
+        let err = decoder
+            .resume(ValuePosition { values: 2, offset: 0, last: 0, bytes: 0 })
+            .unwrap_err();
+        assert!(err.to_string().contains("not pack-aligned"), "{err}");
+
+        // Non-empty header with value_count == 0 must reject any non-zero resume position.
+        let mut zero_hdr = Vec::new();
+        write_uleb128(&mut zero_hdr, 128);
+        write_uleb128(&mut zero_hdr, 1);
+        write_uleb128(&mut zero_hdr, 0);
+        write_zigzag(&mut zero_hdr, 0);
+        for values in [1, 129] {
+            let mut buffers = create_buffers(&tas.allocator());
+            let mut decoder =
+                DeltaBinaryPackedDecoder::<i32, i32>::try_new(&zero_hdr, &mut buffers, i32::MIN)
+                    .unwrap();
+            let err = decoder
+                .resume(ValuePosition { values, offset: 0, last: 0, bytes: 0 })
+                .unwrap_err();
+            assert!(err.to_string().contains("not enough values"), "{err}");
+        }
+
+        // Non-empty header with value_count == 1 accepts values=1 (end of single value) and rejects values=129.
+        let one_val = encode_delta_binary_packed(&[42]);
+        let mut buffers = create_buffers(&tas.allocator());
+        let mut decoder =
+            DeltaBinaryPackedDecoder::<i32, i32>::try_new(&one_val, &mut buffers, i32::MIN)
+                .unwrap();
+        decoder
+            .resume(ValuePosition {
+                values: 1,
+                offset: one_val.len(),
+                last: 42,
+                bytes: 0,
+            })
+            .unwrap();
+        assert!(decoder.push().is_err());
+
+        let mut buffers = create_buffers(&tas.allocator());
+        let mut decoder =
+            DeltaBinaryPackedDecoder::<i32, i32>::try_new(&one_val, &mut buffers, i32::MIN)
+                .unwrap();
+        let err = decoder
+            .resume(ValuePosition { values: 129, offset: 0, last: 42, bytes: 0 })
+            .unwrap_err();
+        assert!(err.to_string().contains("not enough values"), "{err}");
+    }
+
+    #[test]
+    fn multi_miniblock_partial_last_block_with_trailing_garbage_bitwidths() {
+        // 4 miniblocks of 32 values per block = block_size 128.
+        // 161 values = 1 first_value + 128 deltas (full block 0) + 32 deltas (1st miniblock of block 1).
+        // The 3 trailing empty miniblocks of block 1 carry arbitrary garbage bitwidths (99, 255, 77).
+        let mut page = Vec::new();
+        write_uleb128(&mut page, 128);
+        write_uleb128(&mut page, 4);
+        write_uleb128(&mut page, 161);
+        write_zigzag(&mut page, 10);
+        // Block 0: min_delta = 1, 4 miniblocks with bitwidth 0 (constant step +1).
+        write_zigzag(&mut page, 1);
+        page.extend_from_slice(&[0, 0, 0, 0]);
+        // Block 1 (partial): min_delta = 2, miniblock 0 has bitwidth 0, trailing 3 empty miniblocks have garbage.
+        write_zigzag(&mut page, 2);
+        page.extend_from_slice(&[0, 99, 255, 77]);
+
+        let expected: Vec<i64> = (0..161)
+            .map(|i| {
+                if i <= 128 {
+                    10 + i as i64
+                } else {
+                    138 + 2 * (i as i64 - 128)
+                }
+            })
+            .collect();
+        let tas = TestAllocatorState::new();
+        for read in [0usize, 1, 32, 33, 128, 129, 130, 160, 161] {
+            let mut b1 = create_buffers(&tas.allocator());
+            let mut d1 =
+                DeltaBinaryPackedDecoder::<i64, i64>::try_new(&page, &mut b1, i64::MIN).unwrap();
+            d1.reserve(read).unwrap();
+            d1.push_slice(read).unwrap();
+            let at = d1.position(read);
+
+            let mut b2 = create_buffers(&tas.allocator());
+            let mut d2 =
+                DeltaBinaryPackedDecoder::<i64, i64>::try_new(&page, &mut b2, i64::MIN).unwrap();
+            d2.resume(at).unwrap();
+            let rest = 161 - read;
+            d2.reserve(rest).unwrap();
+            d2.skip(read - at.values).unwrap();
+            d2.push_slice(rest).unwrap();
+            assert_eq!(expected[read..], read_i64(&b2, rest), "read={read}");
+        }
     }
 
     #[test]

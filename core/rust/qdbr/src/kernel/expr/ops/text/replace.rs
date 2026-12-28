@@ -224,43 +224,54 @@ fn replace_text<E: Replaced>(
     };
     let is_ascii = text.is_ascii() && with.is_ascii();
     if let (&[from], &[to]) = (term, with_units) {
-        return Ok(store::<E>(arena, len, |out| {
-            map_units(
-                units,
-                out,
-                #[inline(always)]
-                |unit| if unit == from { to } else { unit },
-            );
-            (len, is_ascii)
-        })?);
+        return Ok(store::<E>(
+            arena,
+            len,
+            #[inline(always)]
+            |out| {
+                map_units(
+                    units,
+                    out,
+                    #[inline(always)]
+                    |unit| if unit == from { to } else { unit },
+                );
+                (len, is_ascii)
+            },
+        )?);
     }
     let mut with_chunk = [E::of_ascii(0); CHUNK];
     for (to, &unit) in with_chunk.iter_mut().zip(with_units) {
         *to = unit;
     }
-    Ok(store::<E>(arena, len, |to| {
-        let mut done = 0;
-        let mut append = |units: &[E::Unit], chunk: Option<&[E::Unit; CHUNK]>| {
-            let to = to.get_mut(done..).unwrap_or_default();
-            match (chunk, to.first_chunk_mut()) {
-                // what the chunk holds past the units is written again
-                (Some(chunk), Some(to)) if units.len() <= CHUNK => *to = *chunk,
-                // the count above made room for all of them
-                _ => copy_units::<E>(units, to.get_mut(..units.len()).unwrap_or_default()),
+    Ok(store::<E>(
+        arena,
+        len,
+        #[inline(always)]
+        |to| {
+            let mut done = 0;
+            let mut append = #[inline(always)]
+            |units: &[E::Unit], chunk: Option<&[E::Unit; CHUNK]>| {
+                let to = to.get_mut(done..).unwrap_or_default();
+                match (chunk, to.first_chunk_mut()) {
+                    // what the chunk holds past the units is written again
+                    (Some(chunk), Some(to)) if units.len() <= CHUNK => *to = *chunk,
+                    // the count above made room for all of them
+                    _ => copy_units::<E>(units, to.get_mut(..units.len()).unwrap_or_default()),
+                }
+                done += units.len();
+            };
+            let mut places = Places::<E>::new(units, term);
+            let (mut from, mut next) = (0, Some(first));
+            while let Some(place) = next {
+                append(&units[from..place], units[from..].first_chunk());
+                append(with_units, Some(&with_chunk));
+                from = place + term.len();
+                next = places.next(from);
             }
-            done += units.len();
-        };
-        let mut places = Places::<E>::new(units, term);
-        let (mut from, mut next) = (0, Some(first));
-        while let Some(place) = next {
-            append(&units[from..place], units[from..].first_chunk());
-            append(with_units, Some(&with_chunk));
-            from = place + term.len();
-            next = places.next(from);
-        }
-        append(&units[from..], None);
-        (done, is_ascii)
-    })?)
+            append(&units[from..], None);
+            (done, is_ascii)
+        },
+    )?)
 }
 
 #[cfg(test)]

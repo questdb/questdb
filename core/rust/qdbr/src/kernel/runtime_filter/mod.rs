@@ -74,6 +74,19 @@ use std::sync::{Mutex, PoisonError};
 /// `is_null_equal` is true, separating NULL from empty strings and zero integers.
 pub(crate) const COMPOSITE_NULL_WORD: u64 = 0x5A17_9E37_79B9_7F4A;
 
+/// Bypass reason codes written to [`FilterStats::bypass_reason`].
+pub const BYPASS_REASON_NONE: i32 = 0;
+pub const BYPASS_REASON_CARDINALITY: i32 = 1;
+pub const BYPASS_REASON_COST: i32 = 2;
+
+/// Bit flags for [`RuntimeFilter::set_build_hints`].
+pub const BUILD_HINT_UNFILTERED: i32 = 1;
+pub const BUILD_HINT_HAS_PRUNING: i32 = 1 << 1;
+
+/// Build row threshold above which an unfiltered build skips Bloom construction (avoiding large
+/// cache-polluting filters that cannot reject rows on full-table foreign-key builds).
+pub const UNFILTERED_BUILD_BLOOM_LIMIT: usize = 65_536;
+
 /// Lifecycle state of a [`RuntimeFilter`], C-ABI compatible.
 #[repr(i32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -112,7 +125,7 @@ pub struct FilterStats {
     pub bloom_bytes: u64,
     pub bitset_bytes: u64,
     pub has_non_null: i32,
-    pub _pad: i32,
+    pub bypass_reason: i32,
 }
 
 /// Specification of one key column participating in a [`RuntimeFilter`].
@@ -184,6 +197,9 @@ impl RuntimeFilterSpec {
 pub(crate) struct FilterData {
     pub(crate) build_rows: u64,
     pub(crate) distinct_keys: u64,
+    pub(crate) probe_row_bound: i64,
+    pub(crate) build_hints: i32,
+    pub(crate) bypass_reason: i32,
     pub(crate) has_null: bool,
     /// True if at least one non-NULL value was observed (for single-key filters) or at least one
     /// matchable row was inserted (for composite keys).
@@ -204,6 +220,9 @@ impl FilterData {
         Self {
             build_rows: 0,
             distinct_keys: 0,
+            probe_row_bound: -1,
+            build_hints: 0,
+            bypass_reason: BYPASS_REASON_NONE,
             has_null: false,
             has_non_null: false,
             has_exact_minmax: false,
@@ -218,6 +237,7 @@ impl FilterData {
     fn reset(&mut self, spec: &RuntimeFilterSpec) {
         self.build_rows = 0;
         self.distinct_keys = 0;
+        self.bypass_reason = BYPASS_REASON_NONE;
         self.has_null = false;
         self.has_non_null = false;
         self.has_exact_minmax = false;
@@ -232,9 +252,26 @@ impl FilterData {
         self.symbol_cache.clear();
     }
 
+    fn reset_and_free(&mut self) {
+        self.build_rows = 0;
+        self.distinct_keys = 0;
+        self.bypass_reason = BYPASS_REASON_NONE;
+        self.has_null = false;
+        self.has_non_null = false;
+        self.has_exact_minmax = false;
+        self.minmax = MinMax::None;
+        self.exact_values.mark_overflowed();
+        self.exact_bitset.clear_and_free();
+        self.bloom.clear_and_free();
+        self.symbol_cache.clear_and_free();
+    }
+
     fn renew(&mut self, spec: &RuntimeFilterSpec, excess: &mut Excess) {
         self.build_rows = 0;
         self.distinct_keys = 0;
+        self.probe_row_bound = -1;
+        self.build_hints = 0;
+        self.bypass_reason = BYPASS_REASON_NONE;
         self.has_null = false;
         self.has_non_null = false;
         self.has_exact_minmax = false;
@@ -248,6 +285,13 @@ impl FilterData {
         self.bloom.renew(excess);
         self.symbol_cache.renew(excess);
     }
+}
+
+#[inline(always)]
+fn should_bypass_for_cost(build_rows: usize, probe_row_bound: i64, build_hints: i32) -> bool {
+    (probe_row_bound > 0 && build_rows as i64 >= probe_row_bound)
+        || ((build_hints & BUILD_HINT_UNFILTERED) != 0
+            && build_rows >= UNFILTERED_BUILD_BLOOM_LIMIT)
 }
 
 /// Returns the fixed byte width stored in [`ExactValues`] for `spec`, or `0` for UTF-8 text.
@@ -417,18 +461,56 @@ impl RuntimeFilter {
         }
         // SAFETY: `write_lock` held while transitioning from `Unbuilt` to `Empty`.
         let data = unsafe { &mut *self.data.get() };
-        data.reset(&self.spec);
+        data.reset_and_free();
         self.publish_state(FilterState::Empty);
         Ok(())
     }
 
-    /// Marks the filter `Bypassed` (pass-all, zero probe work). Safe to call while `Unbuilt` or
-    /// before probes start (e.g. `BuildSide.SMALLER` flipped direction).
+    /// Stores probe-size and build-side hints before `JoinBuild::Merge` runs `plan_runtime_filters`.
+    /// Safe to call only while `state == Unbuilt`.
+    pub fn set_build_hints(&self, probe_row_bound: i64, flags: i32) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.state.load(Ordering::Acquire) != FilterState::Unbuilt as i32 {
+            return;
+        }
+        // SAFETY: `write_lock` held while `state == Unbuilt`.
+        let data = unsafe { &mut *self.data.get() };
+        data.probe_row_bound = probe_row_bound;
+        data.build_hints = flags;
+    }
+
+    /// Marks the filter `Bypassed` (pass-all, zero probe work). Releases any buffered filter
+    /// structures immediately when called while still `Unbuilt` (before probe readers exist).
     pub fn set_bypassed(&self) {
         let _guard = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let prev = self.state.load(Ordering::Acquire);
+        if prev == FilterState::Unbuilt as i32 {
+            // SAFETY: `write_lock` held and state is still `Unbuilt`, so no concurrent probe readers exist.
+            let data = unsafe { &mut *self.data.get() };
+            data.reset_and_free();
+        }
+        self.publish_state(FilterState::Bypassed);
+    }
+
+    /// Marks the filter `Bypassed` and unconditionally releases all filter memory.
+    ///
+    /// # Safety
+    /// Caller guarantees no probe drivers have started reading this filter yet (called exclusively
+    /// during `JoinBuild::Merge` before the build completes).
+    pub(crate) unsafe fn bypass_and_free_before_publish(&self) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: forwarded to the caller; `write_lock` serializes mutations before publication.
+        let data = unsafe { &mut *self.data.get() };
+        data.reset_and_free();
         self.publish_state(FilterState::Bypassed);
     }
 
@@ -449,6 +531,7 @@ impl RuntimeFilter {
                 state: state as i32,
                 build_rows: data.build_rows,
                 distinct_keys: data.distinct_keys,
+                bypass_reason: data.bypass_reason,
                 ..FilterStats::default()
             };
         }
@@ -468,7 +551,7 @@ impl RuntimeFilter {
             bloom_bytes: data.bloom.bytes() as u64,
             bitset_bytes: data.exact_bitset.bytes() as u64,
             has_non_null: data.has_non_null as i32,
-            _pad: 0,
+            bypass_reason: BYPASS_REASON_NONE,
         }
     }
 
@@ -702,12 +785,38 @@ impl RuntimeFilter {
     ///
     /// # Safety
     /// `build_symbols` (if `Some`) is a live, valid dictionary for this build.
+    #[cfg(test)]
     pub unsafe fn populate_from_seen_symbols(
         &self,
         build_rows: usize,
         has_null: bool,
         build_symbols: Option<&Symbols>,
         seen: &[u64],
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to caller.
+        unsafe {
+            self.populate_from_seen_symbols_with_budget(
+                build_rows,
+                has_null,
+                build_symbols,
+                seen,
+                usize::MAX,
+            )
+        }
+    }
+
+    /// Populates a single-key `SYMBOL` filter directly from `JoinBuild`'s merged `seen` symbol
+    /// bitset while honoring `max_bytes` and cost-based bypass hints.
+    ///
+    /// # Safety
+    /// `build_symbols` (if `Some`) is a live, valid dictionary for this build.
+    pub unsafe fn populate_from_seen_symbols_with_budget(
+        &self,
+        build_rows: usize,
+        has_null: bool,
+        build_symbols: Option<&Symbols>,
+        seen: &[u64],
+        max_bytes: usize,
     ) -> KernelResult<()> {
         let _guard = self
             .write_lock
@@ -718,10 +827,17 @@ impl RuntimeFilter {
         }
         // SAFETY: `write_lock` held and state is `Unbuilt`.
         let data = unsafe { &mut *self.data.get() };
+        let probe_row_bound = data.probe_row_bound;
+        let build_hints = data.build_hints;
         data.reset(&self.spec);
         data.build_rows = build_rows as u64;
         if build_rows == 0 {
             self.publish_state(FilterState::Empty);
+            return Ok(());
+        }
+        if should_bypass_for_cost(build_rows, probe_row_bound, build_hints) {
+            data.bypass_reason = BYPASS_REASON_COST;
+            self.publish_state(FilterState::Bypassed);
             return Ok(());
         }
 
@@ -754,7 +870,9 @@ impl RuntimeFilter {
         }
 
         let sym_count = symbols.count();
-        let has_bloom = data.bloom.prepare(seen_bits, &self.allocator);
+        let has_bloom = data
+            .bloom
+            .prepare_with_budget(seen_bits, &self.allocator, max_bytes);
         let mut utf8_buf = AcVec::new_in(self.allocator.clone());
         let mut hashes = [0u64; CHUNK];
         let mut hash_len = 0usize;
@@ -847,10 +965,22 @@ impl RuntimeFilter {
     /// `Bypassed`, null-only `Ready`, or `MinMaxOnly`), or [`JoinBuildPlan::ScanRows`] if the
     /// caller should ingest build rows via [`Self::ingest_join_run_with_buf`] (single-thread) or
     /// [`Self::ingest_join_run_atomic_with_buf`] (parallel) and then call [`Self::finish_join_build`].
+    #[cfg(test)]
     pub fn begin_join_build(
         &self,
         build_rows: usize,
         known_range: Option<KeyRange>,
+    ) -> JoinBuildPlan {
+        self.begin_join_build_with_budget(build_rows, known_range, usize::MAX)
+    }
+
+    /// Like `begin_join_build`, honoring `max_bytes` for Bloom/bitset memory and skipping Bloom
+    /// construction when build-side cost hints indicate the filter cannot pay off.
+    pub fn begin_join_build_with_budget(
+        &self,
+        build_rows: usize,
+        known_range: Option<KeyRange>,
+        max_bytes: usize,
     ) -> JoinBuildPlan {
         let _guard = self
             .write_lock
@@ -861,11 +991,48 @@ impl RuntimeFilter {
         }
         // SAFETY: `write_lock` held while `state == Unbuilt`.
         let data = unsafe { &mut *self.data.get() };
+        let probe_row_bound = data.probe_row_bound;
+        let build_hints = data.build_hints;
         data.reset(&self.spec);
         data.build_rows = build_rows as u64;
 
         if build_rows == 0 {
             self.publish_state(FilterState::Empty);
+            return JoinBuildPlan::Done;
+        }
+
+        let is_cost_bypass = should_bypass_for_cost(build_rows, probe_row_bound, build_hints);
+        if is_cost_bypass {
+            let has_pruning = (build_hints & BUILD_HINT_HAS_PRUNING) != 0;
+            if has_pruning && self.spec.is_single_key() {
+                let ty = self.spec.primary_type();
+                if let Some(range) = known_range {
+                    if has_exact_key_range(ty) {
+                        let has_null = is_nullable_type(ty)
+                            && self.spec.primary_is_null_equal()
+                            && range.has_sentinel;
+                        data.has_null = has_null;
+                        if range.is_empty() {
+                            let final_state = if has_null && self.spec.primary_is_null_equal() {
+                                data.distinct_keys = 1;
+                                FilterState::Ready
+                            } else {
+                                FilterState::Empty
+                            };
+                            self.publish_state(final_state);
+                            return JoinBuildPlan::Done;
+                        }
+                        data.has_non_null = true;
+                        data.has_exact_minmax = true;
+                        data.minmax = MinMax::Signed64 { min: range.min, max: range.max };
+                        data.distinct_keys = build_rows as u64;
+                        self.publish_state(FilterState::MinMaxOnly);
+                        return JoinBuildPlan::Done;
+                    }
+                }
+            }
+            data.bypass_reason = BYPASS_REASON_COST;
+            self.publish_state(FilterState::Bypassed);
             return JoinBuildPlan::Done;
         }
 
@@ -895,12 +1062,16 @@ impl RuntimeFilter {
                     data.minmax = MinMax::Signed64 { min: range.min, max: range.max };
                     let dist = range.distance();
                     if ExactBitset::is_dense(dist, build_rows)
-                        && data.exact_bitset.prepare(range.min as u64, dist)
+                        && data
+                            .exact_bitset
+                            .prepare_with_budget(range.min as u64, dist, max_bytes)
                     {
                         return JoinBuildPlan::ScanRows;
                     }
                     if build_rows <= MAX_BLOOM_KEYS
-                        && data.bloom.prepare(build_rows, &self.allocator)
+                        && data
+                            .bloom
+                            .prepare_with_budget(build_rows, &self.allocator, max_bytes)
                     {
                         return JoinBuildPlan::ScanRows;
                     }
@@ -920,7 +1091,10 @@ impl RuntimeFilter {
                 _ => None,
             };
             if let Some((min_raw, span)) = fixed_domain {
-                if data.exact_bitset.prepare(min_raw, span) {
+                if data
+                    .exact_bitset
+                    .prepare_with_budget(min_raw, span, max_bytes)
+                {
                     return JoinBuildPlan::ScanRows;
                 }
                 // OOM on bitset -> still scan for Min/Max if possible!
@@ -929,20 +1103,36 @@ impl RuntimeFilter {
 
             // General single-key type: prepare Bloom if within key budget.
             if build_rows <= MAX_BLOOM_KEYS {
-                let _ = data.bloom.prepare(build_rows, &self.allocator);
+                let _ = data
+                    .bloom
+                    .prepare_with_budget(build_rows, &self.allocator, max_bytes);
             }
             if data.bloom.is_active() || supports_minmax(ty) || supports_exact_values(ty) {
                 return JoinBuildPlan::ScanRows;
             }
             // No Bloom (OOM or >8M keys) and type has no usable Min/Max -> Bypass immediately!
+            data.bypass_reason = if build_rows > MAX_BLOOM_KEYS {
+                BYPASS_REASON_CARDINALITY
+            } else {
+                BYPASS_REASON_NONE
+            };
             self.publish_state(FilterState::Bypassed);
             return JoinBuildPlan::Done;
         }
 
         // Composite-key filter (`key_count >= 2`): Bloom only (no range bounds).
-        if build_rows <= MAX_BLOOM_KEYS && data.bloom.prepare(build_rows, &self.allocator) {
+        if build_rows <= MAX_BLOOM_KEYS
+            && data
+                .bloom
+                .prepare_with_budget(build_rows, &self.allocator, max_bytes)
+        {
             return JoinBuildPlan::ScanRows;
         }
+        data.bypass_reason = if build_rows > MAX_BLOOM_KEYS {
+            BYPASS_REASON_CARDINALITY
+        } else {
+            BYPASS_REASON_NONE
+        };
         self.publish_state(FilterState::Bypassed);
         JoinBuildPlan::Done
     }

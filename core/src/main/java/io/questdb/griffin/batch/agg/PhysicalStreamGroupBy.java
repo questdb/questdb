@@ -99,10 +99,10 @@ public final class PhysicalStreamGroupBy extends PhysicalOperator<BatchOperator>
         final StreamKey key = spec.newStreamKey(scope);
         try {
             if (!isInDrivers) {
-                return new StreamGroupBy(newGroups(scope, 0, null), 0, key, true, scope.getDriverMemory());
+                return new StreamGroupBy(newGroups(scope, 0, null), 0, key, true, scope.getMemory());
             }
             final StreamGroups shared = scope.get(groups);
-            final StreamGroupBy stage = new StreamGroupBy(shared, driver, key, false, scope.getDriverMemory());
+            final StreamGroupBy stage = new StreamGroupBy(shared, driver, key, false, scope.getMemory());
             shared.addDriver(driver, stage);
             return stage;
         } catch (Throwable th) {

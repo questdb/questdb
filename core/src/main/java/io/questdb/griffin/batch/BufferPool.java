@@ -56,8 +56,6 @@ public final class BufferPool {
     private final ObjList<BufferOwner> detached = new ObjList<>(0);
     // allocations drained from shelves inside release() and ended outside this pool monitor
     private final ObjList<Allocation> released = new ObjList<>(0);
-    // spare outputs popped inside release() and destroyed outside this pool monitor
-    private final ObjList<OutputsAllocation> spareOutputs = new ObjList<>(0);
     private final Shelf valueShelf = new Shelf();
     // the buffers the pool made in this execution, for the evidence of where they are
     private int bufferCount;
@@ -116,12 +114,10 @@ public final class BufferPool {
 
     /**
      * Frees the pooled buffers and ends the execution's use of the pool. The next execution takes the spent buffers,
-     * which it sizes for the rows of its own batches. The native objects of outputs stay for a single writer, see
-     * {@link ExecutionMemory}, as only a query of many rows has more.
+     * which it sizes for the rows of its own batches. Native outputs stay under {@link ExecutionMemory}, which bounds
+     * total idle bytes across all drivers.
      */
     public @Nullable Throwable release(@Nullable Throwable failure) {
-        final int rowKeep;
-        final int valueKeep;
         synchronized (this) {
             generation++;
             tracker = null;
@@ -141,13 +137,6 @@ public final class BufferPool {
                     released.add(allocation);
                 }
                 free.clear();
-            }
-            if (writerCount > 1) {
-                rowKeep = rowShelf.heldPeak > 0 ? (rowShelf.heldPeak + writerCount - 1) / writerCount : -1;
-                valueKeep = valueShelf.heldPeak > 0 ? (valueShelf.heldPeak + writerCount - 1) / writerCount : -1;
-            } else {
-                rowKeep = -1;
-                valueKeep = -1;
             }
             bufferCount = 0;
             freshColumnCount = 0;
@@ -173,26 +162,6 @@ public final class BufferPool {
                 }
             }
             released.clear();
-            if (rowKeep >= 0) {
-                collectSpareOutputs(rowShelf, rowKeep);
-            }
-            if (valueKeep >= 0) {
-                collectSpareOutputs(valueShelf, valueKeep);
-            }
-        }
-        if (spareOutputs.size() > 0) {
-            for (int i = spareOutputs.size() - 1; i >= 0; i--) {
-                final OutputsAllocation allocation = spareOutputs.getQuick(i);
-                try {
-                    allocation.outputs.destroy();
-                } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
-                    spareOutputs.setQuick(i, null);
-                }
-            }
-            synchronized (this) {
-                restoreDestroyedSpares();
-            }
         }
         for (int i = detached.size() - 1; i >= 0; i--) {
             failure = releaseDetached(detached.getQuick(i), failure);
@@ -304,7 +273,7 @@ public final class BufferPool {
             final Shelf shelf = kind == NativeOutputs.Kind.ROWS ? rowShelf : valueShelf;
             OutputsAllocation taken = (OutputsAllocation) takeFree(shelf);
             if (taken == null) {
-                taken = (OutputsAllocation) shelf.takeSpent();
+                taken = takeSpentOutputs(shelf);
                 if (taken == null) {
                     taken = new OutputsAllocation(this, shelf, kind);
                     freshColumnCount++;
@@ -335,6 +304,27 @@ public final class BufferPool {
         return allocation.outputs;
     }
 
+    /**
+     * Takes a spent outputs entry from {@code shelf}, preferring one whose native object survived
+     * {@link ExecutionMemory#end} over one that {@link ExecutionMemory#end} destroyed to fit the idle byte budget.
+     * Caller holds this pool's monitor.
+     */
+    private static @Nullable OutputsAllocation takeSpentOutputs(Shelf shelf) {
+        final ObjList<Allocation> spent = shelf.spent;
+        final int n = spent.size();
+        if (n == 0) {
+            return null;
+        }
+        for (int i = n - 1; i >= 0; i--) {
+            final OutputsAllocation candidate = (OutputsAllocation) spent.getQuick(i);
+            if (candidate.outputs.getAddressIfCreated() != 0) {
+                spent.remove(i);
+                return candidate;
+            }
+        }
+        return (OutputsAllocation) spent.popLast();
+    }
+
     private Shelf columnsOf(int type) {
         final int first = shelves.size() - columnTypes.size();
         for (int i = 0, n = columnTypes.size(); i < n; i++) {
@@ -346,60 +336,6 @@ public final class BufferPool {
         final Shelf shelf = new Shelf();
         shelves.add(shelf);
         return shelf;
-    }
-
-    /**
-     * Pops excess spent outputs from the front of {@code shelf.spent} into {@link #spareOutputs} while leaving the
-     * last {@code keep} warm entries at the tail for reuse. Caller holds this pool's monitor.
-     */
-    private void collectSpareOutputs(Shelf shelf, int keep) {
-        final int total = shelf.spent.size();
-        final int dropCount = total - keep;
-        if (dropCount <= 0) {
-            return;
-        }
-        for (int i = 0; i < dropCount; i++) {
-            spareOutputs.add((OutputsAllocation) shelf.spent.getQuick(i));
-        }
-        for (int i = 0; i < keep; i++) {
-            shelf.spent.setQuick(i, shelf.spent.getQuick(dropCount + i));
-        }
-        shelf.spent.setPos(keep);
-    }
-
-    /**
-     * Returns destroyed spare output shells to the front of their shelves so warm entries stay at the tail for
-     * {@link Shelf#takeSpent}. Caller holds this pool's monitor.
-     */
-    private void restoreDestroyedSpares() {
-        restoreDestroyedSparesFor(rowShelf);
-        restoreDestroyedSparesFor(valueShelf);
-        spareOutputs.clear();
-    }
-
-    private void restoreDestroyedSparesFor(Shelf shelf) {
-        int count = 0;
-        for (int i = 0, n = spareOutputs.size(); i < n; i++) {
-            final OutputsAllocation allocation = spareOutputs.getQuick(i);
-            if (allocation != null && allocation.shelf == shelf) {
-                count++;
-            }
-        }
-        if (count == 0) {
-            return;
-        }
-        final int warm = shelf.spent.size();
-        shelf.spent.setPos(warm + count);
-        for (int i = warm - 1; i >= 0; i--) {
-            shelf.spent.setQuick(count + i, shelf.spent.getQuick(i));
-        }
-        int dst = 0;
-        for (int i = 0, n = spareOutputs.size(); i < n; i++) {
-            final OutputsAllocation allocation = spareOutputs.getQuick(i);
-            if (allocation != null && allocation.shelf == shelf) {
-                shelf.spent.setQuick(dst++, allocation);
-            }
-        }
     }
 
     /**

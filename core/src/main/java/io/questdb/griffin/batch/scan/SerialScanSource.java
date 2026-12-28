@@ -119,6 +119,12 @@ public final class SerialScanSource implements BatchSource {
                     batch.setRowIds(ordinal, -1).mapIdentity(0);
                     ordinal += batch.getRowCount();
                 }
+                if (pages.getBytes() > 0 && budget != null
+                        && (budget.hasDecodePageWaiters() || budget.hasOtherDecodeDrivers(this))) {
+                    reader.forgetPages();
+                    reader.freeWarmStorages();
+                    releasePages();
+                }
                 return batch;
             }
             // the consumer is done with the batches of the morsel, see BatchSource#next
@@ -170,6 +176,13 @@ public final class SerialScanSource implements BatchSource {
             }
         }
         return reader.release(failure);
+    }
+
+    @Override
+    public void stop() {
+        reader.forgetPages();
+        reader.freeWarmStorages();
+        releasePages();
     }
 
     /**

@@ -38,16 +38,16 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::input::{
     fail_column_errors, load_pattern_matches, load_pattern_matches_cached, load_substring_matches,
-    load_substring_matches_cached, ColumnDesc, DictBitCache, PatternHead,
+    load_substring_matches_cached, ColumnDesc, DictBitCache, PatternHead, TextPred,
 };
-use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES};
+use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES, V};
 use crate::kernel::expr::ops::pattern::case::{lower_text, lower_unit};
-use crate::kernel::expr::ops::pattern::search::SearchEncoding;
+use crate::kernel::expr::ops::pattern::search::{Needle, SearchEncoding};
 use crate::kernel::expr::ops::pattern::segments::{
     Builder, ByteSet, Chars, Segments, Shape, Steps, Units,
 };
 use crate::kernel::expr::ops::text::kernels::{
-    heads, is_ascii, is_null, lengths, map1, settle, Views,
+    heads, is_ascii, is_null, lengths, map1_simd, settle, ViewMap1, Views,
 };
 use crate::kernel::expr::ops::text::{is_constant, is_null_constant, text_arg};
 use crate::kernel::expr::ops::Family;
@@ -59,6 +59,8 @@ use crate::kernel::expr::registry::{declared_type, Args, Conversion, Cx, Op, Sco
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, LEN_MASK};
+use crate::kernel::simd::Simd as Isa;
+use std::marker::PhantomData;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::Mask;
 
@@ -717,6 +719,144 @@ fn column_head<E: SearchEncoding>(segments: &Segments<E>, is_decided: bool) -> P
     PatternHead::new(min_len, max_len, prefix_bytes, is_decided, prefix, fold)
 }
 
+struct EqualPred<'a, E: SearchEncoding>(&'a Needle<E>);
+
+impl<E: SearchEncoding> Copy for EqualPred<'_, E> {}
+
+impl<E: SearchEncoding> Clone for EqualPred<'_, E> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding> TextPred<E::Unit> for EqualPred<'_, E> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[E::Unit], _: bool) -> bool {
+        self.0.equals(simd, text)
+    }
+}
+
+struct PrefixPred<'a, E: SearchEncoding>(&'a Needle<E>);
+
+impl<E: SearchEncoding> Copy for PrefixPred<'_, E> {}
+
+impl<E: SearchEncoding> Clone for PrefixPred<'_, E> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding> TextPred<E::Unit> for PrefixPred<'_, E> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[E::Unit], _: bool) -> bool {
+        self.0.is_at(simd, text, 0)
+    }
+}
+
+struct SuffixPred<'a, E: SearchEncoding>(&'a Needle<E>, usize);
+
+impl<E: SearchEncoding> Copy for SuffixPred<'_, E> {}
+
+impl<E: SearchEncoding> Clone for SuffixPred<'_, E> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding> TextPred<E::Unit> for SuffixPred<'_, E> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[E::Unit], _: bool) -> bool {
+        self.0.is_at(simd, text, text.len().wrapping_sub(self.1))
+    }
+}
+
+#[derive(Copy, Clone)]
+struct FoldedPrefixPred<'a>(&'a FoldedMatch);
+
+impl TextPred<Unit16> for FoldedPrefixPred<'_> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[Unit16], is_ascii: bool) -> bool {
+        self.0.is_at(simd, text, is_ascii, 0)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct FoldedSuffixPred<'a>(&'a FoldedMatch, usize);
+
+impl TextPred<Unit16> for FoldedSuffixPred<'_> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[Unit16], is_ascii: bool) -> bool {
+        self.0.is_at(simd, text, is_ascii, text.len() - self.1)
+    }
+}
+
+struct ContainsPred<'a, E: SearchEncoding>(&'a Needle<E>);
+
+impl<E: SearchEncoding> Copy for ContainsPred<'_, E> {}
+
+impl<E: SearchEncoding> Clone for ContainsPred<'_, E> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding> TextPred<E::Unit> for ContainsPred<'_, E> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[E::Unit], _: bool) -> bool {
+        self.0.find_with(simd, text, 0).is_some()
+    }
+}
+
+struct GeneralPred<'a, E: SearchEncoding, S>(&'a Segments<E>, PhantomData<S>);
+
+impl<E: SearchEncoding, S> Copy for GeneralPred<'_, E, S> {}
+
+impl<E: SearchEncoding, S> Clone for GeneralPred<'_, E, S> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding, S: Steps<E>> TextPred<E::Unit> for GeneralPred<'_, E, S> {
+    #[inline(always)]
+    fn test<T: Isa>(self, simd: T, text: &[E::Unit], is_ascii: bool) -> bool {
+        if is_ascii {
+            self.0.is_match_with::<Units, _>(simd, text)
+        } else {
+            self.0.is_match_with::<S, _>(simd, text)
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct FoldedContainsPred<'a>(&'a Needle<Utf16>);
+
+impl TextPred<Unit16> for FoldedContainsPred<'_> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[Unit16], is_ascii: bool) -> bool {
+        if is_ascii || Utf16::is_ascii(text) {
+            self.0.find_with(simd, text, 0).is_some()
+        } else {
+            self.0.is_in_folded_with(simd, text, FoldedMatch::fold)
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct AlwaysPred;
+
+impl<U> TextPred<U> for AlwaysPred {
+    #[inline(always)]
+    fn test<S: Isa>(self, _simd: S, _text: &[U], _is_ascii: bool) -> bool {
+        true
+    }
+}
+
 /// Matches `segments` directly against column `desc` without materializing a `View` vector.
 ///
 /// # Safety
@@ -745,8 +885,7 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 column,
                 cx,
                 column_head(segments, true),
-                #[inline(always)]
-                |_, _| true,
+                AlwaysPred,
                 E::is_valid,
                 Some(cache),
                 out,
@@ -757,8 +896,7 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 column,
                 cx,
                 column_head(segments, is_short),
-                #[inline(always)]
-                |text, _| literal.equals(text),
+                EqualPred(literal),
                 E::is_valid,
                 Some(cache),
                 out,
@@ -768,8 +906,7 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 column,
                 cx,
                 column_head(segments, is_short),
-                #[inline(always)]
-                |text, _| literal.is_at(text, 0),
+                PrefixPred(literal),
                 E::is_valid,
                 Some(cache),
                 out,
@@ -779,8 +916,7 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 column,
                 cx,
                 column_head(segments, false),
-                #[inline(always)]
-                |text, _| literal.is_at(text, text.len().wrapping_sub(len)),
+                SuffixPred(literal, len),
                 E::is_valid,
                 Some(cache),
                 out,
@@ -791,21 +927,14 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 cx,
                 column_head(segments, false),
                 literal,
-                #[inline(always)]
-                |text, _| literal.find(text, 0).is_some(),
+                ContainsPred(literal),
                 E::is_valid,
                 Some(cache),
                 out,
             ),
             Shape::General => {
                 let head = column_head(segments, false);
-                let check = |text: &[E::Unit], is_ascii: bool| {
-                    if is_ascii {
-                        segments.is_match::<Units>(text)
-                    } else {
-                        segments.is_match::<S>(text)
-                    }
-                };
+                let check = GeneralPred::<E, S>(segments, PhantomData);
                 if head.prefix_bytes == 0 {
                     if let Some(required) = segments.required_literal() {
                         return load_substring_matches_cached::<E, CHECKED, false>(
@@ -853,67 +982,71 @@ fn match_texts<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
             // the value failed or not, no text matches
             out.set_scalar(0u8)
         }
-        Shape::Always => test::<E, CHECKED>(
-            cx,
-            values,
-            out,
-            head,
-            true,
-            #[inline(always)]
-            |_, _| true,
-        ),
+        Shape::Always => test::<E, CHECKED>(cx, values, out, head, true, AlwaysPred),
         // a valid literal makes the text valid
-        Shape::Equal => test::<E, false>(
-            cx,
-            values,
-            out,
-            head,
-            is_short,
-            #[inline(always)]
-            |text, _| literal.equals(text),
-        ),
-        Shape::Prefix => test::<E, CHECKED>(
-            cx,
-            values,
-            out,
-            head,
-            is_short,
-            #[inline(always)]
-            |text, _| literal.is_at(text, 0),
-        ),
-        Shape::Suffix => test::<E, CHECKED>(
-            cx,
-            values,
-            out,
-            head,
-            false,
-            #[inline(always)]
-            |text, _| literal.is_at(text, text.len().wrapping_sub(len)),
-        ),
-        Shape::Contains => test::<E, CHECKED>(
-            cx,
-            values,
-            out,
-            head,
-            false,
-            #[inline(always)]
-            |text, _| literal.find(text, 0).is_some(),
-        ),
+        Shape::Equal => test::<E, false>(cx, values, out, head, is_short, EqualPred(literal)),
+        Shape::Prefix => test::<E, CHECKED>(cx, values, out, head, is_short, PrefixPred(literal)),
+        Shape::Suffix => test::<E, CHECKED>(cx, values, out, head, false, SuffixPred(literal, len)),
+        Shape::Contains => test::<E, CHECKED>(cx, values, out, head, false, ContainsPred(literal)),
         Shape::General => test::<E, CHECKED>(
             cx,
             values,
             out,
             head,
             false,
-            #[inline(always)]
-            |text, is_ascii| {
-                if is_ascii {
-                    segments.is_match::<Units>(text)
-                } else {
-                    segments.is_match::<S>(text)
-                }
-            },
+            GeneralPred::<E, S>(segments, PhantomData),
         ),
+    }
+}
+
+struct TestViews<E, F, const CHECKED: bool> {
+    head: HeadTest,
+    is_decided: bool,
+    f: F,
+    encoding: PhantomData<E>,
+}
+
+impl<E, F: Copy, const CHECKED: bool> Copy for TestViews<E, F, CHECKED> {}
+
+impl<E, F: Copy, const CHECKED: bool> Clone for TestViews<E, F, CHECKED> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: PatternEncoding, F: TextPred<E::Unit>, const CHECKED: bool> ViewMap1<u8>
+    for TestViews<E, F, CHECKED>
+{
+    #[inline(always)]
+    fn apply<S: Isa>(self, simd: S, views: &Views) -> V<u8> {
+        let found = self.head.test(views);
+        let bits = found.to_bitmask();
+        if bits == 0 {
+            return splat(0u8);
+        }
+        let ascii = is_ascii(heads(views)).to_bitmask();
+        let open = if !self.is_decided {
+            bits
+        } else if CHECKED {
+            bits & !ascii
+        } else {
+            0
+        };
+        let bits = settle(
+            bits,
+            open,
+            #[inline(always)]
+            |lane| {
+                // SAFETY: `map1_simd` passes the views of selected rows, and
+                // the program converted the operand to the encoding.
+                let text = unsafe { views[lane].units::<E>() };
+                let is_ascii = ascii >> lane & 1 != 0;
+                (self.is_decided || self.f.test(simd, text, is_ascii))
+                    && (!CHECKED || is_ascii || E::is_valid(text))
+            },
+        );
+        boolean(Mask::<i64, _>::from_bitmask(bits & ALL_LANES))
     }
 }
 
@@ -927,41 +1060,13 @@ fn test<E: PatternEncoding, const CHECKED: bool>(
     out: &mut Vector,
     head: HeadTest,
     is_decided: bool,
-    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    f: impl TextPred<E::Unit>,
 ) -> KernelResult<()> {
-    map1(
+    map1_simd(
         cx,
         values,
         out,
-        #[inline(always)]
-        |views| {
-            let found = head.test(views);
-            let bits = found.to_bitmask();
-            if bits == 0 {
-                return splat(0u8);
-            }
-            let ascii = is_ascii(heads(views)).to_bitmask();
-            let open = if !is_decided {
-                bits
-            } else if CHECKED {
-                bits & !ascii
-            } else {
-                0
-            };
-            let bits = settle(
-                bits,
-                open,
-                #[inline(always)]
-                |lane| {
-                    // SAFETY: `map1` passes the views of selected rows, and
-                    // the program converted the operand to the encoding.
-                    let text = unsafe { views[lane].units::<E>() };
-                    let is_ascii = ascii >> lane & 1 != 0;
-                    (is_decided || f(text, is_ascii)) && (!CHECKED || is_ascii || E::is_valid(text))
-                },
-            );
-            boolean(Mask::<i64, _>::from_bitmask(bits & ALL_LANES))
-        },
+        TestViews::<E, _, CHECKED> { head, is_decided, f, encoding: PhantomData },
     )
 }
 
@@ -979,15 +1084,18 @@ impl FoldedMatch {
 
     /// Whether `text` holds the literal at `at`.
     #[inline(always)]
-    fn is_at(&self, text: &[Unit16], is_ascii: bool, at: usize) -> bool {
+    fn is_at<S: Isa>(&self, simd: S, text: &[Unit16], is_ascii: bool, at: usize) -> bool {
         let literal = self.segments.literal();
         if is_ascii {
-            return literal.is_at(text, at);
+            return literal.is_at(simd, text, at);
         }
         let text = &text[at..at + literal.len()];
-        text.iter()
-            .zip(literal.units())
-            .all(|(&unit, &other)| Self::fold(unit) == other)
+        for (&unit, &other) in text.iter().zip(literal.units()) {
+            if Self::fold(unit) != other {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -1011,48 +1119,14 @@ impl PreparedKernel for FoldedMatch {
         };
         let values = args.get(0)?;
         match self.segments.shape() {
-            Shape::Always => test::<Utf16, false>(
-                cx,
-                values,
-                out,
-                head,
-                true,
-                #[inline(always)]
-                |_, _| true,
-            ),
-            Shape::Prefix => test::<Utf16, false>(
-                cx,
-                values,
-                out,
-                head,
-                false,
-                #[inline(always)]
-                |text, is_ascii| self.is_at(text, is_ascii, 0),
-            ),
-            Shape::Suffix => test::<Utf16, false>(
-                cx,
-                values,
-                out,
-                head,
-                false,
-                #[inline(always)]
-                |text, is_ascii| self.is_at(text, is_ascii, text.len() - len),
-            ),
-            _ => test::<Utf16, false>(
-                cx,
-                values,
-                out,
-                head,
-                false,
-                #[inline(always)]
-                |text, is_ascii| {
-                    if is_ascii || Utf16::is_ascii(text) {
-                        literal.find(text, 0).is_some()
-                    } else {
-                        literal.is_in_folded(text, Self::fold)
-                    }
-                },
-            ),
+            Shape::Always => test::<Utf16, false>(cx, values, out, head, true, AlwaysPred),
+            Shape::Prefix => {
+                test::<Utf16, false>(cx, values, out, head, false, FoldedPrefixPred(self))
+            }
+            Shape::Suffix => {
+                test::<Utf16, false>(cx, values, out, head, false, FoldedSuffixPred(self, len))
+            }
+            _ => test::<Utf16, false>(cx, values, out, head, false, FoldedContainsPred(literal)),
         }
     }
 
@@ -1082,8 +1156,7 @@ impl PreparedKernel for FoldedMatch {
                     column,
                     cx,
                     head,
-                    #[inline(always)]
-                    |_, _| true,
+                    AlwaysPred,
                     Utf16::is_valid,
                     out,
                 ),
@@ -1092,8 +1165,7 @@ impl PreparedKernel for FoldedMatch {
                     column,
                     cx,
                     head,
-                    #[inline(always)]
-                    |text, is_ascii| self.is_at(text, is_ascii, 0),
+                    FoldedPrefixPred(self),
                     Utf16::is_valid,
                     out,
                 ),
@@ -1102,8 +1174,7 @@ impl PreparedKernel for FoldedMatch {
                     column,
                     cx,
                     head,
-                    #[inline(always)]
-                    |text, is_ascii| self.is_at(text, is_ascii, text.len() - len),
+                    FoldedSuffixPred(self, len),
                     Utf16::is_valid,
                     out,
                 ),
@@ -1123,8 +1194,7 @@ impl PreparedKernel for FoldedMatch {
                             cx,
                             head,
                             literal,
-                            #[inline(always)]
-                            |text, _| literal.find(text, 0).is_some(),
+                            ContainsPred(literal),
                             Utf16::is_valid,
                             out,
                         )
@@ -1134,14 +1204,7 @@ impl PreparedKernel for FoldedMatch {
                             column,
                             cx,
                             head,
-                            #[inline(always)]
-                            |text, is_ascii| {
-                                if is_ascii || Utf16::is_ascii(text) {
-                                    literal.find(text, 0).is_some()
-                                } else {
-                                    literal.is_in_folded(text, Self::fold)
-                                }
-                            },
+                            FoldedContainsPred(literal),
                             Utf16::is_valid,
                             out,
                         )

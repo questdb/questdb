@@ -271,6 +271,11 @@ public final class MorselSource extends MorselReaderBase {
         return range.isLastFilterInput();
     }
 
+    @Override
+    public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        return keySelections != null ? keySelections.leaveMorsel(failure) : failure;
+    }
+
     /**
      * Lowers the rows of the next window to {@code rows}, at least a batch, before it decodes. The window still takes
      * the rows after them when those would not fill a batch.
@@ -332,6 +337,9 @@ public final class MorselSource extends MorselReaderBase {
                 symbolTables.add(symbols);
                 final ColumnView column = batch.getColumn(i);
                 column.isNativePage = column.ofPage(frame, i, type, symbols);
+                if (column.isNativePage) {
+                    column.markLasting();
+                }
                 column.mapIdentity(0);
             }
             batch.setRowCount((int) (frame.getPartitionHi() - frame.getPartitionLo()));
@@ -770,7 +778,13 @@ public final class MorselSource extends MorselReaderBase {
         }
         if (view.ofPage(memory, columnIndex, type, isDecoded, symbolTables.getQuick(columnIndex))) {
             view.isNativePage = !isDecoded;
-            view.setDataOwner(isDecoded ? owner : snapshotPages);
+            if (isDecoded) {
+                view.setDataOwner(owner);
+            } else if (snapshotPages != null) {
+                view.setDataOwner(snapshotPages);
+            } else {
+                view.markLasting();
+            }
             // the reader the snapshot holds keeps the table's dictionaries
             view.setSymbolOwner(ColumnType.isSymbol(type) ? snapshotPages : null);
         }

@@ -204,6 +204,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         final AggregatePlan clone = planNodes.aggregates.next().of(aggregate.getChild(), aggregate.getPosition());
         clone.copyGroupingFrom(aggregate);
         clone.getGroupingSets().addAll(aggregate.getGroupingSets());
+        clone.copyReadOutputColumnsFrom(aggregate);
         clone.setInputOrderKept(aggregate.isInputOrderKept());
         if (aggregate.getReaderCount() > 0) {
             originalProducers.add(aggregate);

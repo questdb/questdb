@@ -391,11 +391,26 @@ impl MarkoutDriver {
         for (at, &offset) in join.offsets.iter().enumerate() {
             let rows = join.rows_of(at, task);
             let times = join.left.times().get(rows.clone()).unwrap_or_default();
-            let entries = times.iter().zip(rows).map(|(&time, row)| Fixed {
-                words: [pair_time(time, offset) as u64 ^ SIGN],
-                row: (row as u64) << 32 | at as u64,
-            });
-            dispatch(join.tier, Loop(|| self.entries.extend(entries)))?;
+            let start = self.entries.len();
+            self.entries
+                .resize_with(start + times.len(), Fixed::default)?;
+            let dst = &mut self.entries[start..];
+            let first_row = rows.start;
+            dispatch(
+                join.tier,
+                Loop(
+                    #[inline(always)]
+                    || {
+                        for (i, (slot, &time)) in dst.iter_mut().zip(times).enumerate() {
+                            let row = first_row + i;
+                            *slot = Fixed {
+                                words: [pair_time(time, offset) as u64 ^ SIGN],
+                                row: (row as u64) << 32 | at as u64,
+                            };
+                        }
+                    },
+                ),
+            );
             self.ends.push(self.entries.len())?;
         }
         let mut runs = AcVec::with_capacity_in(self.ends.len(), self.ends.allocator().clone())?;

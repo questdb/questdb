@@ -88,6 +88,11 @@ public final class BatchLatestPredicate implements QuietCloseable {
         return -1;
     }
 
+    void leaveMorsel() {
+        next = 0;
+        predicate.leaveMorsel();
+    }
+
     void open(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
         predicate.open(input, context);
         next = 0;

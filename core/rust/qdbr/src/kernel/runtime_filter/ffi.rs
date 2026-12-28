@@ -73,7 +73,7 @@ pub struct RfStatsDesc {
     pub bloom_bytes: i64,
     pub bitset_bytes: i64,
     pub has_non_null: i32,
-    pub _pad: i32,
+    pub bypass_reason: i32,
 }
 
 assert_layout!(
@@ -88,7 +88,7 @@ assert_layout!(
     bloom_bytes = 32,
     bitset_bytes = 40,
     has_non_null = 48,
-    _pad = 52
+    bypass_reason = 52
 );
 
 /// Flat C-ABI Min/Max snapshot written by [`qdb_rf_minmax`].
@@ -266,7 +266,7 @@ pub extern "C" fn qdb_rf_stats(rf: *const Shared<RuntimeFilter>, out: *mut RfSta
             bloom_bytes: s.bloom_bytes as i64,
             bitset_bytes: s.bitset_bytes as i64,
             has_non_null: s.has_non_null,
-            _pad: 0,
+            bypass_reason: s.bypass_reason,
         };
         Ok(())
     })
@@ -363,6 +363,22 @@ pub extern "C" fn qdb_rf_exact_values(
             out.offsets_len = exact.offsets().len() as i64;
         }
         Ok(count)
+    })
+}
+
+/// Stores probe-side row bound and build-side hints on an `Unbuilt` filter before `JoinBuild`
+/// runs `Step::RuntimeFilters`.
+#[no_mangle]
+pub extern "C" fn qdb_rf_set_build_hints(
+    rf: *const Shared<RuntimeFilter>,
+    probe_row_bound: i64,
+    flags: i32,
+) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live handle.
+        let rf = unsafe { live(rf, "runtime filter")? };
+        rf.value.set_build_hints(probe_row_bound, flags);
+        Ok(())
     })
 }
 

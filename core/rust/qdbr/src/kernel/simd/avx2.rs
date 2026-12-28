@@ -57,6 +57,18 @@ pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
     task.run(Avx2(()))
 }
 
+/// Runs `task` out of line with AVX2 code so repeated callers share one compiled copy.
+///
+/// # Safety
+///
+/// The CPU supports AVX2, FMA, POPCNT, BMI1 and BMI2.
+#[cfg(not(all(test, target_os = "macos")))]
+#[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
+#[inline(never)]
+unsafe fn call_out_of_line<T: SimdTask>(task: T) -> T::Output {
+    task.run(Avx2(()))
+}
+
 /// Runs `task` with AVX2 code on macOS tests.
 ///
 /// Rosetta 2 translates AVX2, FMA and POPCNT when forced via `QDB_KERNEL_TEST_FORCE_ISA=avx2`,
@@ -89,12 +101,30 @@ pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
     }
 }
 
+/// Runs `task` out of line with AVX2 code on macOS tests.
+///
+/// # Safety
+///
+/// The CPU supports AVX2, FMA and POPCNT (and BMI1/BMI2 when CPUID reports them).
+#[cfg(all(test, target_os = "macos"))]
+#[inline(never)]
+unsafe fn call_out_of_line<T: SimdTask>(task: T) -> T::Output {
+    // SAFETY: Caller guarantees CPU support; `run` selects `run_bmi` vs `run_no_bmi`.
+    unsafe { run(task) }
+}
+
 impl Simd for Avx2 {
     const REGISTER_BYTES: usize = 16 * 32;
     const HAS_FMA: bool = true;
     const COMPARES_WORDS: bool = true;
     const HAS_I64_ORDER: bool = true;
     const HAS_SHUFFLE: bool = true;
+
+    #[inline(always)]
+    fn call<T: SimdTask>(self, task: T) -> T::Output {
+        // SAFETY: `run` constructs `Avx2` only after CPU feature detection proves AVX2 support.
+        unsafe { call_out_of_line(task) }
+    }
 
     #[inline(always)]
     fn hash_words(self, words: &Words, hashes: &mut [u64; CHUNK], len: usize) {

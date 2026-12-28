@@ -185,7 +185,11 @@ fn values_go_to_the_rows_they_come_from() {
                     positions.clone(),
                     &mut buffer,
                     |out: &mut [i64]| {
-                        out.copy_from_slice(from.values(layout.order(), positions, &mut read)?);
+                        out.copy_from_slice(from.values(
+                            layout.order(),
+                            positions.clone(),
+                            &mut read,
+                        )?);
                         Ok(())
                     },
                 )

@@ -31,8 +31,11 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.batch.ColumnarTableSink;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.std.IntList;
 import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.Nullable;
 
@@ -52,7 +55,7 @@ public final class TableWriterSink {
             long hi
     ) {
         final TimestampDriver driver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
-        return copy(context, writer, cursor, copier, record -> {
+        return copy(context, writer, null, null, cursor, copier, record -> {
             final long timestamp = record.getTimestamp(timestampIndex);
             if (timestamp < lo || timestamp >= hi) {
                 throw CairoException.nonCritical()
@@ -62,7 +65,7 @@ public final class TableWriterSink {
                         .put(']');
             }
             return timestamp;
-        }, Long.MAX_VALUE, 0, CopyDataProgressReporter.NOOP, -1);
+        }, -1, null, Long.MAX_VALUE, 0, CopyDataProgressReporter.NOOP, -1);
     }
 
     static long copy(
@@ -76,8 +79,48 @@ public final class TableWriterSink {
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
+        return copy(context, writer, null, null, cursor, copier, timestamp, -1, null, commitInterval, o3MaxLag, reporter, reportFrequency);
+    }
+
+    static long copy(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            @Nullable RecordMetadata sourceMetadata,
+            @Nullable IntList sourceToTarget,
+            RecordCursor cursor,
+            RecordToRowCopier copier,
+            @Nullable ToLongFunction<Record> timestamp,
+            int sourceTimestampIndex,
+            @Nullable CommonUtils.TimestampUnitConverter timestampConverter,
+            long commitInterval,
+            long o3MaxLag,
+            CopyDataProgressReporter reporter,
+            int reportFrequency
+    ) {
         final ResultBatch batch = ResultBatch.of(cursor);
         final Record record = cursor.getRecord();
+        if (batch != null && sourceMetadata != null) {
+            final long columnarCount = ColumnarTableSink.tryCopy(
+                    context,
+                    writer,
+                    sourceMetadata,
+                    sourceToTarget,
+                    batch,
+                    cursor.size(),
+                    record,
+                    copier,
+                    timestamp,
+                    sourceTimestampIndex,
+                    timestampConverter,
+                    commitInterval,
+                    o3MaxLag,
+                    reporter,
+                    reportFrequency
+            );
+            if (columnarCount >= 0) {
+                return columnarCount;
+            }
+        }
         final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
         long count = 0;
         long commitTarget = commitInterval;
@@ -122,9 +165,27 @@ public final class TableWriterSink {
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
+        return copyOrdered(context, writer, null, null, timestampType, cursor, copier, timestampIndex, commitInterval, o3MaxLag, reporter, reportFrequency);
+    }
+
+    static long copyOrdered(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            @Nullable RecordMetadata sourceMetadata,
+            @Nullable IntList sourceToTarget,
+            int timestampType,
+            RecordCursor cursor,
+            RecordToRowCopier copier,
+            int timestampIndex,
+            long commitInterval,
+            long o3MaxLag,
+            CopyDataProgressReporter reporter,
+            int reportFrequency
+    ) {
         assert commitInterval > 0;
         final TimestampDriver driver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
         final ToLongFunction<Record> timestamp;
+        CommonUtils.TimestampUnitConverter converter = null;
         if (ColumnType.isSymbolOrString(timestampType)) {
             timestamp = record -> driver.implicitCast(record.getStrA(timestampIndex));
             reportFrequency = 50_000;
@@ -136,10 +197,25 @@ public final class TableWriterSink {
                 throw CairoException.nonCritical().put("designated timestamp column cannot be NULL");
             };
         } else {
-            final CommonUtils.TimestampUnitConverter converter = driver.getTimestampUnitConverter(timestampType);
-            timestamp = converter == null ? record -> record.getTimestamp(timestampIndex)
-                    : record -> converter.convert(record.getTimestamp(timestampIndex));
+            converter = driver.getTimestampUnitConverter(timestampType);
+            final CommonUtils.TimestampUnitConverter tsConverter = converter;
+            timestamp = tsConverter == null ? record -> record.getTimestamp(timestampIndex)
+                    : record -> tsConverter.convert(record.getTimestamp(timestampIndex));
         }
-        return copy(context, writer, cursor, copier, timestamp, commitInterval, o3MaxLag, reporter, reportFrequency);
+        return copy(
+                context,
+                writer,
+                sourceMetadata,
+                sourceToTarget,
+                cursor,
+                copier,
+                timestamp,
+                timestampIndex,
+                converter,
+                commitInterval,
+                o3MaxLag,
+                reporter,
+                reportFrequency
+        );
     }
 }

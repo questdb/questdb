@@ -375,7 +375,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             long batchSize,
             long o3MaxLag
     ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1);
+        return copyOrderedBatched(context, writer, metadata, null, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1);
+    }
+
+    public static long copyOrderedBatched(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordMetadata metadata,
+            @Nullable IntList sourceToTarget,
+            RecordCursor cursor,
+            RecordToRowCopier copier,
+            int cursorTimestampIndex,
+            long batchSize,
+            long o3MaxLag
+    ) {
+        return copyOrderedBatched(context, writer, metadata, sourceToTarget, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1);
     }
 
     public static long copyOrderedBatched(
@@ -390,7 +404,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
-        return TableWriterSink.copyOrdered(context, writer, metadata.getColumnType(cursorTimestampIndex), cursor,
+        return copyOrderedBatched(context, writer, metadata, null, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency);
+    }
+
+    public static long copyOrderedBatched(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordMetadata metadata,
+            @Nullable IntList sourceToTarget,
+            RecordCursor cursor,
+            RecordToRowCopier copier,
+            int cursorTimestampIndex,
+            long batchSize,
+            long o3MaxLag,
+            CopyDataProgressReporter reporter,
+            int reportFrequency
+    ) {
+        return TableWriterSink.copyOrdered(context, writer, metadata, sourceToTarget, metadata.getColumnType(cursorTimestampIndex), cursor,
                 copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency);
     }
 
@@ -400,7 +430,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             TableWriterAPI writer,
             RecordToRowCopier copier
     ) {
-        return copyUnordered(context, cursor, writer, copier, CopyDataProgressReporter.NOOP, -1);
+        return copyUnordered(context, cursor, null, null, writer, copier, CopyDataProgressReporter.NOOP, -1);
+    }
+
+    public static long copyUnordered(
+            SqlExecutionContext context,
+            RecordCursor cursor,
+            @Nullable RecordMetadata sourceMetadata,
+            @Nullable IntList sourceToTarget,
+            TableWriterAPI writer,
+            RecordToRowCopier copier
+    ) {
+        return copyUnordered(context, cursor, sourceMetadata, sourceToTarget, writer, copier, CopyDataProgressReporter.NOOP, -1);
     }
 
     /**
@@ -414,7 +455,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
-        return TableWriterSink.copy(context, writer, cursor, copier, null, Long.MAX_VALUE, 0, reporter, reportFrequency);
+        return copyUnordered(context, cursor, null, null, writer, copier, reporter, reportFrequency);
+    }
+
+    /**
+     * Returns number of copied rows.
+     */
+    public static long copyUnordered(
+            SqlExecutionContext context,
+            RecordCursor cursor,
+            @Nullable RecordMetadata sourceMetadata,
+            @Nullable IntList sourceToTarget,
+            TableWriterAPI writer,
+            RecordToRowCopier copier,
+            CopyDataProgressReporter reporter,
+            int reportFrequency
+    ) {
+        return TableWriterSink.copy(context, writer, sourceMetadata, sourceToTarget, cursor, copier, null, -1, null, Long.MAX_VALUE, 0, reporter, reportFrequency);
     }
 
     // public for testing
@@ -5636,11 +5693,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             final RecordToRowCopier copier;
             final ObjList<CharSequence> columnNameList = model.getColumnNameList();
             final int columnSetSize = columnNameList.size();
+            IntList targetColumns = null;
             int timestampIndexFound = -1;
             if (columnSetSize > 0) {
                 // validate type cast
                 // clear list column filter to re-populate it again
                 listColumnFilter.clear();
+                targetColumns = new IntList(columnSetSize);
 
                 for (int i = 0; i < columnSetSize; i++) {
                     CharSequence columnName = columnNameList.get(i);
@@ -5653,6 +5712,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     int toType = writerMetadata.getColumnType(index);
                     if (ColumnType.isConvertibleFrom(fromType, toType)) {
                         listColumnFilter.add(index + 1);
+                        targetColumns.add(index);
                     } else {
                         throw SqlException.inconvertibleTypes(
                                 model.getColumnPosition(i),
@@ -5731,7 +5791,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
 
             return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier,
-                    metadataVersion, timestampIndexFound, model.getBatchSize(), model.getO3MaxLag());
+                    targetColumns, metadataVersion, timestampIndexFound, model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -6748,9 +6808,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) {
         final int timestampIndex = writerMetadata.getTimestampIndex();
         if (timestampIndex == -1) {
-            return copyUnordered(context, cursor, writer, recordToRowCopier, reporter, reportFrequency);
+            return copyUnordered(context, cursor, metadata, null, writer, recordToRowCopier, reporter, reportFrequency);
         }
-        return copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex,
+        return copyOrderedBatched(context, writer, metadata, null, cursor, recordToRowCopier, timestampIndex,
                 batchSize > 0 ? batchSize : Long.MAX_VALUE, o3MaxLag, reporter, reportFrequency);
     }
 

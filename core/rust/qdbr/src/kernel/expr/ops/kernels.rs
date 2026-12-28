@@ -293,7 +293,7 @@ pub trait Results<const N: usize>: Copy {
 
     /// The bytes of the next [`JOINED`] results, of a byte each.
     #[inline(always)]
-    fn join<S: Isa>(_: S, mut next: impl FnMut() -> Self) -> u8x32 {
+    fn join<S: Isa>(_: S, next: &mut impl FnMut() -> Self) -> u8x32 {
         const {
             assert!(JOINED == 4 * LANES && JOINED == 2 * WIDE);
         }
@@ -347,7 +347,7 @@ impl<M: MaskElement, const N: usize> Results<N> for Mask<M, N> {
     }
 
     #[inline(always)]
-    fn join<S: Isa>(simd: S, mut next: impl FnMut() -> Self) -> u8x32 {
+    fn join<S: Isa>(simd: S, next: &mut impl FnMut() -> Self) -> u8x32 {
         const {
             assert!(JOINED == 4 * LANES && JOINED == 2 * WIDE);
         }
@@ -396,12 +396,10 @@ impl<M: MaskElement> Results<LANES> for Halves<M> {
     }
 
     #[inline(always)]
-    fn join<S: Isa>(simd: S, mut next: impl FnMut() -> Self) -> u8x32 {
-        Mask::join(
-            simd,
-            #[inline(always)]
-            || next().mask(),
-        )
+    fn join<S: Isa>(simd: S, next: &mut impl FnMut() -> Self) -> u8x32 {
+        let mut next_mask = #[inline(always)]
+        || next().mask();
+        Mask::join(simd, &mut next_mask)
     }
 }
 
@@ -1117,7 +1115,10 @@ where
             // every selected row fails, and reads NULL at the root
             out.dense::<R>(rows)?;
             let failure = error(x);
-            return sel.try_for_each(|row| failures.fail(row, failure));
+            for index in 0..sel.len() {
+                failures.fail(sel.row(index), failure)?;
+            }
+            return Ok(());
         }
         let xs = dense_values::<A>(cx, a)?;
         let ys = out.dense::<R>(rows)?;
@@ -1130,8 +1131,13 @@ where
                     let (values, ok) = f(V::from_array(*x));
                     *y = values.to_array();
                     if ok & ALL_LANES != ALL_LANES {
-                        let base = chunk * LANES;
-                        fail_lanes(failures, x, !ok & ALL_LANES, |lane| base + lane, error)?;
+                        fail_lanes(
+                            failures,
+                            x,
+                            !ok & ALL_LANES,
+                            FailRows::Contiguous(chunk * LANES),
+                            error,
+                        )?;
                     }
                 }
                 if !x_tail.is_empty() {
@@ -1140,12 +1146,11 @@ where
                     store_tail(values, y_tail);
                     let valid = ALL_LANES >> (LANES - x_tail.len());
                     if ok & valid != valid {
-                        let base = xs.len() - x_tail.len();
                         fail_lanes(
                             failures,
                             &x.to_array(),
                             !ok & valid,
-                            |lane| base + lane,
+                            FailRows::Contiguous(xs.len() - x_tail.len()),
                             error,
                         )?;
                     }
@@ -1164,7 +1169,7 @@ where
                             failures,
                             &x.to_array(),
                             !ok & valid,
-                            |lane| chunk.get(lane).map_or(usize::MAX, |&row| row as usize),
+                            FailRows::Selected(chunk),
                             error,
                         )?;
                     }
@@ -1175,6 +1180,13 @@ where
     }
 }
 
+/// Which row each lane of a failing vector belongs to, passed to [`fail_lanes`] without
+/// capturing the active `Simd` tier in a closure type.
+enum FailRows<'a> {
+    Contiguous(usize),
+    Selected(&'a [u32]),
+}
+
 /// Records the failure of the row of each lane of `bad` that has not failed
 /// yet.
 #[cold]
@@ -1183,7 +1195,7 @@ fn fail_lanes<A: Lane>(
     failures: &mut Failures,
     x: &[A; LANES],
     mut bad: u64,
-    row_of: impl Fn(usize) -> usize,
+    rows: FailRows<'_>,
     error: impl Fn(A) -> RowError,
 ) -> KernelResult<()> {
     while bad != 0 {
@@ -1193,7 +1205,11 @@ fn fail_lanes<A: Lane>(
             .get(lane)
             .copied()
             .ok_or_else(|| KernelError::invalid("no lane"))?;
-        failures.fail(row_of(lane), error(value))?;
+        let row = match rows {
+            FailRows::Contiguous(base) => base + lane,
+            FailRows::Selected(chunk) => chunk.get(lane).map_or(usize::MAX, |&row| row as usize),
+        };
+        failures.fail(row, error(value))?;
     }
     Ok(())
 }

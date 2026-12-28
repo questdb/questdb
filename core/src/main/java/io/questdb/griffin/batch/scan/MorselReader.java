@@ -36,10 +36,16 @@ import org.jetbrains.annotations.Nullable;
 public interface MorselReader extends DriverSource, ScanSymbols {
 
     /**
-     * Makes the reader test the rows of the Parquet morsels it decodes in windows on their dictionaries, for the filter
-     * of the first predicate over the scan, see {@link DictionaryConjuncts}.
+     * Detaches any late filter bound through {@link #openLateFilter}.
      */
-    default void openDictionaries(DictionaryConjuncts conjuncts) {
+    default void closeLateFilter() {
+    }
+
+    /**
+     * Makes the reader test the rows of the Parquet morsels it decodes in windows on their dictionaries, for the filter
+     * of the first predicate over the scan, see {@link DictionaryConjuncts}. Pass null to detach.
+     */
+    default void openDictionaries(@Nullable DictionaryConjuncts conjuncts) {
         // a reader of native frames alone has none
     }
 

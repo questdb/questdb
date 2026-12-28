@@ -291,6 +291,11 @@ final class ParallelMergeInput implements SegmentInput {
         @Override
         public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
             failure = merge.resetForNextRange(failure);
+            for (int b = 0, n = branchRows.size(); b < n; b++) {
+                final TableRows branch = branchRows.getQuick(b);
+                branch.getPipeline().resetStages();
+                failure = branch.releaseCopied(failure);
+            }
             for (int b = 0, n = slices.size(); b < n; b++) {
                 final SlicesHandle handle = slices.getQuick(b);
                 final long address = handle.getAddress();

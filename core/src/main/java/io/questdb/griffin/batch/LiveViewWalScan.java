@@ -164,6 +164,7 @@ public final class LiveViewWalScan extends LiveViewScan {
             final ColumnView column = frameBatch.getColumn(i);
             column.of(ColumnView.layoutOf(type, false), frame.getPageAddress(i) + dataOffset, frame.getPageSize(i) - dataOffset,
                     frame.getAuxPageAddress(i) + auxOffset, frame.getAuxPageSize(i) - auxOffset, cursor.getSymbolTable(i));
+            column.markLasting();
             column.mapIdentity(0);
             column.isNativePage = true;
         }

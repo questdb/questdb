@@ -1057,6 +1057,17 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
+     * Returns whether every partition of this snapshot is a local, non-composite native partition with all active
+     * columns already open, so reading frames performs no partition opens or file I/O.
+     */
+    public boolean hasAllNativePartitionsAndActiveColumnsOpen() {
+        if (sharedPartitions != null) {
+            return sharedPartitions.isAllNativeOpen();
+        }
+        return markAllNativePartitionsAndActiveColumnsOpen();
+    }
+
+    /**
      * Returns whether this reader snapshot contains at least one partition with
      * visible delta rows. The transaction reader maintains the aggregate during loads.
      */
@@ -1354,6 +1365,34 @@ public class TableReader implements Closeable, SymbolTableSource {
             }
         }
         return decoder;
+    }
+
+    boolean markAllNativePartitionsAndActiveColumnsOpen() {
+        if (hasParquetPartitions() || hasCatalogPartitions() || openPartitionCount != partitionCount) {
+            return false;
+        }
+        for (int p = 0; p < partitionCount; p++) {
+            final int offset = p * PARTITIONS_SLOT_SIZE;
+            if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE) == -1
+                    || openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT) != PartitionFormat.NATIVE
+                    || txFile.isPartitionComposite(p)) {
+                return false;
+            }
+            if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN) != 0) {
+                continue;
+            }
+            final int columnBase = getColumnBase(p);
+            for (int c = 0; c < columnCount; c++) {
+                if (hasActiveColumns && !activeColumns.get(c)) {
+                    continue;
+                }
+                if (!isColumnOpen(getPrimaryColumnIndex(columnBase, c), metadata.getColumnType(c))) {
+                    return false;
+                }
+            }
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 1);
+        }
+        return true;
     }
 
     void releaseFrameCursor(Throwable primary) {

@@ -165,11 +165,14 @@ fn add_blocks<S: IsaSimd, F: Blocks<M>, const M: usize>(
     let (columns, sel) = &neighbours::<Doubles<M>>(columns, sel);
     let len = sel.len();
     if len < LONG_RUN {
-        sel.for_each(|row| state = fold.add(state, Doubles::at(columns, row)));
+        for index in 0..len {
+            state = fold.add(state, Doubles::at(columns, sel.row(index)));
+        }
         return state;
     }
     let is_dense = matches!(sel, Sel::All(_)) && Doubles::is_dense(columns);
-    let slices = |from: usize, to: usize| {
+    let slices = #[inline(always)]
+    |from: usize, to: usize| {
         columns.map(
             #[inline(always)]
             |column| {
@@ -200,7 +203,10 @@ fn add_blocks<S: IsaSimd, F: Blocks<M>, const M: usize>(
                     continue;
                 }
             }
-            let all = block.iter().fold(RUN, |all, values| all.min(values.len()));
+            let mut all = RUN;
+            for values in block {
+                all = all.min(values.len());
+            }
             // the rows that count, one after another
             let mut rows = [[const { MaybeUninit::uninit() }; RUN]; M];
             let mut count = 0;
@@ -226,9 +232,18 @@ fn add_blocks<S: IsaSimd, F: Blocks<M>, const M: usize>(
             );
             state = match fold.state_of(simd, block) {
                 Some(added) => fold.merge(state, added),
-                None => (0..count).fold(state, |state, row| {
-                    fold.add(state, Doubles(block.map(|values| values[row])))
-                }),
+                None => {
+                    for row in 0..count {
+                        state = fold.add(
+                            state,
+                            Doubles(block.map(
+                                #[inline(always)]
+                                |values| values[row],
+                            )),
+                        );
+                    }
+                    state
+                }
             };
         }
     }
@@ -278,7 +293,11 @@ impl<F, const N: usize, const M: usize> Statistic<F, N, M> {
 impl<F: Moments<N, M>, const N: usize, const M: usize> Blocks<M> for Statistic<F, N, M> {
     #[inline(always)]
     fn is_counted(row: [f64; M]) -> bool {
-        row.iter().fold(true, |all, value| all & value.is_finite())
+        let mut is_all = true;
+        for value in row {
+            is_all &= value.is_finite();
+        }
+        is_all
     }
 
     #[inline(always)]
@@ -303,8 +322,10 @@ impl<F: Moments<N, M>, const N: usize, const M: usize> Blocks<M> for Statistic<F
             },
             join,
         );
-        let means: [f64; M] =
-            std::array::from_fn(|index| firsts[index] + sums[index].reduce_sum() / count as f64);
+        let means: [f64; M] = std::array::from_fn(
+            #[inline(always)]
+            |index| firsts[index] + sums[index].reduce_sum() / count as f64,
+        );
         if !Self::is_counted(means) {
             return None;
         }

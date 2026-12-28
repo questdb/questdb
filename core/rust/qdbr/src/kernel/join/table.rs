@@ -40,6 +40,7 @@ use crate::kernel::key_columns::{
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::{Block, FailedCells, RowRun};
 use crate::kernel::simd::Tier;
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The build rows without a match that one read covers.
@@ -114,8 +115,8 @@ pub struct Table {
     /// matches every build row with a NULL key.
     pub is_null_key_matched: AtomicBool,
     /// The memory of the rows, and the texts and errors that they point at.
-    pub blocks: AcVec<Block>,
-    pub sources: AcVec<Source>,
+    pub blocks: AcVec<UnsafeCell<Block>>,
+    pub sources: AcVec<UnsafeCell<Source>>,
 }
 
 // SAFETY: the raw pointers of the parts lead into memory that the table owns, or that its
@@ -145,8 +146,14 @@ impl Renew for Table {
         self.is_unnumbered = AtomicBool::new(false);
         self.null_key = NullKey::default();
         self.is_null_key_matched = AtomicBool::new(false);
-        self.blocks.renew(excess);
-        self.sources.renew(excess);
+        self.blocks.clear();
+        if excess.takes(self.blocks.capacity() * size_of::<UnsafeCell<Block>>()) {
+            self.blocks = AcVec::new_in(self.units.allocator().clone());
+        }
+        self.sources.clear();
+        if excess.takes(self.sources.capacity() * size_of::<UnsafeCell<Source>>()) {
+            self.sources = AcVec::new_in(self.units.allocator().clone());
+        }
     }
 }
 
@@ -209,9 +216,32 @@ impl Table {
             .filter(|_| !self.is_unnumbered.load(Ordering::Relaxed))
     }
 
+    /// Shared view of `sources` when no `free_part` runs concurrently.
+    ///
+    /// # Safety
+    /// No thread mutates `self.sources` concurrently.
+    pub unsafe fn sources_slice(&self) -> &[Source] {
+        // SAFETY: `UnsafeCell<Source>` is `#[repr(transparent)]`; caller guarantees no concurrent writes.
+        unsafe {
+            std::slice::from_raw_parts(self.sources.as_ptr().cast::<Source>(), self.sources.len())
+        }
+    }
+
+    /// Exclusive view of `sources`.
+    pub fn sources_slice_mut(&mut self) -> &mut [Source] {
+        // SAFETY: `&mut self` guarantees exclusive access and `UnsafeCell<Source>` is `#[repr(transparent)]`.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.sources.as_mut_ptr().cast::<Source>(),
+                self.sources.len(),
+            )
+        }
+    }
+
     /// Makes the table ready for probes once all of its rows are at their place.
     pub fn complete(&mut self, spec: &JoinSpec) -> KernelResult<()> {
-        for source in self.sources.iter() {
+        for source in self.sources.iter_mut() {
+            let source = source.get_mut();
             self.failed.append(&source.apart_failed)?;
             if let (Some(table_values), Some(source_values)) = (&mut self.values, &source.values) {
                 table_values.failed.append(&source_values.failed)?;
