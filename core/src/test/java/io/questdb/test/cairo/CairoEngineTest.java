@@ -65,6 +65,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -997,10 +998,10 @@ public class CairoEngineTest extends AbstractCairoTest {
 
             @Override
             public void msync(long addr, long len, boolean async) {
-                if (!async && isCalledFrom("closeAppendMemoryTruncate")
+                if (!async && (isCalledFrom("closeAppendMemoryTruncate") || isCalledFrom("freeColumns"))
                         && failFirstCloseMsync.compareAndSet(true, false)) {
                     trackPostPoisonTruncate.set(true);
-                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected TableWriter doClose col-0 msync EIO");
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected writer doClose col-0 msync EIO");
                 }
                 super.msync(addr, len, async);
             }
@@ -1028,29 +1029,51 @@ public class CairoEngineTest extends AbstractCairoTest {
         };
 
         assertMemoryLeak(ff, () -> {
-            // Case 1: committed non-WAL TableWriter with 2 mapped columns (a.d, ts.d) and allocated non-timestamp
-            // o3MemColumns1/2 buffers hits fatal msync EIO on column 0 during doClose(true).
-            // Must: (a) convert to CairoError, (b) release column 1 and o3MemColumns1/2 (zero fd/NATIVE_O3 leak),
-            // (c) skip truncating column 1 (ts.d) after column 0 poisons the engine, and (d) keep .lock on disk.
+            // Case 1: unpooled committed non-WAL TableWriter with 2 mapped columns (a.d, ts.d) and live non-timestamp
+            // o3MemColumns1/2 buffers (no WriterPool.goPassive() before close) hits fatal msync EIO on column 0 during
+            // doClose(true). Must: (a) convert to CairoError, (b) release column 1 and live o3MemColumns1/2 (zero
+            // fd/NATIVE_O3 leak), (c) skip truncating column 1 (ts.d) after column 0 poisons the engine, and (d) keep .lock.
             execute("CREATE TABLE tw_close_o3 (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             final TableToken o3Token = engine.verifyTableName("tw_close_o3");
-            execute("INSERT INTO tw_close_o3 VALUES (2, '2024-01-01T00:00:02.000000Z')");
-            // Out-of-order insert allocates native MemoryCARWImpl buffers in o3MemColumns1/2 for column `a`.
-            execute("INSERT INTO tw_close_o3 VALUES (1, '2024-01-01T00:00:01.000000Z')");
-
-            failFirstCloseMsync.set(true);
+            final TableWriter o3Writer = new TableWriter(
+                    configuration,
+                    o3Token,
+                    engine.getMessageBus(),
+                    null,
+                    true,
+                    DefaultLifecycleManager.INSTANCE,
+                    configuration.getDbRoot(),
+                    engine.getDdlListener(o3Token),
+                    engine
+            );
             try {
-                engine.releaseAllWriters();
+                TableWriter.Row r1 = o3Writer.newRow(Micros.DAY_MICROS * 20_000L + 2_000_000L);
+                r1.putInt(0, 2);
+                r1.append();
+                o3Writer.commit();
+                // Out-of-order commit allocates live MemoryCARWImpl buffers in o3MemColumns1/2 for column `a`.
+                TableWriter.Row r2 = o3Writer.newRow(Micros.DAY_MICROS * 20_000L + 1_000_000L);
+                r2.putInt(0, 1);
+                r2.append();
+                o3Writer.commit();
+                Assert.assertTrue(
+                        "live O3 column buffers must be allocated before close",
+                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3) > 0
+                );
+                failFirstCloseMsync.set(true);
+                o3Writer.close();
                 Assert.fail("expected CairoError from TableWriter.doClose freeColumns msync EIO");
             } catch (CairoError expected) {
                 Assert.assertTrue(CairoException.isDataSyncFailure(expected));
-                TestUtils.assertContains(expected.getFlyweightMessage(), "injected TableWriter doClose col-0 msync EIO");
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected writer doClose col-0 msync EIO");
                 Assert.assertTrue(engine.isDurabilityFailed());
             } finally {
                 failFirstCloseMsync.set(false);
                 trackPostPoisonTruncate.set(false);
                 engine.resetDurabilityFailure();
+                Misc.free(o3Writer);
             }
+            Assert.assertEquals("all NATIVE_O3 buffers must be freed on close", 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3));
             // Column 1 (ts.d) must NOT be truncated after column 0 poisoned the engine.
             for (String truncatedPath : postPoisonTruncatedPaths) {
                 Assert.assertFalse("column 1 must not be truncated after poison: " + truncatedPath, truncatedPath.endsWith("ts.d"));
@@ -1077,6 +1100,28 @@ public class CairoEngineTest extends AbstractCairoTest {
                 trackPostPoisonTruncate.set(false);
                 engine.resetDurabilityFailure();
             }
+
+            // Case 3: WalWriter.freeColumns skips truncating remaining columns (ts.d) after column 0's msync poisons engine.
+            execute("CREATE TABLE tw_wal_close_msync (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tw_wal_close_msync VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            postPoisonTruncates.set(0);
+            postPoisonTruncatedPaths.clear();
+            failFirstCloseMsync.set(true);
+            try {
+                engine.releaseAllWalWriters();
+                Assert.fail("expected CairoError from WalWriter.doClose freeColumns msync EIO");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected writer doClose col-0 msync EIO");
+                Assert.assertTrue(engine.isDurabilityFailed());
+            } finally {
+                failFirstCloseMsync.set(false);
+                trackPostPoisonTruncate.set(false);
+                engine.resetDurabilityFailure();
+            }
+            for (String truncatedPath : postPoisonTruncatedPaths) {
+                Assert.assertFalse("WAL column 1 must not be truncated after poison: " + truncatedPath, truncatedPath.endsWith("ts.d"));
+            }
         });
     }
 
@@ -1084,62 +1129,75 @@ public class CairoEngineTest extends AbstractCairoTest {
     public void testFailedWalCtasRollbackDoesNotStealConcurrentTableNameLock() throws Exception {
         // Session A starts WAL CTAS for `dst`; mid-copy Session B drops `dst` and Session C acquires
         // TableNameRegistry.LOCKED_TOKEN for `dst` (as concurrent CREATE TABLE / RENAME TABLE / COPY does).
-        // When Session A's copy fails, CTAS rollback must NOT strip Session C's LOCKED_TOKEN.
+        // When Session A's copy fails — both unpoisoned (drop throws tableDoesNotExist) and poisoned (drop
+        // skipped by !engine.isDurabilityFailed()) — CTAS rollback must NOT strip Session C's LOCKED_TOKEN.
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         for (boolean legacyPlanner : new boolean[]{false, true}) {
             node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);
-            final String dstName = "ctas_lock_race_" + (legacyPlanner ? "legacy" : "new");
-            final AtomicBoolean armed = new AtomicBoolean();
-            final AtomicReference<TableToken> lockedBySessionC = new AtomicReference<>();
-            final FilesFacade ff = new TestFilesFacadeImpl() {
-                @Override
-                public long openRO(LPSZ name) {
-                    if (armed.get() && name.asAsciiCharSequence().toString().contains("2024-01-02")
-                            && isCalledFrom("copyTableData") && armed.compareAndSet(true, false)) {
-                        // Session B drops the newly registered WAL CTAS target.
-                        final TableToken sessionAToken = engine.verifyTableName(dstName);
-                        try (Path dropPath = new Path()) {
-                            engine.dropTableOrViewOrMatView(dropPath, sessionAToken);
+            for (boolean poisoned : new boolean[]{false, true}) {
+                final String dstName = "ctas_lock_race_" + (legacyPlanner ? "legacy_" : "new_") + (poisoned ? "poisoned" : "normal");
+                final AtomicBoolean armed = new AtomicBoolean();
+                final AtomicReference<TableToken> lockedBySessionC = new AtomicReference<>();
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public long openRO(LPSZ name) {
+                        if (armed.get() && name.asAsciiCharSequence().toString().contains("2024-01-02")
+                                && isCalledFrom("copyTableData") && armed.compareAndSet(true, false)) {
+                            // Session B drops the newly registered WAL CTAS target.
+                            final TableToken sessionAToken = engine.verifyTableName(dstName);
+                            try (Path dropPath = new Path()) {
+                                engine.dropTableOrViewOrMatView(dropPath, sessionAToken);
+                            }
+                            // Session C locks `dstName` in TableNameRegistry for a concurrent CREATE/RENAME/COPY.
+                            final TableToken sessionCLock = engine.lockTableName(dstName, 9999, false, false, false, true);
+                            Assert.assertNotNull("Session C must acquire table name lock after drop", sessionCLock);
+                            lockedBySessionC.set(sessionCLock);
+                            if (poisoned) {
+                                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison during CTAS lock race")
+                                ));
+                            }
+                            throw CairoException.nonCritical().put("injected copy failure after concurrent drop+lock");
                         }
-                        // Session C locks `dstName` in TableNameRegistry for a concurrent CREATE/RENAME/COPY.
-                        final TableToken sessionCLock = engine.lockTableName(dstName, 9999, false, false, false, true);
-                        Assert.assertNotNull("Session C must acquire table name lock after drop", sessionCLock);
-                        lockedBySessionC.set(sessionCLock);
-                        throw CairoException.nonCritical().put("injected copy failure after concurrent drop+lock");
+                        return super.openRO(name);
                     }
-                    return super.openRO(name);
-                }
-            };
+                };
 
-            assertMemoryLeak(ff, () -> {
-                execute("CREATE TABLE IF NOT EXISTS src_lock_race (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-                execute("TRUNCATE TABLE src_lock_race");
-                execute("INSERT INTO src_lock_race VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+                assertMemoryLeak(ff, () -> {
+                    execute("CREATE TABLE IF NOT EXISTS src_lock_race (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("TRUNCATE TABLE src_lock_race");
+                    execute("INSERT INTO src_lock_race VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
 
-                armed.set(true);
-                try {
-                    execute("CREATE TABLE " + dstName + " AS (SELECT a, ts FROM src_lock_race) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                    Assert.fail("expected CTAS failure");
-                } catch (CairoException expected) {
-                    // Rollback dropTableOrViewOrMatView throws tableDoesNotExist because Session B dropped
-                    // dstName and Session C now holds LOCKED_TOKEN.
-                    Assert.assertTrue(expected.isTableDoesNotExist());
-                } finally {
-                    armed.set(false);
-                }
+                    armed.set(true);
+                    try {
+                        execute("CREATE TABLE " + dstName + " AS (SELECT a, ts FROM src_lock_race) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        Assert.fail("expected CTAS failure");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue("unexpected CairoError when poisoned=false", poisoned);
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                    } catch (CairoException expected) {
+                        Assert.assertFalse("expected CairoError when poisoned=true", poisoned);
+                        // Rollback dropTableOrViewOrMatView throws tableDoesNotExist because Session B dropped
+                        // dstName and Session C now holds LOCKED_TOKEN.
+                        Assert.assertTrue(expected.isTableDoesNotExist());
+                    } finally {
+                        armed.set(false);
+                        engine.resetDurabilityFailure();
+                    }
 
-                final TableToken sessionCToken = lockedBySessionC.get();
-                Assert.assertNotNull(sessionCToken);
-                try {
-                    // If Session A's rollback stripped Session C's LOCKED_TOKEN, lockTableName would succeed again!
-                    Assert.assertNull(
-                            "CTAS rollback must not steal Session C's LOCKED_TOKEN",
-                            engine.lockTableName(dstName, 10_000, false, false, false, true)
-                    );
-                } finally {
-                    engine.unlockTableName(sessionCToken);
-                }
-            });
+                    final TableToken sessionCToken = lockedBySessionC.get();
+                    Assert.assertNotNull(sessionCToken);
+                    try {
+                        // If Session A's rollback stripped Session C's LOCKED_TOKEN, lockTableName would succeed again!
+                        Assert.assertNull(
+                                "CTAS rollback must not steal Session C's LOCKED_TOKEN",
+                                engine.lockTableName(dstName, 10_000, false, false, false, true)
+                        );
+                    } finally {
+                        engine.unlockTableName(sessionCToken);
+                    }
+                });
+            }
         }
     }
 

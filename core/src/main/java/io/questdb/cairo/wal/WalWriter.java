@@ -418,7 +418,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             try {
                 cleanupBeforeClose();
             } finally {
-                doClose(!sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose());
+                doClose(isTruncateFilesOnClose());
             }
         }
     }
@@ -2312,7 +2312,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 final MemoryMA m = columns.getQuick(i);
                 if (m != null) {
                     try {
-                        m.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                        m.close(truncate && !sequencer.isDurabilityFailed(), Vm.TRUNCATE_TO_POINTER);
                     } catch (Throwable th) {
                         // A close-time sync failure on one column must not leave the rest mapped. MemoryCMARWImpl.close
                         // unmaps before its fd sync, so the failed column is already released; doClose has cleared `open`, so
@@ -2440,7 +2440,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private boolean isTruncateFilesOnClose() {
-        return walDirectoryPolicy.truncateFilesOnClose();
+        return !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose();
     }
 
     private void markColumnRemoved(int columnIndex, int columnType) {
